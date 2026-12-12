@@ -12,7 +12,17 @@
       "correlation": "1",
       "redact": "1"
     },
-    "modules": {},
+    "modules": {
+      "omnipatrol": {
+        "sha": "860c2c3a383ee49a490c0d3e94a3c806d1282b35"
+      },
+      "tracepatrol": {
+        "sha": "f5b867197b2458361b523264f38af2d34cd9253f"
+      },
+      "contextpatrol": {
+        "sha": "bb949ec5cb34c5fdca381e4c6c93e2cf7cbc028d"
+      }
+    },
     "destinations": {
       "provisional": false,
       "owner": "patrolworks",
@@ -94,13 +104,6 @@
   "ci": {
     "dir": "scripts/ci",
     "destination": "scripts/ci",
-    "files": [
-      "shards.ts",
-      "shards.test.ts",
-      "suite.ts",
-      "suite.test.ts",
-      "hostile-host.ts",
-      "hostile-host.test.ts"
-    ]
+    "files": ["shards.ts", "shards.test.ts", "suite.ts", "suite.test.ts", "hostile-host.ts", "hostile-host.test.ts"]
   }
 }
