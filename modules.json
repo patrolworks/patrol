@@ -12,7 +12,17 @@
       "correlation": "1",
       "redact": "1"
     },
-    "modules": {},
+    "modules": {
+      "omnipatrol": {
+        "sha": "9fac88e54d4030e0625b6ff8f0a1a308ee530e2e"
+      },
+      "tracepatrol": {
+        "sha": "3782c1c6abfdf4564a93e0020dd57c604bd90602"
+      },
+      "contextpatrol": {
+        "sha": "c32c75aa4c5a9a40f2be31cbc25dc88b9f3b33b2"
+      }
+    },
     "destinations": {
       "provisional": false,
       "owner": "patrolworks",
