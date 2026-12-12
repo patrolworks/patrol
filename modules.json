@@ -21,6 +21,9 @@
       },
       "contextpatrol": {
         "sha": "c32c75aa4c5a9a40f2be31cbc25dc88b9f3b33b2"
+      },
+      "patrol": {
+        "sha": "c96b111e3c060d739cb06964caa3ee0d61b7027e"
       }
     },
     "destinations": {
