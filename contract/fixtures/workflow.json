@@ -1,0 +1,110 @@
+{
+  "signal": "traces",
+  "body": {
+    "resourceSpans": [
+      {
+        "resource": {
+          "attributes": [
+            {
+              "key": "service.name",
+              "value": {
+                "stringValue": "patrol"
+              }
+            },
+            {
+              "key": "service.namespace",
+              "value": {
+                "stringValue": "patrol-acme_calc"
+              }
+            },
+            {
+              "key": "deployment.environment.name",
+              "value": {
+                "stringValue": "local"
+              }
+            }
+          ]
+        },
+        "scopeSpans": [
+          {
+            "scope": {
+              "name": "patrol",
+              "version": "1"
+            },
+            "spans": [
+              {
+                "traceId": "0af7651916cd43dd8448eb211c80319c",
+                "spanId": "1111111111111111",
+                "name": "invoke_workflow patrol-build",
+                "kind": 1,
+                "startTimeUnixNano": "1795836000000000000",
+                "endTimeUnixNano": "1795836042000000000",
+                "status": {
+                  "code": 1
+                },
+                "attributes": [
+                  {
+                    "key": "gen_ai.conversation.id",
+                    "value": {
+                      "stringValue": "example-host-t5x2k1/P-7"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.operation.name",
+                    "value": {
+                      "stringValue": "invoke_workflow"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.agent.name",
+                    "value": {
+                      "stringValue": "patrol-build"
+                    }
+                  },
+                  {
+                    "key": "patrol.phase",
+                    "value": {
+                      "stringValue": "Build"
+                    }
+                  },
+                  {
+                    "key": "patrol.config_hash",
+                    "value": {
+                      "stringValue": "c0ffee"
+                    }
+                  }
+                ],
+                "events": [
+                  {
+                    "name": "patrol.selection",
+                    "timeUnixNano": "1795836042000000000",
+                    "attributes": [
+                      {
+                        "key": "patrol.selection.id",
+                        "value": {
+                          "stringValue": "s-1"
+                        }
+                      },
+                      {
+                        "key": "patrol.selection.winner_slot",
+                        "value": {
+                          "stringValue": "A"
+                        }
+                      },
+                      {
+                        "key": "patrol.attempt",
+                        "value": {
+                          "intValue": "1"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

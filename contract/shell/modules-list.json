@@ -1,0 +1,15 @@
+{
+  "exchange": "GET /api/modules for a signed-in viewer",
+  "request": { "method": "GET", "path": "/api/modules", "session": "viewer" },
+  "response": {
+    "status": 200,
+    "body": {
+      "modules": [
+        { "id": "contextpatrol", "installed": false, "healthy": false, "version": null, "reason": "not-installed" },
+        { "id": "omnipatrol", "installed": true, "healthy": true, "version": "aaaaaaa" },
+        { "id": "tracepatrol", "installed": true, "healthy": false, "version": "bbbbbbb", "reason": "unavailable" }
+      ]
+    }
+  },
+  "note": "Installed is the file ~/.patrol/installed/<backend>.json; version is its sha, first 7 characters. Healthy is the backend's /health answering 200 (cached for 5 seconds). Modules are ordered by id."
+}

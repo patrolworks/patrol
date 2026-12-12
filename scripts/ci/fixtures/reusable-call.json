@@ -1,0 +1,32 @@
+[
+  {
+    "event": "pull_request",
+    "inputs": {},
+    "expect": { "mode": "standalone" }
+  },
+  {
+    "event": "pull_request",
+    "inputs": {
+      "repository": "patrolworks/patrol",
+      "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "cases": "omnipatrol",
+      "omnipatrol": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "expect": { "mode": "caller", "module": "omnipatrol", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+  },
+  {
+    "event": "workflow_call",
+    "inputs": {},
+    "expect": { "mode": "invalid", "reason": "a reusable call needs its inputs" }
+  },
+  {
+    "event": "pull_request",
+    "inputs": {
+      "repository": "patrolworks/patrol",
+      "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "cases": "tracepatrol",
+      "omnipatrol": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "expect": { "mode": "invalid", "reason": "only the case's own SHA input may be set" }
+  }
+]

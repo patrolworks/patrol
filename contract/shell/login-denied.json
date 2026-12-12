@@ -1,0 +1,15 @@
+{
+  "exchange": "POST /auth/login with a wrong password or an unknown user",
+  "request": {
+    "method": "POST",
+    "path": "/auth/login",
+    "csrf": true,
+    "cases": ["wrong password for ada", "unknown user ada-missing"]
+  },
+  "response": {
+    "status": 401,
+    "body": { "error": { "code": "invalid_credentials", "message": "invalid credentials" } },
+    "setCookie": null
+  },
+  "note": "The two cases answer the same status, body and shape: the shell never says which half was wrong."
+}

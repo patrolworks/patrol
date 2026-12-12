@@ -1,0 +1,71 @@
+{
+  "id": "example",
+  "title": "Example module",
+  "version": "1.0.0",
+  "health": {
+    "live": "/health/live",
+    "ready": "/health"
+  },
+  "services": [
+    {
+      "name": "example",
+      "command": "deployment/service/run.sh run"
+    }
+  ],
+  "secrets": ["TOKEN", "OPERATOR_TOKEN", "CONTEXT_TOKEN", "LLM_TOKEN"],
+  "credentials": [
+    {
+      "secret": "TOKEN",
+      "role": "read"
+    },
+    {
+      "secret": "OPERATOR_TOKEN",
+      "role": "operator"
+    }
+  ],
+  "external": ["LLM_TOKEN"],
+  "config": "example.yaml",
+  "database": "postgres",
+  "lifecycle": {
+    "install": "bun run install",
+    "upgrade": "bun run upgrade",
+    "rollback": "bun run rollback",
+    "verify": "bun run verify",
+    "purge": "bun run purge",
+    "configure": "bun run configure",
+    "grant": "bun run grant",
+    "setup": "bun run setup",
+    "pending": "bun run pending",
+    "doctor": "bun run doctor"
+  },
+  "offers": [
+    {
+      "name": "example",
+      "grant": "static",
+      "credential": "TOKEN",
+      "urls": {
+        "api": {
+          "path": "/api"
+        }
+      }
+    },
+    {
+      "name": "example-events",
+      "grant": "scoped",
+      "urls": {
+        "ingest": {
+          "port": 4400
+        }
+      }
+    }
+  ],
+  "uses": [
+    {
+      "name": "context",
+      "secret": "CONTEXT_TOKEN"
+    }
+  ],
+  "listen": {
+    "port": 3100
+  }
+}

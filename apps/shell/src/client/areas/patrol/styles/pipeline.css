@@ -1,0 +1,412 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: inherited-tokens · contrast: pass · v2.0.0 */
+/* critique: interactive pipeline canvas nodes, Bezier routing, progressive green path highlights and reduced-motion fallbacks */
+
+.pipeline-shell {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pipeline-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pipeline-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pipeline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pipeline-caption {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.legend-swatch.winner {
+  background: var(--arrow-emphasis);
+}
+
+.legend-swatch.active {
+  background: var(--caution);
+}
+
+.legend-swatch.eliminated {
+  background: var(--bad);
+}
+
+.legend-swatch.dimmed {
+  background: var(--rule-strong);
+}
+
+.pipeline-viewport {
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: var(--sunk);
+  color: var(--ink);
+  padding: 12px;
+  cursor: grab;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-inline: contain;
+  touch-action: pan-x pan-y;
+}
+
+.pipeline-viewport:active {
+  cursor: grabbing;
+}
+
+.graph-svg {
+  display: block;
+  max-width: none;
+  height: auto;
+  user-select: none;
+}
+
+.graph-groups rect {
+  fill: var(--panel);
+  fill-opacity: 0.38;
+  stroke: var(--rule);
+  stroke-width: 1;
+}
+
+.graph-groups line {
+  stroke: var(--rule);
+  stroke-width: 1;
+}
+
+.graph-group-title {
+  font: 600 12px / 1 var(--sans);
+  fill: var(--ink);
+}
+
+.graph-group-round {
+  font: 500 10.5px / 1 var(--mono);
+  fill: var(--muted);
+}
+
+.graph-node {
+  cursor: default;
+  transition: opacity var(--dur-short) var(--ease-out);
+}
+
+.graph-node.interactive {
+  cursor: pointer;
+}
+
+.graph-node rect {
+  fill: var(--panel);
+  stroke: var(--rule-strong);
+  stroke-width: 1.25;
+  transition:
+    fill var(--dur-short) var(--ease-out),
+    stroke var(--dur-short) var(--ease-out),
+    stroke-width var(--dur-micro) var(--ease-out);
+}
+
+.graph-node.winner rect {
+  fill: var(--good-soft);
+  stroke: var(--good);
+  stroke-width: 2;
+}
+
+.graph-node.active rect {
+  fill: var(--caution-soft);
+  stroke: var(--caution);
+  stroke-width: 1.75;
+}
+
+.graph-node.eliminated rect {
+  fill: var(--bad-soft);
+  stroke: var(--bad);
+  stroke-width: 1.5;
+}
+
+.graph-node.dimmed {
+  opacity: 0.62;
+}
+
+.graph-node.dimmed:hover,
+.graph-node.dimmed:focus-visible,
+.graph-node.dimmed.selected {
+  opacity: 1;
+}
+
+.graph-node.selected rect,
+.graph-node:focus-visible rect {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.graph-node-title {
+  font: 600 12px / 1.2 var(--sans);
+  fill: var(--ink);
+}
+
+.graph-node-score {
+  font: 700 11px / 1.2 var(--mono);
+  fill: var(--good);
+  font-variant-numeric: tabular-nums;
+}
+
+.graph-node-detail {
+  font: 500 11px / 1.2 var(--mono);
+  fill: var(--muted);
+}
+
+.graph-node.winner .graph-node-detail {
+  fill: var(--good);
+}
+
+.graph-node.eliminated .graph-node-detail {
+  fill: var(--bad);
+}
+
+.graph-node.active .graph-node-detail {
+  fill: var(--caution);
+}
+
+.graph-node-meta {
+  font: 400 10.5px / 1.2 var(--mono);
+  fill: var(--secondary);
+}
+
+.graph-edge {
+  stroke: var(--rule-strong);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  transition:
+    stroke var(--dur-short) var(--ease-out),
+    opacity var(--dur-short) var(--ease-out);
+}
+
+.graph-edge.winner {
+  stroke: var(--arrow-emphasis);
+  stroke-width: 2.5;
+  stroke-dasharray: none;
+}
+
+.graph-edge.active {
+  stroke: var(--caution);
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+}
+
+.graph-edge.eliminated {
+  stroke: var(--bad);
+  stroke-width: 1.25;
+  stroke-dasharray: 3 4;
+  opacity: 0.65;
+}
+
+.flow-overlay {
+  pointer-events: none;
+}
+
+.graph-flow-pulse {
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 16 84;
+  stroke-dashoffset: 100;
+  animation: pipeline-flow var(--dur-flow) linear infinite;
+}
+
+.graph-flow-pulse.winner {
+  stroke: var(--arrow-emphasis);
+}
+
+.graph-flow-pulse.active {
+  stroke: var(--caution);
+}
+
+.flow-step-1 {
+  animation-delay: 120ms;
+}
+.flow-step-2 {
+  animation-delay: 240ms;
+}
+.flow-step-3 {
+  animation-delay: 360ms;
+}
+.flow-step-4 {
+  animation-delay: 480ms;
+}
+.flow-step-5 {
+  animation-delay: 600ms;
+}
+.flow-step-6 {
+  animation-delay: 720ms;
+}
+.flow-step-7 {
+  animation-delay: 840ms;
+}
+.flow-step-8 {
+  animation-delay: 960ms;
+}
+.flow-step-9 {
+  animation-delay: 1080ms;
+}
+.flow-step-10 {
+  animation-delay: 1200ms;
+}
+.flow-step-11 {
+  animation-delay: 1320ms;
+}
+
+.graph-ripple {
+  stroke: var(--arrow-emphasis);
+  stroke-width: 2.5;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: winner-ripple 900ms var(--ease-out) forwards;
+}
+
+@keyframes pipeline-flow {
+  from {
+    stroke-dashoffset: 100;
+    opacity: 0.25;
+  }
+  20% {
+    opacity: 0.95;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 0.25;
+  }
+}
+
+@keyframes winner-ripple {
+  from {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  to {
+    transform: scale(1.12);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .graph-flow-pulse,
+  .graph-ripple {
+    animation: none;
+  }
+  .graph-node,
+  .graph-node rect,
+  .graph-edge {
+    transition: none;
+  }
+}
+
+.start-workflow-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.start-workflow-control select {
+  min-width: 120px;
+}
+
+.board-stage-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.workflow-badge {
+  text-decoration: none;
+}
+
+.workflow-badge:hover {
+  text-decoration: underline;
+}
+
+.graph-edge.solid {
+  stroke-dasharray: none;
+}
+
+.graph-edge.dashed {
+  stroke-dasharray: 5 4;
+  opacity: 0.78;
+}
+
+.legend-swatch.idle {
+  background: var(--panel);
+  border: 1px solid var(--rule-strong);
+}
+
+.legend-swatch.solid-edge {
+  width: 16px;
+  height: 2px;
+  background: var(--rule-strong);
+}
+
+.legend-swatch.dashed-edge {
+  width: 16px;
+  height: 0;
+  border-top: 2px dashed var(--rule-strong);
+}
+
+.workflows-layout {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 860px) {
+  .workflows-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.workflow-list {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+}
+
+.workflow-item {
+  display: grid;
+  gap: 4px;
+  padding: 12px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+  background: var(--panel);
+}
+
+.workflow-item:hover {
+  border-color: var(--rule-strong);
+}
+
+.workflow-item.active {
+  border-color: var(--accent);
+  background: var(--sunk);
+}
+
+.workflow-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}

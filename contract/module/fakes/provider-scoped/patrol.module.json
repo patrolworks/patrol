@@ -1,0 +1,45 @@
+{
+  "id": "fake-scoped",
+  "title": "Fake scoped provider",
+  "version": "1.0.0",
+  "health": {
+    "live": "/health/live",
+    "ready": "/health"
+  },
+  "services": [
+    {
+      "name": "fake-scoped",
+      "command": "bun fake.ts serve"
+    }
+  ],
+  "secrets": [],
+  "config": "fake-scoped.yaml",
+  "database": null,
+  "lifecycle": {
+    "install": "bun fake.ts noop",
+    "upgrade": "bun fake.ts noop",
+    "rollback": "bun fake.ts noop",
+    "verify": "bun fake.ts noop",
+    "configure": "bun fake.ts configure",
+    "pending": "bun fake.ts pending",
+    "doctor": "bun fake.ts doctor",
+    "grant": "bun fake.ts grant"
+  },
+  "offers": [
+    {
+      "name": "fake-telemetry",
+      "grant": "scoped",
+      "urls": {
+        "ingest": {
+          "port": 3903
+        },
+        "query": {
+          "path": "/query"
+        }
+      }
+    }
+  ],
+  "listen": {
+    "port": 3902
+  }
+}

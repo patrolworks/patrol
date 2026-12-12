@@ -1,0 +1,99 @@
+{
+  "signal": "logs",
+  "body": {
+    "resourceLogs": [
+      {
+        "resource": {
+          "attributes": [
+            {
+              "key": "service.name",
+              "value": {
+                "stringValue": "patrol"
+              }
+            },
+            {
+              "key": "service.namespace",
+              "value": {
+                "stringValue": "patrol-acme_calc"
+              }
+            },
+            {
+              "key": "deployment.environment.name",
+              "value": {
+                "stringValue": "local"
+              }
+            }
+          ]
+        },
+        "scopeLogs": [
+          {
+            "scope": {
+              "name": "patrol",
+              "version": "1"
+            },
+            "logRecords": [
+              {
+                "timeUnixNano": "1795836042000000000",
+                "traceId": "0af7651916cd43dd8448eb211c80319c",
+                "spanId": "b7ad6b7169203331",
+                "severityNumber": 13,
+                "severityText": "WARN",
+                "eventName": "gen_ai.client.invoke_agent.exception",
+                "attributes": [
+                  {
+                    "key": "gen_ai.conversation.id",
+                    "value": {
+                      "stringValue": "example-host-t5x2k1/P-7"
+                    }
+                  },
+                  {
+                    "key": "exception.type",
+                    "value": {
+                      "stringValue": "failed"
+                    }
+                  },
+                  {
+                    "key": "exception.message",
+                    "value": {
+                      "stringValue": "the sandbox could not be created"
+                    }
+                  },
+                  {
+                    "key": "error.type",
+                    "value": {
+                      "stringValue": "failed"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.agent.name",
+                    "value": {
+                      "stringValue": "developer"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.provider.name",
+                    "value": {
+                      "stringValue": "anthropic"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.request.model",
+                    "value": {
+                      "stringValue": "claude-opus-5-5"
+                    }
+                  },
+                  {
+                    "key": "patrol.execution_id",
+                    "value": {
+                      "stringValue": "e-claude"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

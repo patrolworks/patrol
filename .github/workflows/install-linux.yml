@@ -1,0 +1,232 @@
+# A real installation on GitHub's own Ubuntu runner, with the Docker engine that runner already has. The repositories
+# are public, so every read the install makes is anonymous: this workflow names no secret of the repository, and a pull
+# request from a fork runs exactly what a branch here runs.
+#
+# A module's port comes from its manifest, so a case that installs one asks for a namespace: the deploy then insists
+# that every port is chosen instead of taken. See `scripts/install-e2e/linux.ts`.
+name: install-linux
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: The install cases to run, comma separated - base, omnipatrol, tracepatrol, contextpatrol, all
+        type: string
+        required: false
+        default: ""
+  # A module repository calls this workflow at an immutable source revision: the caller checks out the pull request
+  # head, this workflow installs the base at `patrol_ref` and only the named module at its pull request SHA.
+  workflow_call:
+    inputs:
+      cases:
+        description: The single module case of the caller - omnipatrol, tracepatrol or contextpatrol
+        type: string
+        required: true
+      patrol_repository:
+        description: The public Patrol repository that holds the pinned workflow
+        type: string
+        required: true
+      patrol_ref:
+        description: The immutable Patrol revision the base is installed at
+        type: string
+        required: true
+      omnipatrol:
+        description: The pull request head SHA for omnipatrol, when that is the case
+        type: string
+        required: false
+        default: ""
+      tracepatrol:
+        description: The pull request head SHA for tracepatrol, when that is the case
+        type: string
+        required: false
+        default: ""
+      contextpatrol:
+        description: The pull request head SHA for contextpatrol, when that is the case
+        type: string
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: install-linux-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The matrix is computed in a job of its own because the `matrix` context does not exist in a job-level `if`, and
+  # because a name this workflow does not have has to fail here rather than drop a case quietly.
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.cases.outputs.matrix }}
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - id: mode
+        env:
+          CALL_REPOSITORY: ${{ inputs.patrol_repository }}
+          CALL_REF: ${{ inputs.patrol_ref }}
+          CALL_CASES: ${{ inputs.cases }}
+          CALL_OMNI: ${{ inputs.omnipatrol }}
+          CALL_TRACE: ${{ inputs.tracepatrol }}
+          CALL_CTX: ${{ inputs.contextpatrol }}
+        run: |
+          set -eu
+          # The `github` context belongs to the caller, so `event_name` is `pull_request` even in a reusable
+          # workflow. The mode is decided by the inputs the caller passes, never by the event name.
+          if [ -z "${CALL_REPOSITORY}${CALL_REF}${CALL_CASES}${CALL_OMNI}${CALL_TRACE}${CALL_CTX}" ]; then
+            echo "mode=standalone" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          die() { echo "install-linux: $1" >&2; exit 1; }
+          case "$CALL_REPOSITORY" in
+            */*) ;;
+            *) die "patrol_repository must be owner/repository" ;;
+          esac
+          case "$CALL_REF" in
+            *[!0-9a-f]*) die "patrol_ref must be a 40-character commit SHA" ;;
+          esac
+          [ "${#CALL_REF}" -eq 40 ] || die "patrol_ref must be a 40-character commit SHA"
+          case "$CALL_CASES" in
+            omnipatrol) expected="$CALL_OMNI"; others="$CALL_TRACE$CALL_CTX" ;;
+            tracepatrol) expected="$CALL_TRACE"; others="$CALL_OMNI$CALL_CTX" ;;
+            contextpatrol) expected="$CALL_CTX"; others="$CALL_OMNI$CALL_TRACE" ;;
+            *) die "cases must name exactly one module: omnipatrol, tracepatrol or contextpatrol" ;;
+          esac
+          [ -z "$others" ] || die "only the case's own SHA input may be set"
+          case "$expected" in
+            *[!0-9a-f]*) die "the case's SHA must be a 40-character commit SHA" ;;
+          esac
+          [ "${#expected}" -eq 40 ] || die "the case's SHA must be a 40-character commit SHA"
+          echo "mode=caller" >> "$GITHUB_OUTPUT"
+      - id: cases
+        env:
+          ASKED: ${{ inputs.cases }}
+        run: |
+          set -eu
+          entry() {
+            case "$1" in
+              base) printf '{"name":"base","modules":""}' ;;
+              omnipatrol) printf '{"name":"omnipatrol","modules":"omnipatrol"}' ;;
+              tracepatrol) printf '{"name":"tracepatrol","modules":"tracepatrol"}' ;;
+              contextpatrol) printf '{"name":"contextpatrol","modules":"contextpatrol"}' ;;
+              all) printf '{"name":"all","modules":"omnipatrol,tracepatrol,contextpatrol"}' ;;
+              *)
+                echo "install-linux: '$1' is not a case of this workflow (base, omnipatrol, tracepatrol, contextpatrol, all)" >&2
+                return 1
+                ;;
+            esac
+          }
+          asked="${ASKED:-}"
+          if [ -n "${asked//[[:space:]]/}" ]; then
+            IFS=',' read -r -a names <<< "$asked"
+          else
+            names=(base omnipatrol tracepatrol contextpatrol all)
+          fi
+          cases=''
+          seen=''
+          for raw in "${names[@]}"; do
+            name="${raw//[[:space:]]/}"
+            if [ -z "$name" ]; then continue; fi
+            case ",$seen," in *",$name,"*) continue ;; esac
+            seen="$seen,$name"
+            cases="$cases$(entry "$name"),"
+          done
+          if [ -z "$cases" ]; then
+            echo "install-linux: no case was asked for" >&2
+            exit 1
+          fi
+          echo "matrix={\"include\":[$(printf %s "${cases%,}")]}" >> "$GITHUB_OUTPUT"
+  # What this runner has to have, proved before an hour is spent installing: a Docker engine that answers, bun and git,
+  # and a service manager that brings one unit up. The proof earns the manager — `systemd --user` where the runner has
+  # one, the deploy's supervised processes where it does not — and the install runs on what it says.
+  platform:
+    name: prove the engine, the tools and the service manager
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      manager: ${{ steps.proof.outputs.manager }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - if: needs.preflight.outputs.mode == 'caller'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.patrol_repository }}
+          ref: ${{ inputs.patrol_ref }}
+          path: patrol-src
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+        working-directory: ${{ needs.preflight.outputs.mode == 'caller' && 'patrol-src' || '.' }}
+      - name: Prove Docker, bun, git and a service manager
+        id: proof
+        working-directory: ${{ needs.preflight.outputs.mode == 'caller' && 'patrol-src' || '.' }}
+        run: bun scripts/install-e2e/runner.ts
+  install:
+    name: install ${{ matrix.name }}
+    needs: [preflight, platform]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # One case at a time: every case uses the fixed names of an installation, and the run clears them before it starts.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - if: needs.preflight.outputs.mode == 'caller'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.patrol_repository }}
+          ref: ${{ inputs.patrol_ref }}
+          path: patrol-src
+          persist-credentials: false
+      - if: needs.preflight.outputs.mode == 'caller'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: module-src
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+        working-directory: ${{ needs.preflight.outputs.mode == 'caller' && 'patrol-src' || '.' }}
+      - name: Install, verify, reinstall and remove
+        if: needs.preflight.outputs.mode != 'caller'
+        working-directory: ${{ needs.preflight.outputs.mode == 'caller' && 'patrol-src' || '.' }}
+        env:
+          PATROL_SERVICE_MANAGER: ${{ needs.platform.outputs.manager }}
+          PATROL_LINUX_CASE: ${{ matrix.name }}
+          PATROL_LINUX_MODULES: ${{ matrix.modules }}
+          PATROL_LINUX_ARCH: x64
+          PATROL_LINUX_HARNESS: fake
+        run: bun scripts/install-e2e/linux.ts
+      - name: Install the module pull request in the pinned base
+        if: needs.preflight.outputs.mode == 'caller'
+        working-directory: patrol-src
+        env:
+          PATROL_SERVICE_MANAGER: ${{ needs.platform.outputs.manager }}
+          PATROL_ROOT: ${{ github.workspace }}/patrol-src
+          PATROL_CALLER_ROOT: ${{ github.workspace }}/module-src
+          PATROL_PATROL_REF: ${{ inputs.patrol_ref }}
+          PATROL_LINUX_CASE: ${{ inputs.cases }}
+          PATROL_LINUX_ARCH: x64
+          PATROL_LINUX_HARNESS: fake
+          PATROL_MODULE_SHA_OMNIPATROL: ${{ inputs.omnipatrol }}
+          PATROL_MODULE_SHA_TRACEPATROL: ${{ inputs.tracepatrol }}
+          PATROL_MODULE_SHA_CONTEXTPATROL: ${{ inputs.contextpatrol }}
+        run: bun scripts/install-e2e/module-caller.ts
+      - name: What the engine holds when the job is over
+        if: always()
+        timeout-minutes: 2
+        run: |
+          docker ps -a
+          docker volume ls
+          docker network ls

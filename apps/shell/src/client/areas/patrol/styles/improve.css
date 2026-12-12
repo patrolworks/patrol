@@ -1,0 +1,128 @@
+.improve-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.improve-form > label {
+  display: grid;
+  gap: 4px;
+}
+
+.improve-focus-field {
+  flex: 1 1 240px;
+}
+
+.run-strip {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.run-chip {
+  background: var(--sunk);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 12px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.improve-split {
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.proposal-queue,
+.proposal-detail-col {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.proposal-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.proposal-item {
+  width: 100%;
+  text-align: left;
+  background: var(--sunk);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 12px 12px;
+  display: grid;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.proposal-item.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.proposal-body {
+  display: grid;
+  gap: 16px;
+}
+
+.proposal-section {
+  display: grid;
+  gap: 8px;
+}
+
+.proposal-section h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--secondary);
+}
+
+.proposal-section p {
+  margin: 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.proposal-section ul {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 4px;
+}
+
+.decide-actions,
+.decide-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.decide-reason-input {
+  flex: 1 1 240px;
+}
+
+.board-notice {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+@media (max-width: 960px) {
+  .improve-split {
+    grid-template-columns: 1fr;
+  }
+}

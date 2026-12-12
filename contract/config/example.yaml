@@ -1,0 +1,29 @@
+# ~/.config/patrol/patrol.yaml: the one configuration file of a Patrol installation.
+version: 1
+instance: example-host
+state_dir: ~/.patrol
+postgres:
+  port: 5432
+shell:
+  port: 3210
+  trusted_hosts: [patrol.example.test]
+github:
+  owner: acme
+  app_login: acme-patrol[bot]
+  project:
+    number: 1
+    stage_field: Status
+deploy:
+  operators: [alice]
+  required_checks: [lint, test, build]
+repositories:
+  acme/web:
+    operators: [alice]
+    required_checks: [test]
+  acme/api:
+    operators: [alice, bob]
+    required_checks: [lint, test]
+modules:
+  omnipatrol: {}
+  tracepatrol: {}
+  contextpatrol: {}

@@ -1,0 +1,361 @@
+/*
+ * The shell's own layout: two bands on top, the area below. Colors and type come from the design tokens; nothing here
+ * carries a palette of its own. The sidebar of the shared shell is gone: the modules are two lines on top.
+ */
+.shell {
+  display: grid;
+  grid-template-columns: none;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  min-height: 100vh;
+  background: var(--paper);
+}
+
+/* Band one: the product and one link per installed module, always visible. */
+.modulebar {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  min-height: 52px;
+  padding: 0 24px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--rule);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  color: var(--ink);
+  text-decoration: none;
+}
+.brand-mark {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.brand-title {
+  font: 700 15px / 1 var(--sans);
+  letter-spacing: -0.01em;
+}
+.modules {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  align-self: stretch;
+}
+.module-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font: 500 16px / 1 var(--sans);
+  text-decoration: none;
+}
+.module-link:hover {
+  color: var(--ink);
+}
+.module-link.down {
+  cursor: default;
+}
+.module-link.current {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+/* A dot is only ever a warning: it appears when a module does not answer, and the word is always beside it. */
+.dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--bad);
+}
+.module-link-state {
+  font-size: 12px;
+  color: var(--bad);
+}
+.modulebar-spacer {
+  flex: 1;
+}
+.modulebar-user {
+  color: var(--muted);
+  font-size: 13px;
+}
+.modulebar-signout {
+  font-size: 13px;
+}
+
+/* Band two: the entries of the module you are in, and the controls that area puts beside them. */
+.sectionbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 46px;
+  padding: 0 24px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--rule);
+  position: sticky;
+  top: 52px;
+  z-index: 19;
+}
+.sectionbar-label {
+  color: var(--muted);
+  font-size: 13px;
+}
+.tabs {
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+/* The fade only exists when the tabs really go past the border: a row that fits has no shadow of a promise. */
+.tabs.faded {
+  mask-image: linear-gradient(to right, var(--ink) calc(100% - 24px), transparent);
+}
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+.tab {
+  padding: 8px 12px;
+  border-radius: 8px;
+  color: var(--muted);
+  font: 500 16px / 1.2 var(--sans);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.tab:hover {
+  color: var(--ink);
+}
+.tab.current {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.sectionbar-controls {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.sectionbar-controls[hidden] {
+  display: none;
+}
+
+/* The keyboard has to be able to see where it is, in both bands. */
+.modulebar a:focus-visible,
+.modulebar button:focus-visible,
+.sectionbar a:focus-visible,
+.sectionbar button:focus-visible,
+.sectionbar select:focus-visible,
+.sectionbar input:focus-visible,
+.module-card a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+main {
+  min-width: 0;
+}
+
+.home {
+  padding: 28px 32px 40px;
+  display: grid;
+  gap: 20px;
+  align-content: start;
+  max-width: 1280px;
+  margin: 0 auto;
+}
+.home-intro {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 16px;
+}
+.module-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+}
+.module-card {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  padding: 20px;
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+}
+.module-card header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.module-card h2 {
+  text-wrap: balance;
+  margin: 0;
+  font: 700 17px / 1.2 var(--sans);
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+.module-card p {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.module-health {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.module-version {
+  font: 11px / 1 var(--mono);
+  color: var(--muted);
+}
+.module-open {
+  justify-self: start;
+  padding: 8px 12px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 8px;
+  color: var(--ink);
+  font: 600 13px / 1.2 var(--sans);
+  text-decoration: none;
+}
+.module-open:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.module-down {
+  background: var(--sunk);
+  border-style: dashed;
+}
+.module-down h2,
+.module-down p {
+  color: var(--muted);
+}
+
+/* Only for a screen reader: a label that must be there and must not be seen. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The selector of modules exists for narrow screens only; on a wide one the links are the navigation. */
+.modulebar .module-select {
+  display: none;
+}
+.modulebar .module-select select {
+  height: 32px;
+  max-width: 60vw;
+  border: 1px solid var(--rule-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 500 16px / 1.2 var(--sans);
+  padding: 0 8px;
+}
+
+/* Narrow: the modules become a selector, and nothing of the shell is wider than the screen. */
+@media (max-width: 760px) {
+  .modulebar {
+    gap: 12px;
+    padding: 0 12px;
+  }
+  .modules {
+    display: none;
+  }
+  .modulebar .module-select {
+    display: block;
+  }
+  .modulebar-user {
+    display: none;
+  }
+  .sectionbar {
+    top: 52px;
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .home {
+    padding: 20px 12px 32px;
+  }
+  /* The content never pushes the page sideways: a wide table scrolls inside its own box. */
+  .shell,
+  .shell main,
+  .home,
+  .module-grid {
+    max-width: 100vw;
+    min-width: 0;
+  }
+  .module-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .module-card {
+    min-width: 0;
+  }
+}
+
+/*
+ * One page recipe for every area: the same maximum width, margin and header. A module does not choose its own frame.
+ */
+.page {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 24px;
+  min-width: 0;
+}
+.page-head,
+.page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 0 0 16px;
+}
+.page-head h1,
+.page-header h1,
+.page-title {
+  margin: 0;
+  font: 600 20px / 1.25 var(--sans);
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+.page-subtitle,
+.cell-sub {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* A trace table or chart reads better wide; the prose under a title keeps the page's own measure. */
+.page-wide {
+  max-width: 1600px;
+}
+.page-wide .page-subtitle {
+  max-width: 72ch;
+}
+
+/* Two values of one row: separate fields, not one string with a dot between them. */
+.fields {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.field {
+  white-space: nowrap;
+}

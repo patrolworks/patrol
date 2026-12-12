@@ -1,0 +1,13 @@
+/*
+ * Shared Archify components and shell for OmniPatrol and TracePatrol. The apps import this file and nothing else; the
+ * rules it used to hold are one file per area, in the order below. The order is the cascade: a file may move only with
+ * the screens checked, and no file may pass the 600-line ceiling of README.md.
+ *
+ * tokens (colour, type, spacing) are `archify-tokens.css`, which is imported first by the app.
+ */
+@import "./archify-base.css";
+@import "./archify-shell.css";
+@import "./archify-panels.css";
+@import "./archify-data.css";
+@import "./archify-states.css";
+@import "./archify-responsive.css";

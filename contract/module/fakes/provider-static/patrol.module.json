@@ -1,0 +1,48 @@
+{
+  "id": "fake-static",
+  "title": "Fake static provider",
+  "version": "1.0.0",
+  "health": {
+    "live": "/health/live",
+    "ready": "/health"
+  },
+  "services": [
+    {
+      "name": "fake-static",
+      "command": "bun fake.ts serve"
+    }
+  ],
+  "secrets": ["TOKEN"],
+  "credentials": [
+    {
+      "secret": "TOKEN",
+      "role": "read"
+    }
+  ],
+  "config": "fake-static.yaml",
+  "database": null,
+  "lifecycle": {
+    "install": "bun fake.ts noop",
+    "upgrade": "bun fake.ts noop",
+    "rollback": "bun fake.ts noop",
+    "verify": "bun fake.ts noop",
+    "configure": "bun fake.ts configure",
+    "pending": "bun fake.ts pending",
+    "doctor": "bun fake.ts doctor"
+  },
+  "offers": [
+    {
+      "name": "fake-context",
+      "grant": "static",
+      "credential": "TOKEN",
+      "urls": {
+        "mcp": {
+          "path": "/mcp"
+        }
+      }
+    }
+  ],
+  "listen": {
+    "port": 3901
+  }
+}

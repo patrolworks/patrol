@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "module": "omnipatrol",
+  "instance": "example-host",
+  "state_dir": "/home/example/.patrol",
+  "mirrors": "/home/example/.patrol/mirrors",
+  "github": {
+    "owner": "acme",
+    "app_login": "acme-patrol[bot]",
+    "project": {
+      "number": 1,
+      "stage_field": "Status"
+    }
+  },
+  "repositories": {
+    "acme/api": {
+      "operators": ["alice", "bob"],
+      "required_checks": ["lint", "test"]
+    },
+    "acme/web": {
+      "operators": ["alice"],
+      "required_checks": ["test"]
+    }
+  },
+  "settings": {},
+  "installed": {
+    "contextpatrol": {
+      "url": "http://127.0.0.1:3212"
+    },
+    "omnipatrol": {
+      "url": "http://127.0.0.1:3204"
+    },
+    "tracepatrol": {
+      "url": "http://127.0.0.1:3202"
+    }
+  },
+  "integrations": {
+    "context": {
+      "provider": "contextpatrol",
+      "urls": {
+        "mcp": "http://127.0.0.1:3212/mcp"
+      },
+      "secret_env": "PATROL_OMNIPATROL_CONTEXT_TOKEN"
+    },
+    "telemetry": {
+      "provider": "tracepatrol",
+      "urls": {
+        "otlp": "http://127.0.0.1:4318",
+        "query": "http://127.0.0.1:3202/mcp"
+      },
+      "secret_env": "PATROL_OMNIPATROL_TRACEPATROL_TOKEN"
+    }
+  }
+}

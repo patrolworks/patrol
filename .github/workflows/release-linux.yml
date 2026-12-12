@@ -1,0 +1,251 @@
+# A release validated on a disposable Ubuntu, at the pins `modules.json` publishes: the base at its own pin, and then
+# the modules installed by the base that is installed — no development head, and no second resolution of the base's SHA.
+# The setup is checked, the doctor proves the login, the health of every module and of the shell, a second install
+# changes nothing, every module is rotated and removed again with its data kept, and the engine is empty at the end.
+# Dispatched, not triggered: a tag follows green evidence, never the other way round.
+#
+# The five cases run on both architectures, and each one says which profile it is proving:
+# - `full`: the case is a gate of this release.
+# - `partial`: the sandbox of OmniPatrol cannot run here for a cause this machine cannot fix (x86_64 has no arm64
+#   sandbox), so only the causes it names are excused (`scripts/install-e2e/linux.ts`, `doctorExcuses`). A partial or
+#   blocked case fails its own job: there is no switch that turns a diagnosis into a gate, and a release with one is not
+#   green.
+# - `blocked`: the case needs a tool the runner does not have (the OpenShell CLI on arm64 to build the sandbox image).
+#   The job fails with that sentence instead of installing a fake, and the summary says so.
+name: release-linux
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The revision to validate - a tag, a branch or a commit; empty for the one dispatched
+        type: string
+        required: false
+        default: ""
+      require_systemd:
+        description: Fail a case whose platform proof fell back to supervised processes (systemd must be proven)
+        type: boolean
+        required: false
+        default: false
+      only:
+        description: A subset of the matrix - `case` for both legs, `case:x64` or `case:arm64` for one; empty runs the matrix
+        type: string
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: release-linux-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  # `matrix` does not exist in a job-level `if`, so the cases are chosen here, from the input alone.
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.cases.outputs.matrix }}
+    steps:
+      - id: cases
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -eu
+          entry() {
+            case "$1" in
+              base) printf '{"os":"ubuntu-24.04","case":"base","arch":"x64","profile":"full","minutes":20},{"os":"ubuntu-24.04-arm","case":"base","arch":"arm64","profile":"full","minutes":20}' ;;
+              tracepatrol) printf '{"os":"ubuntu-24.04","case":"tracepatrol","arch":"x64","profile":"full","minutes":25},{"os":"ubuntu-24.04-arm","case":"tracepatrol","arch":"arm64","profile":"full","minutes":25}' ;;
+              contextpatrol) printf '{"os":"ubuntu-24.04","case":"contextpatrol","arch":"x64","profile":"full","minutes":25},{"os":"ubuntu-24.04-arm","case":"contextpatrol","arch":"arm64","profile":"full","minutes":25}' ;;
+              omnipatrol) printf '{"os":"ubuntu-24.04","case":"omnipatrol","arch":"x64","profile":"partial","minutes":30},{"os":"ubuntu-24.04-arm","case":"omnipatrol","arch":"arm64","profile":"blocked","minutes":10}' ;;
+              all) printf '{"os":"ubuntu-24.04","case":"all","arch":"x64","profile":"partial","minutes":45},{"os":"ubuntu-24.04-arm","case":"all","arch":"arm64","profile":"blocked","minutes":10}' ;;
+              *)
+                echo "release-linux: '$1' is not a case of this workflow (base, omnipatrol, tracepatrol, contextpatrol, all)" >&2
+                return 1
+                ;;
+            esac
+          }
+          asked="${ONLY:-}"
+          if [ -n "${asked//[[:space:]]/}" ]; then
+            IFS=',' read -r -a names <<< "$asked"
+          else
+            names=(base omnipatrol tracepatrol contextpatrol all)
+          fi
+          entries=''
+          seen=''
+          for raw in "${names[@]}"; do
+            name="${raw//[[:space:]]/}"
+            if [ -z "$name" ]; then continue; fi
+            # `case` takes both legs; `case:arch` takes one of them, so a diagnostic can be exactly one job per case.
+            case_name="${name%%:*}"
+            arch="${name#"$case_name"}"
+            arch="${arch#:}"
+            if [ -n "$arch" ] && [ "$arch" != "x64" ] && [ "$arch" != "arm64" ]; then
+              echo "release-linux: '$arch' is not an arch of this workflow (x64, arm64)" >&2
+              exit 1
+            fi
+            case ",$seen," in *",$name,"*) continue ;; esac
+            seen="$seen,$name"
+            chosen="$(entry "$case_name")"
+            if [ -n "$arch" ]; then
+              kept=''
+              IFS='}' read -r -a legs <<< "$chosen"
+              for leg in "${legs[@]}"; do
+                leg="${leg#,}"
+                [ -z "$leg" ] && continue
+                case "$leg" in *"\"arch\":\"$arch\""*) kept="${kept:+$kept,}$leg}" ;; esac
+              done
+              chosen="$kept"
+            fi
+            entries="${entries:+$entries,}$chosen"
+          done
+          if [ -z "$entries" ]; then
+            echo "release-linux: no case was asked for" >&2
+            exit 1
+          fi
+          if [ -z "${entries//[[:space:],]/}" ]; then
+            echo "release-linux: no case of this matrix matches the request" >&2
+            exit 1
+          fi
+          echo "matrix={\"include\":[$entries]}" >> "$GITHUB_OUTPUT"
+  # The suite, once per architecture, in the lane's own environment: the release's base at its pin, a PostgreSQL 17 on the
+  # default test port, an empty HOME. What it proves is a tree, and an install may skip its own check only for that tree.
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:55432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      PATROL_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:55432/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
+      - name: The base of this release, and the tree it carries
+        id: tree
+        run: |
+          set -eu
+          base=$(bun -e 'console.log(require("./modules.json").release.modules.patrol.sha)')
+          echo "base=$base"
+          git fetch --quiet origin "$base"
+          git checkout --quiet --detach "$base"
+          echo "tree=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
+      - run: bun install --frozen-lockfile
+      - name: The suite of the release base, on this architecture
+        env:
+          HOME: ${{ runner.temp }}/check-home
+        run: |
+          mkdir -p "$HOME"
+          bun run check
+  release:
+    name: release ${{ matrix.case }} (${{ matrix.os }})
+    needs: [preflight, check]
+    runs-on: ${{ matrix.os }}
+    # One budget for the job, above the case's own: the platform proof, the checkout, the diagnosis before and after.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - name: The pins this release publishes
+        run: bun -e 'const r = require("./modules.json").release.modules; for (const id of ["patrol","omnipatrol","tracepatrol","contextpatrol"]) if (!/^[0-9a-f]{40}$/.test(r[id]?.sha ?? "")) { console.error(`modules.json has no pin for ${id}`); process.exit(1) }'
+      - name: Prove Docker, bun, git and a service manager
+        id: proof
+        run: bun scripts/install-e2e/runner.ts
+      - name: What the runner holds before the case
+        if: always()
+        timeout-minutes: 1
+        run: |
+          ps -eo pid,ppid,pgid,sid,etimes,cmd --forest | head -120 || true
+          docker ps -a || true
+          docker volume ls || true
+          docker network ls || true
+          dmesg | tail -20 2>/dev/null || true
+      - name: Install at the published pins, prove it, reinstall, rotate and remove
+        # The case's own budget, from the matrix: `all` installs the base, three modules, removes them and reinstalls
+        # each through the installed base — the measured run needed about eighteen minutes, and a fixed fifteen cut it.
+        timeout-minutes: ${{ matrix.minutes }}
+        env:
+          PATROL_SERVICE_MANAGER: ${{ steps.proof.outputs.manager }}
+          PATROL_LINUX_CASE: ${{ matrix.case }}
+          PATROL_LINUX_ARCH: ${{ matrix.arch }}
+          PATROL_LINUX_PROFILE: ${{ matrix.profile }}
+          PATROL_LINUX_MINUTES: ${{ matrix.minutes }}
+          # The check job of this run proved this tree: the install may skip the suite, and only for it.
+          PATROL_CHECK_PROVEN_TREE: ${{ needs.check.outputs.tree }}
+          # A run that fell back to foreground is a portability check; it is never read as a systemd proof.
+          PATROL_LINUX_REQUIRE_MANAGER: ${{ inputs.require_systemd && 'systemd' || '' }}
+          PATROL_LINUX_RELEASE: "1"
+          # What this job proves is an install, its services, the doctor and the data; the sandbox provider answers
+          # discovery only, so no agent is claimed to have run.
+          PATROL_LINUX_HARNESS: fake
+        run: bun scripts/install-e2e/linux.ts
+      - name: Keep what each step printed
+        if: always()
+        timeout-minutes: 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: patrol-steps-${{ matrix.case }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/patrol-step-*.log
+            ${{ runner.temp }}/patrol-run.json
+          if-no-files-found: ignore
+      - name: What the runner and the engine hold when the case is over
+        if: always()
+        timeout-minutes: 2
+        run: |
+          ps -eo pid,ppid,pgid,sid,etimes,cmd --forest | head -120 || true
+          docker ps -a || true
+          docker volume ls || true
+          docker network ls || true
+          dmesg | tail -20 2>/dev/null || true
+
+  summary:
+    name: release-linux
+    needs: [preflight, check, release]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Every case of this dispatch
+        env:
+          RESULT: ${{ needs.release.result }}
+          CHECK: ${{ needs.check.result }}
+          ONLY: ${{ inputs.only }}
+          MATRIX: ${{ needs.preflight.outputs.matrix }}
+        run: |
+          echo "release validation: $RESULT (check: $CHECK)"
+          # The suite of the release base is a gate of its own: a red check makes the release red, and an install that
+          # skipped it only did so for that proven tree.
+          [ "$CHECK" = success ] || { echo "::error::the check job did not pass"; exit 1; }
+          # A release is green when everything it claims to support passed; the cases the matrix declares as a
+          # diagnosis are green too, and named here so nobody reads them as support.
+          printf '%s' "$MATRIX" | jq -r '.include[] | select(.profile != "full") | "diagnostic: \(.case) (\(.arch)) - \(.profile)"' || true
+          # A scope of cases is a diagnostic, not the release: what it proves is those cases, and it says so.
+          if [ -n "${ONLY//[[:space:]]/}" ]; then
+            echo "::warning::partial dispatch (only=${ONLY}) - not a release gate"
+            echo "partial dispatch (only=${ONLY}) - not a release gate"
+          fi
+          [ "$RESULT" = success ]
