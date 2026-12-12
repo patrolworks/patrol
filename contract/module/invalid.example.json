@@ -1,0 +1,26 @@
+{
+  "id": "example",
+  "version": "1.0.0",
+  "health": {
+    "live": "/health/live",
+    "ready": "/health"
+  },
+  "services": [
+    {
+      "name": "example",
+      "command": "deployment/service/run.sh run"
+    }
+  ],
+  "secrets": ["TOKEN"],
+  "config": "example.yaml",
+  "database": "postgres",
+  "lifecycle": {
+    "install": "bun run install",
+    "upgrade": "bun run upgrade",
+    "rollback": "bun run rollback",
+    "verify": "bun run verify"
+  },
+  "listen": {
+    "port": 3100
+  }
+}

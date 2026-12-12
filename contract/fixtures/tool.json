@@ -1,0 +1,97 @@
+{
+  "signal": "traces",
+  "body": {
+    "resourceSpans": [
+      {
+        "resource": {
+          "attributes": [
+            {
+              "key": "service.name",
+              "value": {
+                "stringValue": "patrol"
+              }
+            },
+            {
+              "key": "service.namespace",
+              "value": {
+                "stringValue": "patrol-acme_calc"
+              }
+            },
+            {
+              "key": "deployment.environment.name",
+              "value": {
+                "stringValue": "local"
+              }
+            }
+          ]
+        },
+        "scopeSpans": [
+          {
+            "scope": {
+              "name": "patrol",
+              "version": "1"
+            },
+            "spans": [
+              {
+                "traceId": "0af7651916cd43dd8448eb211c80319c",
+                "spanId": "2222222222222222",
+                "name": "execute_tool Bash",
+                "kind": 1,
+                "startTimeUnixNano": "1795836000000000000",
+                "endTimeUnixNano": "1795836042000000000",
+                "status": {
+                  "code": 1
+                },
+                "attributes": [
+                  {
+                    "key": "gen_ai.conversation.id",
+                    "value": {
+                      "stringValue": "example-host-t5x2k1/P-7"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.operation.name",
+                    "value": {
+                      "stringValue": "execute_tool"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.agent.name",
+                    "value": {
+                      "stringValue": "developer"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.tool.name",
+                    "value": {
+                      "stringValue": "Bash"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.tool.type",
+                    "value": {
+                      "stringValue": "extension"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.tool.call.id",
+                    "value": {
+                      "stringValue": "call-1"
+                    }
+                  },
+                  {
+                    "key": "patrol.execution_id",
+                    "value": {
+                      "stringValue": "e-claude"
+                    }
+                  }
+                ],
+                "parentSpanId": "b7ad6b7169203331"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

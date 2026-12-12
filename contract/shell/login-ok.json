@@ -1,0 +1,19 @@
+{
+  "exchange": "POST /auth/login with the right password",
+  "request": {
+    "method": "POST",
+    "path": "/auth/login",
+    "csrf": true,
+    "username": "ada",
+    "password": "<generated at run time>"
+  },
+  "response": {
+    "status": 204,
+    "body": null,
+    "setCookie": {
+      "name": "patrol_session",
+      "flags": ["HttpOnly", "Secure", "SameSite=Strict", "Path=/"],
+      "valuePattern": "^[A-Za-z0-9_-]{43}$"
+    }
+  }
+}

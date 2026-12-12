@@ -1,0 +1,187 @@
+{
+  "signal": "traces",
+  "body": {
+    "resourceSpans": [
+      {
+        "resource": {
+          "attributes": [
+            {
+              "key": "service.name",
+              "value": {
+                "stringValue": "patrol"
+              }
+            },
+            {
+              "key": "service.namespace",
+              "value": {
+                "stringValue": "patrol-acme_calc"
+              }
+            },
+            {
+              "key": "deployment.environment.name",
+              "value": {
+                "stringValue": "local"
+              }
+            }
+          ]
+        },
+        "scopeSpans": [
+          {
+            "scope": {
+              "name": "patrol",
+              "version": "1"
+            },
+            "spans": [
+              {
+                "traceId": "1bf7651916cd43dd8448eb211c80319d",
+                "spanId": "c8ad6b7169203332",
+                "name": "invoke_agent scout",
+                "kind": 3,
+                "startTimeUnixNano": "1795836000000000000",
+                "endTimeUnixNano": "1795836042000000000",
+                "status": {
+                  "code": 1
+                },
+                "attributes": [
+                  {
+                    "key": "gen_ai.conversation.id",
+                    "value": {
+                      "stringValue": "example-host-t5x2k1/I-1"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.operation.name",
+                    "value": {
+                      "stringValue": "invoke_agent"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.agent.name",
+                    "value": {
+                      "stringValue": "scout"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.provider.name",
+                    "value": {
+                      "stringValue": "openai"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.request.model",
+                    "value": {
+                      "stringValue": "gpt-6.2-sol"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.response.model",
+                    "value": {
+                      "stringValue": "gpt-6.2-sol"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.response.finish_reasons",
+                    "value": {
+                      "arrayValue": {
+                        "values": [
+                          {
+                            "stringValue": "stop"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "key": "gen_ai.usage.input_tokens",
+                    "value": {
+                      "intValue": "76000"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.usage.output_tokens",
+                    "value": {
+                      "intValue": "1900"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.usage.cache_read.input_tokens",
+                    "value": {
+                      "intValue": "60000"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.usage.reasoning.output_tokens",
+                    "value": {
+                      "intValue": "400"
+                    }
+                  },
+                  {
+                    "key": "patrol.instance",
+                    "value": {
+                      "stringValue": "example-host"
+                    }
+                  },
+                  {
+                    "key": "patrol.issue",
+                    "value": {
+                      "stringValue": "acme/calc#7"
+                    }
+                  },
+                  {
+                    "key": "patrol.execution_id",
+                    "value": {
+                      "stringValue": "e-improve"
+                    }
+                  },
+                  {
+                    "key": "patrol.harness",
+                    "value": {
+                      "stringValue": "codex"
+                    }
+                  },
+                  {
+                    "key": "patrol.stage",
+                    "value": {
+                      "stringValue": "improve"
+                    }
+                  },
+                  {
+                    "key": "patrol.slot",
+                    "value": {
+                      "stringValue": "A"
+                    }
+                  },
+                  {
+                    "key": "patrol.attempt",
+                    "value": {
+                      "intValue": "1"
+                    }
+                  },
+                  {
+                    "key": "patrol.effort",
+                    "value": {
+                      "stringValue": "high"
+                    }
+                  },
+                  {
+                    "key": "patrol.memory",
+                    "value": {
+                      "stringValue": "on"
+                    }
+                  },
+                  {
+                    "key": "patrol.config_hash",
+                    "value": {
+                      "stringValue": "c0ffee"
+                    }
+                  }
+                ],
+                "parentSpanId": "1111111111111111"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

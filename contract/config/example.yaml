@@ -1,0 +1,36 @@
+# ~/.config/patrol/patrol.yaml: the one configuration file of a Patrol installation.
+version: 1
+instance: example-host
+state_dir: ~/.patrol
+postgres:
+  port: 5432
+shell:
+  port: 3210
+  trusted_hosts: [patrol.example.test]
+github:
+  owner: acme
+  app_login: acme-patrol[bot]
+  project:
+    number: 1
+    stage_field: Status
+deploy:
+  operators: [alice]
+  # Exact check names: each matrix leg of a patrol branch PR is its own check. On an account without arm
+  # runners the two arm legs never run, and a required check that never runs blocks forever.
+  required_checks:
+    - "test (shard 1, ubuntu-24.04)"
+    - "test (shard 1, ubuntu-24.04-arm)"
+    - "test (shard 2, ubuntu-24.04)"
+    - "test (shard 2, ubuntu-24.04-arm)"
+    - hostile-host
+repositories:
+  acme/web:
+    operators: [alice]
+    required_checks: ["test (shard 1, ubuntu-24.04)"]
+  acme/api:
+    operators: [alice, bob]
+    required_checks: ["test (shard 1, ubuntu-24.04)", hostile-host]
+modules:
+  omnipatrol: {}
+  tracepatrol: {}
+  contextpatrol: {}

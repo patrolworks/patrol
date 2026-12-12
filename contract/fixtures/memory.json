@@ -1,0 +1,122 @@
+{
+  "signal": "traces",
+  "body": {
+    "resourceSpans": [
+      {
+        "resource": {
+          "attributes": [
+            {
+              "key": "service.name",
+              "value": {
+                "stringValue": "patrol"
+              }
+            },
+            {
+              "key": "service.namespace",
+              "value": {
+                "stringValue": "patrol-acme_calc"
+              }
+            },
+            {
+              "key": "deployment.environment.name",
+              "value": {
+                "stringValue": "local"
+              }
+            }
+          ]
+        },
+        "scopeSpans": [
+          {
+            "scope": {
+              "name": "patrol",
+              "version": "1"
+            },
+            "spans": [
+              {
+                "traceId": "0af7651916cd43dd8448eb211c80319c",
+                "spanId": "3333333333333333",
+                "name": "upsert_memory",
+                "kind": 3,
+                "startTimeUnixNano": "1795836000000000000",
+                "endTimeUnixNano": "1795836042000000000",
+                "status": {
+                  "code": 1
+                },
+                "attributes": [
+                  {
+                    "key": "gen_ai.conversation.id",
+                    "value": {
+                      "stringValue": "example-host-t5x2k1/P-7"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.operation.name",
+                    "value": {
+                      "stringValue": "upsert_memory"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.memory.store.id",
+                    "value": {
+                      "stringValue": "patrol-acme_calc"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.memory.record.id",
+                    "value": {
+                      "stringValue": "selection:s-1:A:finding:0"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.memory.record.count",
+                    "value": {
+                      "intValue": "3"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.memory.records",
+                    "value": {
+                      "stringValue": "[{\"id\": \"selection:s-1:A:finding:0\", \"content\": \"tests[ at src/calc.py]: the tests did not check the result type.\", \"metadata\": {\"tags\": [\"kind:finding\", \"phase:plan\"], \"context\": \"review\", \"occurredAt\": \"2026-11-28T00:00:00Z\", \"issue\": \"7\", \"category\": \"tests\", \"location\": \"src/calc.py\", \"summary\": \"The tests did not check the result type.\"}}, {\"id\": \"selection:s-1:B:finding:1\", \"content\": \"errors[ at src/calc.ts]: a failure result was returned as success.\", \"metadata\": {\"tags\": [\"kind:finding\", \"phase:plan\"], \"context\": \"review\", \"occurredAt\": \"2026-11-28T00:05:00Z\", \"issue\": \"7\", \"category\": \"errors\", \"location\": \"src/calc.ts\", \"summary\": \"A failure result was returned as success.\"}}, {\"id\": \"ci-event:lint:1\", \"content\": \"lint failed on the branch.\", \"metadata\": {\"tags\": [\"kind:ci-failure\", \"phase:build\"], \"context\": \"ci\", \"occurredAt\": \"2026-11-28T00:10:00Z\", \"issue\": \"7\", \"ci_key\": \"lint\", \"ci_sequence\": 1}}]"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "recall": {
+    "request": {
+      "scope": "patrol-acme_calc",
+      "query": "result type tests",
+      "tags": ["phase:plan"],
+      "maxTokens": 1500
+    },
+    "response": {
+      "memories": [
+        {
+          "documentId": "selection:s-1:B:finding:1",
+          "text": "errors[ at src/calc.ts]: a failure result was returned as success.",
+          "kind": "finding",
+          "occurredAt": "2026-11-28T00:05:00Z",
+          "tags": ["kind:finding", "phase:plan"],
+          "sessionId": "example-host-t5x2k1/P-7",
+          "proofCount": 1,
+          "score": 0.333
+        },
+        {
+          "documentId": "selection:s-1:A:finding:0",
+          "text": "tests[ at src/calc.py]: the tests did not check the result type.",
+          "kind": "finding",
+          "occurredAt": "2026-11-28T00:00:00Z",
+          "tags": ["kind:finding", "phase:plan"],
+          "sessionId": "example-host-t5x2k1/P-7",
+          "proofCount": 1,
+          "score": 1
+        }
+      ]
+    }
+  }
+}

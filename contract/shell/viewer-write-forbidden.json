@@ -1,0 +1,15 @@
+{
+  "exchange": "POST /api/patrol/cards as a viewer",
+  "request": {
+    "method": "POST",
+    "path": "/api/patrol/cards",
+    "session": "viewer",
+    "csrf": true,
+    "body": { "repository": "acme/calc", "title": "A card" }
+  },
+  "response": {
+    "status": 403,
+    "body": { "error": { "code": "forbidden", "message": "forbidden" } }
+  },
+  "note": "The route is in the operator allowlist; a viewer never reaches the module for it."
+}

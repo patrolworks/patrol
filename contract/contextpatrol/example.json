@@ -1,0 +1,57 @@
+{
+  "request": {
+    "repository": "example/project",
+    "commitSha": "0123456789012345678901234567890123456789",
+    "task": "Plan database read-only access",
+    "maxBytes": 12000,
+    "profile": "implementation"
+  },
+  "response": {
+    "commitSha": "0123456789012345678901234567890123456789",
+    "files": [
+      {
+        "path": "src/board.ts",
+        "language": "typescript",
+        "references": ["literal import at line 1 resolves to src/store.ts"],
+        "excerpt": "import { open } from './store';"
+      },
+      {
+        "path": "src/store.ts",
+        "language": "typescript",
+        "references": ["task content terms: database"]
+      }
+    ],
+    "imports": [{ "from": "src/board.ts", "to": "src/store.ts" }],
+    "truncated": false,
+    "coverage": { "graph": ["typescript"], "lexical": [] }
+  },
+  "documentationRequest": {
+    "library": "react",
+    "version": "18.x",
+    "query": "useEffect cleanup",
+    "maxBytes": 12000
+  },
+  "documentationResponse": {
+    "library": "react",
+    "version": "18.x",
+    "pages": [
+      {
+        "title": "useEffect",
+        "url": "https://react.dev/reference/react/useEffect",
+        "excerpt": "The cleanup function runs before the effect runs again."
+      }
+    ],
+    "truncated": false
+  },
+  "repositoryDocumentationRequest": {
+    "repository": "example/project",
+    "commitSha": "0123456789012345678901234567890123456789",
+    "maxBytes": 12000
+  },
+  "repositoryDocumentationResponse": {
+    "repository": "example/project",
+    "commitSha": "0123456789012345678901234567890123456789",
+    "markdown": "# File Summary\n\n## File: src/board.ts\n",
+    "truncated": false
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "repositories": {
+    "repositories": [
+      {
+        "repo": "example/project",
+        "snapshots": 1,
+        "latest": { "sha": "0123456789012345678901234567890123456789", "at": "2026-01-01T00:00:00Z" }
+      }
+    ]
+  },
+  "snapshots": {
+    "snapshots": [
+      {
+        "sha": "0123456789012345678901234567890123456789",
+        "at": "2026-01-01T00:00:00Z",
+        "files": 1,
+        "imports": 0,
+        "cycles": 0
+      }
+    ],
+    "next": null
+  },
+  "snapshot": {
+    "sha": "0123456789012345678901234567890123456789",
+    "at": "2026-01-01T00:00:00Z",
+    "summary": { "files": 1, "imports": 0, "cycles": 0, "signals": ["typescript"] },
+    "documents": [{ "path": "src/main.ts", "kind": "typescript", "bytes": 16 }]
+  }
+}

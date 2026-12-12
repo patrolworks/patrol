@@ -1,0 +1,2 @@
+{"id":"harness:codex","title":"Sign in to Codex","how":"patrol setup","blocking":true}
+{"id":"tool:ocr","title":"Install ocr 1.14.7","how":"patrol setup","blocking":false}

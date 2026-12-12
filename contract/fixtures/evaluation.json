@@ -1,0 +1,73 @@
+{
+  "signal": "logs",
+  "body": {
+    "resourceLogs": [
+      {
+        "resource": {
+          "attributes": [
+            {
+              "key": "service.name",
+              "value": {
+                "stringValue": "patrol"
+              }
+            },
+            {
+              "key": "service.namespace",
+              "value": {
+                "stringValue": "patrol-acme_calc"
+              }
+            },
+            {
+              "key": "deployment.environment.name",
+              "value": {
+                "stringValue": "local"
+              }
+            }
+          ]
+        },
+        "scopeLogs": [
+          {
+            "scope": {
+              "name": "patrol",
+              "version": "1"
+            },
+            "logRecords": [
+              {
+                "timeUnixNano": "1795836042000000000",
+                "traceId": "0af7651916cd43dd8448eb211c80319c",
+                "spanId": "b7ad6b7169203331",
+                "eventName": "gen_ai.evaluation.result",
+                "attributes": [
+                  {
+                    "key": "gen_ai.conversation.id",
+                    "value": {
+                      "stringValue": "example-host-t5x2k1/P-7"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.evaluation.name",
+                    "value": {
+                      "stringValue": "build.tests"
+                    }
+                  },
+                  {
+                    "key": "gen_ai.evaluation.score.value",
+                    "value": {
+                      "doubleValue": 4.0
+                    }
+                  },
+                  {
+                    "key": "gen_ai.evaluation.explanation",
+                    "value": {
+                      "stringValue": "Covers the failure case."
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

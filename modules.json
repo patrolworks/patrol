@@ -1,0 +1,106 @@
+{
+  "release": {
+    "name": "1.0.0",
+    "contracts": {
+      "shell": "1",
+      "module": "2",
+      "database": "1",
+      "runtime": "1.1",
+      "config": "1.1",
+      "trace": "1",
+      "context": "1",
+      "correlation": "1",
+      "redact": "1"
+    },
+    "modules": {},
+    "destinations": {
+      "provisional": false,
+      "owner": "patrolworks",
+      "urlTemplate": "https://github.com/{owner}/{repository}",
+      "repositories": {
+        "patrol": "patrol",
+        "omnipatrol": "omnipatrol",
+        "tracepatrol": "tracepatrol",
+        "contextpatrol": "contextpatrol"
+      }
+    }
+  },
+  "tooling": {
+    "dir": "tooling",
+    "self": {
+      "packageName": "patrol"
+    },
+    "files": {
+      ".gitignore": ".gitignore",
+      "biome.json": "biome.json",
+      "ci.yml": ".github/workflows/ci.yml",
+      "tsconfig.base.json": "tsconfig.base.json"
+    }
+  },
+  "manifest": {
+    "dir": "contract/module",
+    "destination": "contract/module"
+  },
+  "tracepatrol": {
+    "repository": "https://github.com/patrolworks/tracepatrol",
+    "packageName": "tracepatrol",
+    "correlation": "docs/correlation.md",
+    "contract": {
+      "document": "docs/contract.md",
+      "fixtures": "contract/fixtures",
+      "version": "contract/version"
+    },
+    "install": "optional",
+    "redactContract": "contract/redact"
+  },
+  "omnipatrol": {
+    "repository": "https://github.com/patrolworks/omnipatrol",
+    "packageName": "omnipatrol",
+    "correlation": "docs/correlation.md",
+    "contract": {
+      "document": "docs/tracepatrol-contract.md",
+      "fixtures": "packages/testing/contract",
+      "version": "packages/testing/contract/version"
+    },
+    "contextContract": "packages/host/src/contextpatrol/contract",
+    "install": "optional",
+    "redactContract": "contract/redact"
+  },
+  "patrol": {
+    "repository": "https://github.com/patrolworks/patrol",
+    "packageName": "patrol",
+    "install": "base"
+  },
+  "contextpatrol": {
+    "repository": "https://github.com/patrolworks/contextpatrol",
+    "packageName": "contextpatrol",
+    "correlation": "docs/correlation.md",
+    "contextContract": "contract/contextpatrol",
+    "install": "optional",
+    "redactContract": "contract/redact"
+  },
+  "database": {
+    "dir": "contract/database",
+    "destination": "contract/database"
+  },
+  "runtime": {
+    "dir": "contract/runtime",
+    "destination": "contract/runtime"
+  },
+  "config": {
+    "dir": "contract/config",
+    "destination": "contract/config"
+  },
+  "ci": {
+    "dir": "scripts/ci",
+    "destination": "scripts/ci",
+    "files": [
+      "shards.ts",
+      "shards.test.ts",
+      "suite.ts",
+      "suite.test.ts",
+      "hostile-host.ts",
+      "hostile-host.test.ts"
+    ]
+  }
+}

@@ -1,0 +1,75 @@
+# The shared CI of the Patrol family: it only reads, it runs the root scripts, and it needs no secret of the repository
+# — a pull request from a fork runs exactly what a branch of the repository runs. Change it in `patrol/tooling/` and
+# sync it; a copy in a module is never edited by hand.
+#
+# It runs on GitHub's own Ubuntu runner, with the engine that runner already has: the `test` job's PostgreSQL is a
+# Docker service container of its own. Nothing here waits for a machine of anyone's, and nothing here needs a secret.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main, "patrol/cand/**"]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The suite, split by Bun's own `--shard` over every test it discovers and run on both architectures: four short jobs
+  # instead of one long one. The work that does not divide — the typecheck, the lint, the build and the secret scan —
+  # runs once, in the second shard.
+  test:
+    name: test (shard ${{ matrix.shard }}, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        shard: [1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # A disposable PostgreSQL 17 for the suites that need one: trust inside a container that holds nothing, and a
+    # password-less URL the family's `testDatabase` accepts, on the runner's own loopback.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      PATROL_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - run: bun scripts/ci/shards.ts ${{ matrix.shard }}
+      - if: matrix.shard == 2
+        run: bun run typecheck
+      - if: matrix.shard == 2
+        run: bun run lint
+      - if: matrix.shard == 2
+        run: bun run build
+      - if: matrix.shard == 2
+        run: bun run check:secrets
+  # The suite on a host that is already busy: the ports a developer's machine answers on are taken here, the home is
+  # empty, and the only failures allowed are the ones that say no database was given. It is the condition a hosted run
+  # meets and a working machine does not.
+  hostile-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - name: The suite with 5432, 55432 and 3210 taken, and an empty HOME
+        run: bun scripts/ci/hostile-host.ts

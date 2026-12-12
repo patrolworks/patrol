@@ -1,0 +1,16 @@
+.turbo/
+node_modules/
+dist/
+coverage/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.log
+*secrets.env
+patrol.yaml
+shell.yaml
+omnipatrol.yaml
+tracepatrol.yaml
+contextpatrol.yaml
+.config/

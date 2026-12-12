@@ -1,0 +1,10 @@
+# Broken on purpose: `repository` is not a key (it is `repositories`).
+version: 1
+instance: example-host
+github:
+  owner: acme
+deploy:
+  operators: [alice]
+repository:
+  acme/web:
+    operators: [alice]

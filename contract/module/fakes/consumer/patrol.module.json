@@ -1,0 +1,42 @@
+{
+  "id": "fake-consumer",
+  "title": "Fake consumer",
+  "version": "1.0.0",
+  "health": {
+    "live": "/health/live",
+    "ready": "/health"
+  },
+  "services": [
+    {
+      "name": "fake-consumer",
+      "command": "bun fake.ts serve"
+    }
+  ],
+  "secrets": ["CONTEXT_TOKEN", "TELEMETRY_TOKEN", "LLM_TOKEN"],
+  "external": ["LLM_TOKEN"],
+  "config": "fake-consumer.yaml",
+  "database": null,
+  "lifecycle": {
+    "install": "bun fake.ts noop",
+    "upgrade": "bun fake.ts noop",
+    "rollback": "bun fake.ts noop",
+    "verify": "bun fake.ts noop",
+    "configure": "bun fake.ts configure",
+    "pending": "bun fake.ts pending",
+    "doctor": "bun fake.ts doctor",
+    "setup": "bun fake.ts setup"
+  },
+  "uses": [
+    {
+      "name": "fake-context",
+      "secret": "CONTEXT_TOKEN"
+    },
+    {
+      "name": "fake-telemetry",
+      "secret": "TELEMETRY_TOKEN"
+    }
+  ],
+  "listen": {
+    "port": 3904
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "consumer": "omnipatrol",
+  "instance": "example-host",
+  "repositories": ["acme/api", "acme/web"],
+  "role": "read,write"
+}
