@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "patrol-workflow",
+  "version": "1.0.0",
+  "description": "The Patrol workflow: seven personas and the ten themes they share.",
+  "author": "Patrol Works",
+  "license": "MIT",
+  "keywords": ["patrol", "workflow", "personas", "skills", "review"]
+}
