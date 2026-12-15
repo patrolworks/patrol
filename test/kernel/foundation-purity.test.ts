@@ -16,12 +16,16 @@ function sourceFiles(dir: string): string[] {
   return files.sort();
 }
 
+// `node:crypto` (createHash) é hashing puro e determinístico — não abre
+// arquivo, socket, processo, relógio ou aleatoriedade — por isso é a única
+// importação não-relativa permitida no kernel. Todo o resto de `node:*` /
+// `bun:*` / fs / path / os / child_process continua proibido (I/O).
 const FORBIDDEN: Array<[string, RegExp]> = [
   [
     "an absolute/node/bun import",
-    /from\s+["'](?:node:|bun:|fs(?:\/|["'])|path(?:\/|["'])|os(?:\/|["'])|child_process(?:\/|["']))/,
+    /from\s+["'](?:node:(?!crypto["'])|bun:|fs(?:\/|["'])|path(?:\/|["'])|os(?:\/|["'])|child_process(?:\/|["']))/,
   ],
-  ["a non-relative import", /from\s+["'](?!\.)/],
+  ["a non-relative import (except node:crypto)", /from\s+["'](?!\.|node:crypto["'])/],
   ["a side-effect import", /\bimport\s+["']/],
   ["a dynamic import", /\bimport\s*\(/],
   ["a require call", /\brequire\s*\(/],
