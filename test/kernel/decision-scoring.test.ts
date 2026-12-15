@@ -369,6 +369,22 @@ describe("score identity and context", () => {
     expect(codeOf(() => parseWith(score({ candidate: "" })))).toBe("score");
     expect(codeOf(() => parseWith(score({ candidate: "a".repeat(65) })))).toBe("score");
     expect(codeOf(() => parseWith(score({ candidate: "candidate/with/slash" })))).toBe("score");
+    const overlong = "a".repeat(65);
+    expect(
+      codeOf(() =>
+        parseWith(score({ candidate: overlong }), {
+          context: { ...expected, expectedCandidate: overlong },
+        }),
+      ),
+    ).toBe("score");
+    const slash = "candidate/with/slash";
+    expect(
+      codeOf(() =>
+        parseWith(score({ candidate: slash }), {
+          context: { ...expected, expectedCandidate: slash },
+        }),
+      ),
+    ).toBe("score");
     const opaque = score({ candidate: "candidate_A1" });
     expect(
       parseScored(opaque, { context: { ...expected, expectedCandidate: "candidate_A1" } })
