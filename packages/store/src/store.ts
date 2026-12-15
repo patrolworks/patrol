@@ -14,8 +14,35 @@ import {
 import { StoreError } from "./errors.ts";
 import { acquireWriterLock } from "./lock.ts";
 import { applyMigrations, currentVersion } from "./migrations.ts";
+import { readSnapshot } from "./snapshot.ts";
+import {
+  ARTIFACT_ORDER,
+  CARD_ORDER,
+  type CardView,
+  EXECUTION_ORDER,
+  groupByColumn,
+  RECEIPT_ORDER,
+  type ReceiptView,
+  receiptOf,
+  SCORE_ORDER,
+  SELECTION_ORDER,
+  type ArtifactRecord as ViewArtifactRecord,
+  type CardRecord as ViewCardRecord,
+  type ExecutionRecord as ViewExecutionRecord,
+  type ReceiptRecord as ViewReceiptRecord,
+  type ScoreRecord as ViewScoreRecord,
+  type SelectionRecord as ViewSelectionRecord,
+  artifactOf as viewArtifactOf,
+  cardOf as viewCardOf,
+  executionOf as viewExecutionOf,
+  scoreOf as viewScoreOf,
+  selectionOf as viewSelectionOf,
+} from "./views.ts";
 
 export { CARD_COLUMNS, type CardColumn, type CardCursor, type CardState };
+
+/** How long both connections wait for a lock before failing. The writer and the reader share this value. */
+export const DEFAULT_BUSY_TIMEOUT_MS = 2000;
 
 export const EXECUTION_STATUSES = ["running", "accepted", "failed", "cancelled"] as const;
 export type ExecutionStatus = (typeof EXECUTION_STATUSES)[number];
@@ -294,23 +321,32 @@ function digest(data: Uint8Array): string {
  * artifacts, idempotent outbox) and the API is the thin layer the engine and the CLI use.
  */
 export class Store {
+  /** The busy timeout this connection was opened with; the pragma itself is not stored by SQLite. */
+  readonly busyTimeoutMs: number;
   private readonly database: Database;
   private readonly releaseLock: () => void;
   private readonly clock: () => number;
   private closed = false;
 
-  private constructor(database: Database, releaseLock: () => void, clock: () => number) {
+  private constructor(
+    database: Database,
+    releaseLock: () => void,
+    clock: () => number,
+    busyTimeoutMs: number,
+  ) {
     this.database = database;
     this.releaseLock = releaseLock;
     this.clock = clock;
+    this.busyTimeoutMs = busyTimeoutMs;
   }
 
   static open(path: string, options: OpenOptions = {}): Store {
     const clock = options.now ?? (() => Date.now());
+    const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
     if (path === ":memory:") {
       const database = new Database(path, { create: true });
-      const store = new Store(database, () => undefined, clock);
-      store.prepare(options.busyTimeoutMs);
+      const store = new Store(database, () => undefined, clock, busyTimeoutMs);
+      store.prepare(busyTimeoutMs);
       return store;
     }
     mkdirSync(dirname(path), { recursive: true });
@@ -322,15 +358,15 @@ export class Store {
       release();
       asStoreError(error, "the store database could not be opened");
     }
-    const store = new Store(database as Database, release, clock);
-    store.prepare(options.busyTimeoutMs);
+    const store = new Store(database as Database, release, clock, busyTimeoutMs);
+    store.prepare(busyTimeoutMs);
     return store;
   }
 
-  private prepare(busyTimeoutMs: number | undefined): void {
+  private prepare(busyTimeoutMs: number): void {
     try {
       this.database.exec("pragma journal_mode = wal");
-      this.database.exec(`pragma busy_timeout = ${busyTimeoutMs ?? 2000}`);
+      this.database.exec(`pragma busy_timeout = ${busyTimeoutMs}`);
       this.database.exec("pragma foreign_keys = on");
       applyMigrations(this.database, this.clock());
     } catch (error) {
@@ -433,6 +469,87 @@ export class Store {
             .all(column)
     ) as CardRecord[];
     return records.map(cardOf);
+  }
+
+  /**
+   * The read projections below are the same functions the read-only connection uses. Called inside an open
+   * transaction they read that snapshot; called outside one they open their own read transaction, so a board or a
+   * card view is never torn.
+   */
+  board(): CardRow[] {
+    this.assertOpen();
+    return readSnapshot(this.database, () => this.boardInside());
+  }
+
+  boardByColumn(): Record<CardColumn, CardRow[]> {
+    this.assertOpen();
+    return readSnapshot(this.database, () => groupByColumn(this.boardInside()));
+  }
+
+  cardView(key: string): CardView | null {
+    this.assertOpen();
+    return readSnapshot(this.database, () => this.cardViewInside(key));
+  }
+
+  receiptForExecution(executionId: string): ReceiptView | null {
+    this.assertOpen();
+    return readSnapshot(this.database, () => this.receiptInside(executionId));
+  }
+
+  private boardInside(): CardRow[] {
+    const records = this.database
+      .query(`select * from cards ${CARD_ORDER}`)
+      .all() as ViewCardRecord[];
+    return records.map(viewCardOf);
+  }
+
+  private cardViewInside(key: string): CardView | null {
+    const cardRecord = this.database
+      .query("select * from cards where key = ?")
+      .get(key) as ViewCardRecord | null;
+    if (cardRecord === null) return null;
+    const executions = (
+      this.database
+        .query(`select * from executions where card_key = ? ${EXECUTION_ORDER}`)
+        .all(key) as ViewExecutionRecord[]
+    ).map(viewExecutionOf);
+    const artifacts = (
+      this.database
+        .query(`select * from artifacts where card_key = ? ${ARTIFACT_ORDER}`)
+        .all(key) as ViewArtifactRecord[]
+    ).map(viewArtifactOf);
+    const receipts = (
+      this.database
+        .query(`select * from receipts where card_key = ? ${RECEIPT_ORDER}`)
+        .all(key) as ViewReceiptRecord[]
+    ).map(receiptOf);
+    const scores = (
+      this.database
+        .query(
+          `select scores.* from scores join executions on executions.id = scores.execution_id where executions.card_key = ? ${SCORE_ORDER}`,
+        )
+        .all(key) as ViewScoreRecord[]
+    ).map(viewScoreOf);
+    const selections = (
+      this.database
+        .query(`select * from selections where card_key = ? ${SELECTION_ORDER}`)
+        .all(key) as ViewSelectionRecord[]
+    ).map(viewSelectionOf);
+    return {
+      card: viewCardOf(cardRecord),
+      executions,
+      artifacts,
+      receipts,
+      scores,
+      selections,
+    };
+  }
+
+  private receiptInside(executionId: string): ReceiptView | null {
+    const record = this.database
+      .query("select * from receipts where execution_id = ?")
+      .get(executionId) as ViewReceiptRecord | null;
+    return record === null ? null : receiptOf(record);
   }
 
   transitionCard(key: string, cursor: CardCursor): CardRow {

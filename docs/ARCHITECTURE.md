@@ -98,6 +98,25 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   outside the transaction, runs the migration and `foreign_key_check` before commit (a violation rolls back and
   fails with `StoreError("migration")`), and restores and verifies `foreign_keys = 1` on success and failure. The
   pre-0002 schema is not supported beyond this migration.
+  Reading has its own layer. `openStoreReader(path, { busyTimeoutMs })` opens a **read-only** connection
+  (`new Database(path, { readonly: true })`) when the file exists and returns `null` when it does not, so callers
+  keep their `[]`/`null` and no file is ever created. The reader takes **no writer lock**, runs **no migration**
+  and writes nothing; its only pragma is `busy_timeout`, which configures how long that connection waits (the
+  shared default `DEFAULT_BUSY_TIMEOUT_MS = 2000`, the same constant the writer uses; a custom value is accepted on
+  both). The expected schema version is derived from `MIGRATIONS`, never written as a literal, and an absent,
+  older or unknown schema fails closed with `StoreError("migration")` whose message states the version found, the
+  version expected and how to migrate (open the store through a Patrol write path such as `patrol add` or
+  `patrol start`); the handle is closed before the error escapes and nothing is written.
+  Every getter (`board`, `boardByColumn`, `cardView`, `receiptForExecution`) runs the schema check and all of its
+  SELECTs inside **one `BEGIN DEFERRED` read transaction** (`COMMIT`, or `ROLLBACK` on failure, in `finally`), so a
+  board or a card view is one snapshot and a writer committing between two queries cannot produce a torn view; the
+  schema check is the first query precisely because that is where SQLite fixes the snapshot. `boardByColumn` is
+  derived from the same board read. The writer `Store` exposes the same four getters over the same projection
+  functions (`packages/store/src/views.ts` is the only implementation of the mappings, the ordering and the JSON
+  fallback to `null` for an unparsable payload); called inside an open transaction they read that snapshot instead
+  of opening a nested `BEGIN`. `packages/engine/src/read.ts` is a thin wrapper over `openStoreReader` plus those
+  getters and re-exports the view types: it holds no SQL, no driver and no schema records of its own. A read-only
+  connection also reads a WAL store while its `-wal` and `-shm` files are still present.
 - `packages/plugins`: Agent Plugins 1.0 manifest/skills validation plus persona agent files, digest and
   `skills_used`. Personas are agent markdown files; skills are cohesive reusable themes. The seven product
   personas ship one per plugin (`plugins/patrol-<persona>/`) over ten unique themes, with shared themes copied
