@@ -257,7 +257,15 @@ describe("CLI fake Spec vertical", () => {
       const digest = String(producerPayload.rubric_sha256);
       expect(digest).toMatch(/^[0-9a-f]{64}$/);
       expect(asRecord(reviewerPayload.blind).rubric_sha256).toBe(digest);
-      expect(asRecord(reviewerPayload.score).rubric_sha256).toBe(digest);
+      const scoreReceipt = asRecord(reviewerPayload.score);
+      const rawScore = asRecord(scoreReceipt.raw);
+      const normalizedScore = asRecord(scoreReceipt.normalized);
+      expect(rawScore.schema_version).toBe(1);
+      expect(rawScore.status).toBe("scored");
+      expect(rawScore.rubric_sha256).toBe(digest);
+      expect(normalizedScore.rubric_sha256).toBe(digest);
+      expect(Object.hasOwn(rawScore, "adjusted")).toBe(false);
+      expect(Object.hasOwn(normalizedScore, "adjusted")).toBe(false);
       expect(asRecord(reviewerPayload.decision).winner).toBe("A");
       const persona = asRecord(producerPayload.persona);
       expect(persona.agent).toBe("patrol-workflow:analyst");

@@ -16,6 +16,7 @@ import {
   validateRubric,
   validateScoreResult,
   validateTaskEnvelope,
+  validateWithSchema,
 } from "../../packages/contracts/src/index.ts";
 
 const ROOT = join(import.meta.dir, "../../packages/contracts");
@@ -37,10 +38,67 @@ describe("versioned JSON Schemas", () => {
     }
   });
 
-  test("every schema refuses unknown keys at the root", () => {
+  test("every schema is closed at the root or in every oneOf branch", () => {
     for (const schema of Object.values(SCHEMAS)) {
-      expect(schema.additionalProperties).toBe(false);
+      if (Array.isArray(schema.oneOf)) {
+        expect(schema.oneOf.length).toBeGreaterThan(0);
+        for (const item of schema.oneOf) {
+          const branch = item as JsonSchema;
+          expect(branch.additionalProperties).toBe(false);
+        }
+      } else {
+        expect(schema.additionalProperties).toBe(false);
+      }
     }
+  });
+
+  test("the ScoreResult schema is a closed oneOf of scored and blocked branches", () => {
+    const schema = SCHEMAS["score-result.schema.json"];
+    expect(Array.isArray(schema.oneOf)).toBe(true);
+    const branches = schema.oneOf as JsonSchema[];
+    expect(branches).toHaveLength(2);
+    expect((schema.$defs as Record<string, JsonSchema>).input).toBeDefined();
+    expect(
+      branches.map((branch) => (branch.properties as Record<string, JsonSchema>).status),
+    ).toEqual([{ const: "scored" }, { const: "blocked" }]);
+  });
+});
+
+describe("schema walker oneOf", () => {
+  test("requires exactly one branch: none or both is an error", () => {
+    const schema: JsonSchema = {
+      oneOf: [
+        { type: "object", required: ["a"], properties: { a: { type: "string" } } },
+        { type: "object", required: ["b"], properties: { b: { type: "string" } } },
+      ],
+    };
+    expect(validateWithSchema(schema, { a: "x" })).toEqual([]);
+    expect(validateWithSchema(schema, { b: "y" })).toEqual([]);
+    expect(validateWithSchema(schema, {}).length).toBeGreaterThan(0);
+    expect(validateWithSchema(schema, { a: "x", b: "y" }).length).toBeGreaterThan(0);
+  });
+
+  test("resolves $ref against the root schema inside oneOf branches", () => {
+    const schema: JsonSchema = {
+      oneOf: [
+        {
+          type: "object",
+          additionalProperties: false,
+          required: ["item"],
+          properties: { item: { $ref: "#/$defs/item" } },
+        },
+      ],
+      $defs: {
+        item: {
+          type: "object",
+          additionalProperties: false,
+          required: ["id"],
+          properties: { id: { type: "string" } },
+        },
+      },
+    };
+    expect(validateWithSchema(schema, { item: { id: "x" } })).toEqual([]);
+    expect(validateWithSchema(schema, { item: {} }).length).toBeGreaterThan(0);
   });
 });
 
@@ -57,10 +115,27 @@ describe("valid fixtures", () => {
     expect(assertProducerResult(value).status).toBe("succeeded");
   });
 
-  test("ScoreResult", () => {
+  test("ScoreResult scored", () => {
     const value = json("fixtures/valid/score-result.json");
     expect(validateScoreResult(value)).toEqual([]);
     expect(assertScoreResult(value).candidate).toBe("B");
+    expect(assertScoreResult(value).status).toBe("scored");
+  });
+
+  test("ScoreResult blocked has no categories/findings keys", () => {
+    const value = json<Record<string, unknown>>("fixtures/valid/score-result-blocked.json");
+    expect(validateScoreResult(value)).toEqual([]);
+    const result = assertScoreResult(value);
+    expect(result.status).toBe("blocked");
+    expect(result.candidate).toBe("candidate_A1");
+    expect(Object.hasOwn(value, "categories")).toBe(false);
+    expect(Object.hasOwn(value, "findings")).toBe(false);
+  });
+
+  test("ScoreResult scored with 4 + finding is shape-valid (kernel lowers to 3)", () => {
+    const value = json("fixtures/valid/score-result-four-with-finding.json");
+    expect(validateScoreResult(value)).toEqual([]);
+    expect(assertScoreResult(value).status).toBe("scored");
   });
 
   test("Rubric (patrol.rubric.v1)", () => {
@@ -74,6 +149,16 @@ describe("valid fixtures", () => {
     expect(validateRubric(value)).toEqual([]);
     expect(assertRubric(value).schema).toBe("patrol.rubric.v1");
   });
+});
+
+test("a score <=2 without a finding is accepted by the contract shape (kernel enforces rubric context)", () => {
+  const value = json<Record<string, unknown>>("fixtures/valid/score-result.json");
+  value.findings = [];
+  (value.categories as Record<string, { score: number; evidence: string }>).tests = {
+    score: 2,
+    evidence: "missing test",
+  };
+  expect(validateScoreResult(value)).toEqual([]);
 });
 
 test("the canonical gate set has nine ids in the documented order", () => {
@@ -138,6 +223,84 @@ describe("invalid fixtures are refused with the offending key", () => {
       validate: validateScoreResult,
       assert: assertScoreResult,
       mention: "findings[0].location",
+    },
+    {
+      file: "score-result-scored-prerequisite-nonnull.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "prerequisite",
+    },
+    {
+      file: "score-result-scored-missing-prerequisite.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "prerequisite",
+    },
+    {
+      file: "score-result-scored-missing-categories.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "categories",
+    },
+    {
+      file: "score-result-scored-missing-findings.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "findings",
+    },
+    {
+      file: "score-result-blocked-missing-prerequisite.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "prerequisite",
+    },
+    {
+      file: "score-result-blocked-empty-prerequisite.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "prerequisite",
+    },
+    {
+      file: "score-result-blocked-categories-empty.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "categories",
+    },
+    {
+      file: "score-result-blocked-categories-nonempty.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "categories",
+    },
+    {
+      file: "score-result-blocked-findings-empty.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "findings",
+    },
+    {
+      file: "score-result-blocked-findings-nonempty.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "findings",
+    },
+    {
+      file: "score-result-bad-candidate.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "candidate",
+    },
+    {
+      file: "score-result-unknown-key.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "extra",
+    },
+    {
+      file: "score-result-adjusted.json",
+      validate: validateScoreResult,
+      assert: assertScoreResult,
+      mention: "adjusted",
     },
     {
       file: "rubric-unknown-key.json",

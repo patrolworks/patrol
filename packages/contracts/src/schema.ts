@@ -26,10 +26,40 @@ function validateNode(
     return;
   }
 
+  const oneOf = schema.oneOf;
+  if (Array.isArray(oneOf)) {
+    const branches = oneOf.filter((item): item is JsonSchema => isRecord(item));
+    let matches = 0;
+    const branchErrors: string[] = [];
+    for (const branch of branches) {
+      const errorsForBranch: string[] = [];
+      validateNode(branch, value, path, root, errorsForBranch);
+      if (errorsForBranch.length === 0) matches += 1;
+      else branchErrors.push(...errorsForBranch);
+    }
+    if (matches !== 1) {
+      const detail = matches > 1 ? ` (matched ${matches} branches)` : "";
+      errors.push(`${location(path)}: must match exactly one allowed shape${detail}`);
+      if (matches === 0) {
+        const seen = new Set<string>();
+        for (const branchError of branchErrors) {
+          if (seen.has(branchError)) continue;
+          seen.add(branchError);
+          errors.push(branchError);
+        }
+      }
+    }
+    return;
+  }
+
   const anyOf = schema.anyOf;
   if (Array.isArray(anyOf)) {
     const branches = anyOf.filter((item): item is JsonSchema => isRecord(item));
-    const matched = branches.some((branch) => validateWithSchema(branch, value).length === 0);
+    const matched = branches.some((branch) => {
+      const errorsForBranch: string[] = [];
+      validateNode(branch, value, path, root, errorsForBranch);
+      return errorsForBranch.length === 0;
+    });
     if (!matched) errors.push(`${location(path)}: does not match any allowed shape`);
     return;
   }

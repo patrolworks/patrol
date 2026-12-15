@@ -33,14 +33,18 @@ export {
   type TraceScore,
 } from "./ports.ts";
 export {
+  type BlockedScoreResult,
   type CategoryScore,
   EXPECTED_OUTPUTS,
   MAX_RESULT_BYTES,
   type OutputRef,
   type ProducerResult,
   type ResultBase,
+  type ScoredScoreResult,
   type ScoreFinding,
   type ScoreResult,
+  type ScoreResultBase,
+  type ScoreStatus,
   type StageResult,
 } from "./results.ts";
 export {
@@ -66,9 +70,11 @@ export {
   nextPhase,
   PHASES,
   type Phase,
+  PRODUCER_STAGES,
   type ProducerStage,
   phaseOf,
   producerOf,
+  REVIEW_STAGES,
   type ReviewStage,
   reviewerOf,
   SLOTS,

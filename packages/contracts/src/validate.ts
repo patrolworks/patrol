@@ -102,11 +102,13 @@ function producerSemantics(result: ProducerResult): string[] {
 function scoreSemantics(result: ScoreResult): string[] {
   const errors: string[] = [];
   if (result.status === "blocked") {
-    if (!result.prerequisite) errors.push("prerequisite: blocked needs a concrete prerequisite");
+    if (result.prerequisite.trim().length === 0) {
+      errors.push("prerequisite: blocked needs a concrete prerequisite");
+    }
     return errors;
   }
-  const categories = result.categories ?? {};
-  const findings = result.findings ?? [];
+  const categories = result.categories;
+  const findings = result.findings;
   for (const [index, finding] of findings.entries()) {
     if (!Object.hasOwn(categories, finding.category)) {
       errors.push(
@@ -117,10 +119,7 @@ function scoreSemantics(result: ScoreResult): string[] {
       errors.push(`findings[${index}].location: a blocking finding needs a location`);
     }
   }
-  for (const [name, category] of Object.entries(categories)) {
-    if (category.score <= 2 && !findings.some((finding) => finding.category === name)) {
-      errors.push(`categories.${name}: score ${category.score} needs a finding in that category`);
-    }
-  }
+  // Score <=2 without a finding is a rubric-context rule enforced by the kernel parser, not here: keeping it
+  // out of scoreSemantics is what makes the closed contract/kernel parity list true.
   return errors;
 }

@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   validateProducerResult,
+  validateScoreResult,
   validateTaskEnvelope,
 } from "../../packages/contracts/src/index.ts";
 import {
@@ -17,8 +19,13 @@ import {
   stopCard,
   validateSpecScore,
 } from "../../packages/engine/src/index.ts";
+import {
+  type BlindReviewRequest,
+  fakeRepositorySha,
+  reviewBlindSpec,
+} from "../../packages/harness/src/index.ts";
 import { parseRubric, type Rubric, rubricSha256 } from "../../packages/kernel/src/rubrics.ts";
-import { parseScoreResult, SCORE_SCHEMA } from "../../packages/kernel/src/scoring.ts";
+import { parseScoreResult, type ScoreExpectation } from "../../packages/kernel/src/scoring.ts";
 import { openStore } from "../../packages/store/src/index.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
@@ -64,23 +71,58 @@ function engineErrorOf(run: () => unknown): EngineError {
   throw new Error("expected an EngineError");
 }
 
-function validRawScore(
+interface RawScoreIdentity {
+  candidateId: string;
+  executionId: string;
+  headSha: string;
+  artifactId: string;
+  artifactSha: string;
+}
+
+function expectedFor(identity: RawScoreIdentity): ScoreExpectation {
+  return {
+    expectedCandidate: identity.candidateId,
+    expectedExecutionId: identity.executionId,
+    expectedStage: "spec-review",
+    expectedInputs: [{ kind: "spec", id: identity.artifactId, sha256: identity.artifactSha }],
+    expectedHeadSha: identity.headSha,
+  };
+}
+
+function rawScoreFor(
   rubric: Rubric,
   digest: string,
-  candidateId: string,
+  identity: RawScoreIdentity,
+  overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
   const categories: Record<string, { score: number; evidence: string }> = {};
   for (const category of rubric.categories) {
     categories[category.id] = { score: 4, evidence: "checked the artifact" };
   }
   return {
-    schema: SCORE_SCHEMA,
-    candidate: candidateId,
+    schema_version: 1,
+    execution_id: identity.executionId,
+    stage: "spec-review",
+    summary: "Reviewed candidate against the spec rubric.",
+    observed_head_sha: identity.headSha,
+    inputs: [{ kind: "spec", id: identity.artifactId, sha256: identity.artifactSha }],
+    prerequisite: null,
+    status: "scored",
+    candidate: identity.candidateId,
     rubric_sha256: digest,
     categories,
     findings: [],
+    ...overrides,
   };
 }
+
+const TEST_IDENTITY: RawScoreIdentity = {
+  candidateId: "A",
+  executionId: "exec-1",
+  headSha: "a".repeat(40),
+  artifactId: "artifact-1",
+  artifactSha: "e".repeat(64),
+};
 
 describe("Spec fake vertical", () => {
   test("one card produces a complete persisted Spec decision", () => {
@@ -152,10 +194,36 @@ describe("Spec fake vertical", () => {
       expect(blind.candidate_id).toBe("A");
       expect(blind.artifact_sha256).toBe(artifact.sha256);
       expect(blind.rubric_sha256).toBe(rubricDigest);
-      const storedScore = asRecord(reviewerPayload.score);
-      expect(storedScore.schema).toBe("patrol.score.v1");
-      expect(storedScore.candidate).toBe("A");
-      expect(storedScore.rubric_sha256).toBe(rubricDigest);
+      const reviewerEnvelope = asRecord(reviewerPayload.reviewer_envelope);
+      expect(validateTaskEnvelope(reviewerEnvelope)).toEqual([]);
+      expect(reviewerEnvelope.stage).toBe("spec-review");
+      expect(reviewerEnvelope.execution_id).toBe(reviewer.id);
+      expect(reviewerEnvelope.inputs).toEqual([
+        { kind: "spec", id: artifact.id, sha256: artifact.sha256 },
+      ]);
+      const repository = asRecord(reviewerEnvelope.repository);
+      expect(repository.expected_head_sha).toMatch(/^[0-9a-f]{40}$/);
+      expect(repository.expected_head_sha).not.toBe("0".repeat(40));
+      expect(repository.base_sha).toBe(repository.expected_head_sha);
+      expect(repository.expected_head_sha).toBe(
+        String(asRecord(producerPayload.producer_result).observed_head_sha),
+      );
+      expect(asRecord(reviewerEnvelope.profile).name).toBe("patrol-workflow:spec-reviewer");
+      const scoreReceipt = asRecord(reviewerPayload.score);
+      const rawScore = asRecord(scoreReceipt.raw);
+      const normalizedScore = asRecord(scoreReceipt.normalized);
+      expect(validateScoreResult(rawScore)).toEqual([]);
+      expect(validateScoreResult(normalizedScore)).toEqual([]);
+      expect(rawScore.schema_version).toBe(1);
+      expect(rawScore.status).toBe("scored");
+      expect(rawScore.candidate).toBe("A");
+      expect(rawScore.rubric_sha256).toBe(rubricDigest);
+      expect(rawScore.execution_id).toBe(reviewer.id);
+      expect(rawScore.stage).toBe("spec-review");
+      expect(rawScore.observed_head_sha).toBe(repository.expected_head_sha);
+      expect(rawScore.inputs).toEqual(reviewerEnvelope.inputs);
+      expect(Object.hasOwn(rawScore, "adjusted")).toBe(false);
+      expect(Object.hasOwn(normalizedScore, "adjusted")).toBe(false);
       const decision = asRecord(reviewerPayload.decision);
       expect(decision.winner).toBe("A");
       expect(asRecord(decision.digests).A).toBe(artifact.sha256);
@@ -319,18 +387,19 @@ categories:
     const realDigest = rubricSha256(rubric);
     const storedDigest = "0".repeat(64);
     expect(realDigest).not.toBe(storedDigest);
-    const raw = validRawScore(rubric, storedDigest, "A");
+    const raw = rawScoreFor(rubric, storedDigest, TEST_IDENTITY);
+    const expected = expectedFor(TEST_IDENTITY);
     const score = validateSpecScore({
       rubric,
       rubricDigest: storedDigest,
-      candidateId: "A",
       rawScore: raw,
+      expected,
     });
     expect(score.rubricSha256).toBe(storedDigest);
-    expect(parseScoreResult(rubric, storedDigest, raw, "A").rubricSha256).toBe(storedDigest);
+    expect(parseScoreResult(rubric, storedDigest, raw, expected).rubricSha256).toBe(storedDigest);
   });
 
-  test("invalid ScoreResult is refused before any decision is recorded", () => {
+  test("invalid ScoreResult is refused and leaves zero running executions", () => {
     const state = tempState();
     try {
       addCard({
@@ -356,7 +425,14 @@ categories:
                 categories[first.id] = { score: 5, evidence: "out of range score" };
               }
               return {
-                schema: SCORE_SCHEMA,
+                schema_version: 1,
+                execution_id: request.envelope.execution_id,
+                stage: request.envelope.stage,
+                summary: "Invalid score.",
+                observed_head_sha: request.envelope.repository.expected_head_sha,
+                inputs: request.envelope.inputs,
+                prerequisite: null,
+                status: "scored",
                 candidate: request.candidateId,
                 rubric_sha256: request.rubricSha256,
                 categories,
@@ -371,8 +447,315 @@ categories:
       expect(view).not.toBeNull();
       expect(view?.selections).toEqual([]);
       expect(view?.scores).toEqual([]);
-      expect(view?.card.columnName).not.toBe("done");
+      expect(view?.card.columnName).toBe("blocked");
       expect(view?.card.state).not.toBe("done");
+      const executions = view?.executions ?? [];
+      expect(executions.some((entry) => entry.status === "running")).toBe(false);
+      const reviewerExec = executions.find((entry) => entry.slot === "reviewer");
+      expect(reviewerExec).toBeDefined();
+      expect(reviewerExec?.status).toBe("failed");
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("a review throw after reviewer start leaves zero running executions", () => {
+    const state = tempState();
+    try {
+      addCard({
+        stateDir: state.dir,
+        key: "C-REVIEW-THROW",
+        repo: "acme/web",
+        title: "Review throw",
+      });
+      const error = engineErrorOf(() => {
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-REVIEW-THROW",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            review: () => {
+              throw new Error("review transport exploded");
+            },
+          },
+        });
+      });
+      expect(error.code).toBe("score");
+      expect(error.message).toContain("review transport exploded");
+      const view = readCardView(stateDbPath(state.dir), "C-REVIEW-THROW");
+      expect(view?.executions.some((entry) => entry.status === "running")).toBe(false);
+      const reviewerExec = view?.executions.find((entry) => entry.slot === "reviewer");
+      expect(reviewerExec?.status).toBe("failed");
+      expect(view?.selections).toEqual([]);
+      expect(view?.scores).toEqual([]);
+      expect(view?.card.columnName).toBe("blocked");
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("a divergent reviewer claim is rejected and never overwritten", () => {
+    const state = tempState();
+    try {
+      addCard({
+        stateDir: state.dir,
+        key: "C-DIVERGE",
+        repo: "acme/web",
+        title: "Divergent claim",
+      });
+      const error = engineErrorOf(() => {
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-DIVERGE",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            review: (request) => {
+              const categories: Record<string, { score: number; evidence: string }> = {};
+              for (const category of request.rubric.categories) {
+                categories[category.id] = { score: 4, evidence: "claimed evidence" };
+              }
+              return {
+                schema_version: 1,
+                execution_id: request.envelope.execution_id,
+                stage: request.envelope.stage,
+                summary: "Divergent claim.",
+                observed_head_sha: request.envelope.repository.expected_head_sha,
+                inputs: request.envelope.inputs,
+                prerequisite: null,
+                status: "scored",
+                candidate: "candidate-b",
+                rubric_sha256: request.rubricSha256,
+                categories,
+                findings: [],
+              };
+            },
+          },
+        });
+      });
+      expect(error.code).toBe("score");
+      expect(error.message).toContain("candidate");
+      const view = readCardView(stateDbPath(state.dir), "C-DIVERGE");
+      expect(view?.card.columnName).toBe("blocked");
+      expect(view?.selections).toEqual([]);
+      expect(view?.executions.some((entry) => entry.status === "running")).toBe(false);
+      expect(view?.executions.find((entry) => entry.slot === "reviewer")?.status).toBe("failed");
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("a blocked reviewer result is persisted without scores and carries review blocked reason", () => {
+    const state = tempState();
+    try {
+      addCard({
+        stateDir: state.dir,
+        key: "C-REVIEW-BLOCKED",
+        repo: "acme/web",
+        title: "Blocked review",
+      });
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-REVIEW-BLOCKED",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        deps: {
+          review: (request) => ({
+            schema_version: 1,
+            execution_id: request.envelope.execution_id,
+            stage: request.envelope.stage,
+            summary: "Fake reviewer blocked.",
+            observed_head_sha: request.envelope.repository.expected_head_sha,
+            inputs: request.envelope.inputs,
+            prerequisite: "artifact is empty",
+            status: "blocked",
+            candidate: request.candidateId,
+            rubric_sha256: request.rubricSha256,
+          }),
+        },
+      });
+      expect(result.card.columnName).toBe("blocked");
+      expect(result.card.state).toBe("blocked");
+      expect(result.view.scores).toEqual([]);
+      expect(result.view.selections).toHaveLength(1);
+      const selection = result.view.selections[0];
+      if (selection === undefined) throw new Error("missing selection");
+      expect(selection.winnerExecution).toBeNull();
+      expect(selection.reason).toBe("review blocked: artifact is empty");
+      const reviewerReceipt = result.view.receipts.find((entry) => entry.status === "blocked");
+      if (reviewerReceipt === undefined) throw new Error("missing blocked receipt");
+      const payload = asRecord(reviewerReceipt.payload);
+      const scoreReceipt = asRecord(payload.score);
+      const raw = asRecord(scoreReceipt.raw);
+      const normalized = asRecord(scoreReceipt.normalized);
+      expect(raw.status).toBe("blocked");
+      expect(normalized.status).toBe("blocked");
+      expect(Object.hasOwn(raw, "categories")).toBe(false);
+      expect(Object.hasOwn(raw, "findings")).toBe(false);
+      expect(Object.hasOwn(normalized, "categories")).toBe(false);
+      expect(Object.hasOwn(normalized, "findings")).toBe(false);
+      expect(validateScoreResult(raw)).toEqual([]);
+      expect(validateScoreResult(normalized)).toEqual([]);
+      const decision = asRecord(payload.decision);
+      expect(decision.winner).toBeNull();
+      expect(decision.totals).toEqual({});
+      const reviewerExec = result.view.executions.find((entry) => entry.slot === "reviewer");
+      expect(reviewerExec?.status).toBe("accepted");
+      expect(reviewerExec?.reason).toBe("review blocked: artifact is empty");
+      expect(result.view.executions.some((entry) => entry.status === "running")).toBe(false);
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("the blind request envelope carries reviewer identity and no producer details", () => {
+    const state = tempState();
+    try {
+      addCard({
+        stateDir: state.dir,
+        key: "C-BLIND",
+        repo: "acme/web",
+        title: "Blind envelope",
+      });
+      let captured: BlindReviewRequest | undefined;
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-BLIND",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        deps: {
+          review: (request) => {
+            captured = request;
+            return reviewBlindSpec(request);
+          },
+        },
+      });
+      if (captured === undefined) throw new Error("reviewer was not called");
+      const request = captured;
+      const artifact = result.view.artifacts[0];
+      const reviewerExec = result.view.executions.find((entry) => entry.slot === "reviewer");
+      if (artifact === undefined || reviewerExec === undefined) throw new Error("missing rows");
+      expect(validateTaskEnvelope(request.envelope)).toEqual([]);
+      expect(request.envelope.stage).toBe("spec-review");
+      expect(request.envelope.execution_id).toBe(reviewerExec.id);
+      expect(request.envelope.inputs).toEqual([
+        { kind: "spec", id: artifact.id, sha256: artifact.sha256 },
+      ]);
+      expect(request.envelope.repository.expected_head_sha).toBe(
+        fakeRepositorySha("acme/web", "C-BLIND"),
+      );
+      expect(request.envelope.repository.expected_head_sha).not.toBe("0".repeat(40));
+      expect(request.envelope.repository.base_sha).toBe(
+        request.envelope.repository.expected_head_sha,
+      );
+      expect(request.envelope.profile.name).toBe("patrol-workflow:spec-reviewer");
+      expect(JSON.stringify(request)).not.toContain("patrol-workflow:analyst");
+      expect(JSON.stringify(request)).not.toContain("fake-model");
+      const producerReceipt = result.view.receipts.find((entry) => entry.status === "succeeded");
+      const producerPayload = asRecord(producerReceipt?.payload);
+      expect(request.envelope.repository.expected_head_sha).toBe(
+        String(asRecord(producerPayload.producer_result).observed_head_sha),
+      );
+      const reviewerReceipt = result.view.receipts.find((entry) => entry.status === "scored");
+      const rawScore = asRecord(asRecord(asRecord(reviewerReceipt?.payload).score).raw);
+      expect(rawScore.observed_head_sha).toBe(request.envelope.repository.expected_head_sha);
+      expect(rawScore.execution_id).toBe(reviewerExec.id);
+      expect(rawScore.inputs).toEqual(request.envelope.inputs);
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("a 4 with a finding is normalized in the receipt and persisted as 3", () => {
+    const state = tempState();
+    try {
+      addCard({
+        stateDir: state.dir,
+        key: "C-NORM",
+        repo: "acme/web",
+        title: "Normalize score",
+      });
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-NORM",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        deps: {
+          review: (request) => {
+            const categories: Record<string, { score: number; evidence: string }> = {};
+            for (const category of request.rubric.categories) {
+              categories[category.id] = { score: 4, evidence: "claimed four" };
+            }
+            return {
+              schema_version: 1,
+              execution_id: request.envelope.execution_id,
+              stage: request.envelope.stage,
+              summary: "4 with a finding.",
+              observed_head_sha: request.envelope.repository.expected_head_sha,
+              inputs: request.envelope.inputs,
+              prerequisite: null,
+              status: "scored",
+              candidate: request.candidateId,
+              rubric_sha256: request.rubricSha256,
+              categories,
+              findings: [
+                {
+                  category: "clarity",
+                  severity: "minor",
+                  summary: "one vague line",
+                  location: "spec.md:1",
+                },
+              ],
+            };
+          },
+        },
+      });
+      expect(result.card.columnName).toBe("done");
+      const reviewerReceipt = result.view.receipts.find((entry) => entry.status === "scored");
+      const payload = asRecord(reviewerReceipt?.payload);
+      const scoreReceipt = asRecord(payload.score);
+      const raw = asRecord(scoreReceipt.raw);
+      const normalized = asRecord(scoreReceipt.normalized);
+      expect(asRecord(asRecord(raw.categories).clarity).score).toBe(4);
+      expect(asRecord(asRecord(normalized.categories).clarity).score).toBe(3);
+      expect(Object.hasOwn(raw, "adjusted")).toBe(false);
+      expect(Object.hasOwn(normalized, "adjusted")).toBe(false);
+      expect(validateScoreResult(raw)).toEqual([]);
+      expect(validateScoreResult(normalized)).toEqual([]);
+      expect(result.view.scores.find((entry) => entry.category === "clarity")?.score).toBe(3);
+      expect(result.view.scores.find((entry) => entry.category === "scope")?.score).toBe(4);
+      const decision = asRecord(payload.decision);
+      expect(decision.winner).toBe("A");
+      expect(asRecord(decision.totals).A).toBe(81.2);
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("the rubric receipt digest is canonical content, not the YAML file bytes sha256", () => {
+    const state = tempState();
+    try {
+      addCard({
+        stateDir: state.dir,
+        key: "C-DIGEST",
+        repo: "acme/web",
+        title: "Canonical digest",
+      });
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-DIGEST",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+      });
+      const fileText = readFileSync(fixture("spec.rubric.yaml"), "utf8");
+      const fileDigest = createHash("sha256").update(fileText).digest("hex");
+      const canonicalDigest = rubricSha256(parseRubric(Bun.YAML.parse(fileText)));
+      expect(canonicalDigest).not.toBe(fileDigest);
+      const producerReceipt = result.view.receipts.find((entry) => entry.status === "succeeded");
+      const payload = asRecord(producerReceipt?.payload);
+      expect(payload.rubric_sha256).toBe(canonicalDigest);
+      expect(payload.rubric_sha256).not.toBe(fileDigest);
     } finally {
       state.cleanup();
     }
@@ -384,8 +767,8 @@ categories:
     const score = validateSpecScore({
       rubric,
       rubricDigest: digest,
-      candidateId: "A",
-      rawScore: validRawScore(rubric, digest, "A"),
+      rawScore: rawScoreFor(rubric, digest, TEST_IDENTITY),
+      expected: expectedFor(TEST_IDENTITY),
     });
     const decision = decideSpec({
       rubric,

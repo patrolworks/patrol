@@ -8,7 +8,9 @@ import {
 } from "../../packages/kernel/src/rubrics.ts";
 import {
   parseScoreResult,
-  SCORE_SCHEMA,
+  type ScoredScoreResult,
+  ScoreError,
+  type ScoreExpectation,
   type ScoreResult,
   total,
 } from "../../packages/kernel/src/scoring.ts";
@@ -38,6 +40,15 @@ const rawRubric = {
 };
 const rubric: Rubric = parseRubric(rawRubric);
 const digest = rubricSha256(rubric);
+const HEAD = "a".repeat(40);
+const INPUT = { kind: "spec", id: "spec-1", sha256: "e".repeat(64) };
+const expected: ScoreExpectation = {
+  expectedCandidate: "a",
+  expectedExecutionId: "exec-1",
+  expectedStage: "spec-review",
+  expectedInputs: [INPUT],
+  expectedHeadSha: HEAD,
+};
 const requirementsRubric = parseRubric({
   ...rawRubric,
   gates: ["requirement_ids"],
@@ -76,22 +87,58 @@ function scoreOf(
     severity: "blocking" | "major" | "minor";
     location?: string | null;
   }> = [],
-): ScoreResult {
-  return parseScoreResult(rubric, digest, {
-    schema: SCORE_SCHEMA,
-    candidate: slot,
-    rubric_sha256: digest,
-    categories: {
-      clarity: { score: clarity, evidence: "checked the requirements" },
-      scope: { score: scope, evidence: "checked the scope" },
+): ScoredScoreResult {
+  const parsed = parseScoreResult(
+    rubric,
+    digest,
+    {
+      schema_version: 1,
+      execution_id: expected.expectedExecutionId,
+      stage: expected.expectedStage,
+      summary: "Reviewed candidate against the checklist rubric.",
+      observed_head_sha: expected.expectedHeadSha,
+      inputs: expected.expectedInputs,
+      prerequisite: null,
+      status: "scored",
+      candidate: slot,
+      rubric_sha256: digest,
+      categories: {
+        clarity: { score: clarity, evidence: "checked the requirements" },
+        scope: { score: scope, evidence: "checked the scope" },
+      },
+      findings: findings.map((finding) => ({
+        category: finding.category,
+        severity: finding.severity,
+        summary: `${finding.severity} finding`,
+        location: finding.location ?? "spec.md:1",
+      })),
     },
-    findings: findings.map((finding) => ({
-      category: finding.category,
-      severity: finding.severity,
-      summary: `${finding.severity} finding`,
-      location: finding.location ?? "spec.md:1",
-    })),
-  });
+    { ...expected, expectedCandidate: slot },
+  );
+  if (parsed.status !== "scored") throw new Error("expected a scored result");
+  return parsed;
+}
+
+function blockedScoreOf(slot: string, prerequisite: string): ScoreResult {
+  const parsed = parseScoreResult(
+    rubric,
+    digest,
+    {
+      schema_version: 1,
+      execution_id: expected.expectedExecutionId,
+      stage: expected.expectedStage,
+      summary: "Blocked review.",
+      observed_head_sha: expected.expectedHeadSha,
+      inputs: expected.expectedInputs,
+      prerequisite,
+      status: "blocked",
+      candidate: slot,
+      rubric_sha256: digest,
+    },
+    { ...expected, expectedCandidate: slot },
+  );
+  if (parsed.status !== "blocked") throw new Error("expected a blocked result");
+  return parsed;
 }
 
 function candidate(
@@ -237,6 +284,23 @@ describe("selection", () => {
     ]);
     expect(decision.reasons.a).toBe("total below 70");
     expect(decision.feedback.a).toContain("Total 50 is below 70");
+  });
+
+  test("a blocked review is ineligible with review blocked reason and no total", () => {
+    const blocked = blockedScoreOf("a", "missing issue artifact");
+    expect(() => total(rubric, blocked)).toThrow(ScoreError);
+    const decision = select(rubric, [candidate("a", blocked)]);
+    expect(decision.winner).toBeNull();
+    expect(decision.eligible.a).toBe(false);
+    expect(decision.reasons.a).toBe("review blocked: missing issue artifact");
+    expect(decision.totals).toEqual({});
+    expect(decision.feedback.a).toContain("Review blocked: missing issue artifact");
+
+    const mixed = select(rubric, [candidate("a", blocked), candidate("b", scoreOf("b", 4, 4))]);
+    expect(mixed.winner).toBe("b");
+    expect(mixed.totals).toEqual({ b: 100 });
+    expect(mixed.eligible.a).toBe(false);
+    expect(mixed.reasons.a).toBe("review blocked: missing issue artifact");
   });
 
   test("the half-to-even 56.25 replay flips a threshold cut from 56.3 to 56.2", () => {

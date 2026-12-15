@@ -49,14 +49,15 @@ export const TIEBREAK_ORDER = [
 
 function tieKey(rubric: Rubric, evidence: CandidateEvidence): Array<number | string> {
   const score = evidence.score;
-  const majors = score === null ? 0 : majorFindings(score).length;
+  const scored = score !== null && score.status === "scored" ? score : null;
+  const majors = scored === null ? 0 : majorFindings(scored).length;
   const heaviest = Math.max(...rubric.categories.map((category) => category.weight));
   const heavyPoints =
-    score === null
+    scored === null
       ? 0
       : rubric.categories
           .filter((category) => category.weight === heaviest)
-          .reduce((sum, category) => sum + (score.categories[category.id]?.score ?? 0), 0);
+          .reduce((sum, category) => sum + (scored.categories[category.id]?.score ?? 0), 0);
   return [
     majors,
     -heavyPoints,
@@ -88,6 +89,7 @@ function reasonOf(rubric: Rubric, evidence: CandidateEvidence): string {
   if (evidence.reviewFailed !== null) return `review failed: ${evidence.reviewFailed}`;
   const score = evidence.score;
   if (score === null) return "not reviewed";
+  if (score.status === "blocked") return `review blocked: ${score.prerequisite}`;
   if (blockingFindings(score).length > 0) return "blocking finding";
   const floor = belowFloor(rubric, score);
   if (floor.length > 0) return `below the floor in ${floor.join(", ")}`;
@@ -102,6 +104,10 @@ function feedbackOf(rubric: Rubric, evidence: CandidateEvidence): string[] {
   );
   const score = evidence.score;
   if (score !== null) {
+    if (score.status === "blocked") {
+      out.push(`Review blocked: ${score.prerequisite}`);
+      return out;
+    }
     for (const finding of score.findings) {
       if (finding.severity === "blocking" || finding.severity === "major") {
         out.push(
@@ -144,7 +150,9 @@ export function select(rubric: Rubric, candidates: readonly CandidateEvidence[])
   const checks: Record<string, GateResult[]> = {};
   const digests: Record<string, string> = {};
   for (const candidate of candidates) {
-    if (candidate.score !== null) totals[candidate.slot] = total(rubric, candidate.score);
+    if (candidate.score !== null && candidate.score.status === "scored") {
+      totals[candidate.slot] = total(rubric, candidate.score);
+    }
     checks[candidate.slot] = [...candidate.gates];
     digests[candidate.slot] = candidate.digest;
   }

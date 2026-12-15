@@ -21,7 +21,12 @@ import {
 } from "../../harness/src/index.ts";
 import { type GateResult, runGates } from "../../kernel/src/gates.ts";
 import { parseRubric, type Rubric, RubricError, rubricSha256 } from "../../kernel/src/rubrics.ts";
-import { parseScoreResult, SCORE_SCHEMA, type ScoreResult } from "../../kernel/src/scoring.ts";
+import {
+  parseScoreResult,
+  type ScoreExpectation,
+  type ScoreResult,
+  scoreWire,
+} from "../../kernel/src/scoring.ts";
 import { type Decision, select } from "../../kernel/src/selection.ts";
 import {
   digestPersona,
@@ -310,6 +315,7 @@ export function buildBlindReviewRequest(input: {
   artifact: BlindArtifact;
   rubric: Rubric;
   rubricSha256: string;
+  envelope: TaskEnvelope;
 }): BlindReviewRequest {
   return {
     candidateId: input.candidateId,
@@ -320,17 +326,18 @@ export function buildBlindReviewRequest(input: {
     },
     rubric: input.rubric,
     rubricSha256: input.rubricSha256,
+    envelope: input.envelope,
   };
 }
 
 export function validateSpecScore(input: {
   rubric: Rubric;
   rubricDigest: string;
-  candidateId: string;
   rawScore: unknown;
+  expected: ScoreExpectation;
 }): ScoreResult {
   try {
-    return parseScoreResult(input.rubric, input.rubricDigest, input.rawScore, input.candidateId);
+    return parseScoreResult(input.rubric, input.rubricDigest, input.rawScore, input.expected);
   } catch (error) {
     throw new EngineError("score", messageOf(error));
   }
@@ -396,7 +403,8 @@ function decisionReason(decision: Decision, candidateId: string): string {
     const tiebreak = decision.tiebreak === null ? "" : `; tiebreak ${decision.tiebreak}`;
     return `winner ${decision.winner}: eligible; total ${total}${tiebreak}`;
   }
-  return `blocked: ${decision.reasons[candidateId] ?? "no eligible candidate"}`;
+  const why = decision.reasons[candidateId] ?? "no eligible candidate";
+  return why.startsWith("review blocked:") ? why : `blocked: ${why}`;
 }
 
 function wrapStore<T>(action: () => T): T {
@@ -492,6 +500,7 @@ function runSpecWithStore(input: {
   }
 
   const slot = setup.candidate.slot;
+  const headSha = fakeRepositorySha(currentCard.repo, currentCard.key);
   const candidateExec = startExecution(store, {
     cardKey: currentCard.key,
     dispatchKey: specDispatchKey(currentCard, "spec", slot),
@@ -517,8 +526,8 @@ function runSpecWithStore(input: {
         snapshot_sha256: fakeIssueDigest(currentCard.key),
       },
       repository: {
-        base_sha: fakeRepositorySha(currentCard.repo, currentCard.key),
-        expected_head_sha: fakeRepositorySha(currentCard.repo, currentCard.key),
+        base_sha: headSha,
+        expected_head_sha: headSha,
       },
       profile: { name: setup.candidate.spec.agent, sha256: setup.candidate.digest },
       inputs: [],
@@ -596,30 +605,6 @@ function runSpecWithStore(input: {
 
     // The digest used to validate the reviewer's score is read back from the persisted producer receipt.
     const rubricDigest = storedRubricDigest(dbPath, candidateExec.id);
-    const blind = buildBlindReviewRequest({
-      candidateId: slot,
-      artifact: { kind: produced.artifactKind, digest: artifact.sha256, text: produced.artifact },
-      rubric: setup.rubric,
-      rubricSha256: rubricDigest,
-    });
-    const rawScore = deps.review(blind);
-    const score = validateSpecScore({
-      rubric: setup.rubric,
-      rubricDigest,
-      candidateId: slot,
-      rawScore,
-    });
-    const gates = runGates(setup.rubric, { text: produced.artifact, contractValid });
-    const decision = decideSpec({
-      rubric: setup.rubric,
-      candidateId: slot,
-      artifact: { digest: artifact.sha256, size: artifact.size },
-      gates,
-      score,
-      tokens: produced.tokens,
-      latencySeconds: produced.latencySeconds,
-    });
-
     const reviewerExec = startExecution(store, {
       cardKey: currentCard.key,
       dispatchKey: specDispatchKey(currentCard, "spec-review", slot),
@@ -629,6 +614,68 @@ function runSpecWithStore(input: {
       round: 1,
     });
     try {
+      const reviewerEnvelope: TaskEnvelope = {
+        schema_version: 1,
+        execution_id: reviewerExec.id,
+        card_id: currentCard.key,
+        generation: currentCard.generation,
+        stage: "spec-review",
+        attempt: 1,
+        candidate: slot as TaskEnvelope["candidate"],
+        issue: {
+          number: fakeIssueNumber(currentCard.key),
+          snapshot_sha256: fakeIssueDigest(currentCard.key),
+        },
+        repository: { base_sha: headSha, expected_head_sha: headSha },
+        profile: { name: setup.reviewer.spec.agent, sha256: setup.reviewer.digest },
+        inputs: [{ kind: "spec", id: artifact.id, sha256: artifact.sha256 }],
+        feedback: [],
+        limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
+      };
+      const reviewerEnvelopeErrors = validateTaskEnvelope(reviewerEnvelope);
+      if (reviewerEnvelopeErrors.length > 0) {
+        throw new EngineError(
+          "contract",
+          `reviewer TaskEnvelope is invalid: ${reviewerEnvelopeErrors.join("; ")}`,
+        );
+      }
+      const blind = buildBlindReviewRequest({
+        candidateId: slot,
+        artifact: { kind: produced.artifactKind, digest: artifact.sha256, text: produced.artifact },
+        rubric: setup.rubric,
+        rubricSha256: rubricDigest,
+        envelope: reviewerEnvelope,
+      });
+      let rawScore: unknown;
+      try {
+        rawScore = deps.review(blind);
+      } catch (error) {
+        if (error instanceof EngineError) throw error;
+        throw new EngineError("score", messageOf(error));
+      }
+      const expected: ScoreExpectation = {
+        expectedCandidate: slot,
+        expectedExecutionId: reviewerEnvelope.execution_id,
+        expectedStage: "spec-review",
+        expectedInputs: reviewerEnvelope.inputs,
+        expectedHeadSha: reviewerEnvelope.repository.expected_head_sha,
+      };
+      const score = validateSpecScore({
+        rubric: setup.rubric,
+        rubricDigest,
+        rawScore,
+        expected,
+      });
+      const gates = runGates(setup.rubric, { text: produced.artifact, contractValid });
+      const decision = decideSpec({
+        rubric: setup.rubric,
+        candidateId: slot,
+        artifact: { digest: artifact.sha256, size: artifact.size },
+        gates,
+        score,
+        tokens: produced.tokens,
+        latencySeconds: produced.latencySeconds,
+      });
       const reviewerPayload = {
         kind: "reviewer",
         blind: {
@@ -637,13 +684,10 @@ function runSpecWithStore(input: {
           rubric_sha256: rubricDigest,
         },
         rubric_sha256: rubricDigest,
+        reviewer_envelope: reviewerEnvelope,
         score: {
-          schema: SCORE_SCHEMA,
-          candidate: score.candidate,
-          rubric_sha256: score.rubricSha256,
-          categories: score.categories,
-          findings: score.findings,
-          adjusted: score.adjusted,
+          raw: rawScore,
+          normalized: scoreWire(score),
         },
         gates,
         decision,
@@ -660,23 +704,25 @@ function runSpecWithStore(input: {
         store.putReceipt({
           executionId: reviewerExec.id,
           cardKey: currentCard.key,
-          status: "scored",
+          status: score.status,
           payload: reviewerPayload,
         }),
       );
-      for (const category of setup.rubric.categories) {
-        const categoryScore = score.categories[category.id];
-        if (categoryScore === undefined) {
-          throw new EngineError("score", `score has no entry for category ${category.id}`);
+      if (score.status === "scored") {
+        for (const category of setup.rubric.categories) {
+          const categoryScore = score.categories[category.id];
+          if (categoryScore === undefined) {
+            throw new EngineError("score", `score has no entry for category ${category.id}`);
+          }
+          wrapStore(() =>
+            store.putScore({
+              executionId: reviewerExec.id,
+              category: category.id,
+              score: categoryScore.score,
+              evidence: categoryScore.evidence,
+            }),
+          );
         }
-        wrapStore(() =>
-          store.putScore({
-            executionId: reviewerExec.id,
-            category: category.id,
-            score: categoryScore.score,
-            evidence: categoryScore.evidence,
-          }),
-        );
       }
       const winnerExecution = decision.winner === null ? null : candidateExec.id;
       const selection: Pick<SelectionRow, "cardKey" | "round" | "winnerExecution" | "reason"> = {
@@ -695,12 +741,13 @@ function runSpecWithStore(input: {
           },
         }),
       );
-      finishExecution(
-        store,
-        reviewerExec.id,
-        "accepted",
-        decision.winner === null ? "blocked" : "winner",
-      );
+      const reviewerReason =
+        decision.winner !== null
+          ? "winner"
+          : score.status === "blocked"
+            ? `review blocked: ${score.prerequisite}`
+            : "blocked";
+      finishExecution(store, reviewerExec.id, "accepted", reviewerReason);
       const targetColumn = decision.winner === null ? "blocked" : "done";
       const targetState = decision.winner === null ? "blocked" : "done";
       wrapStore(() => store.moveCard(currentCard.key, targetColumn, targetState));

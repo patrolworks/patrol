@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "execution_id": "ex-3",
+  "stage": "spec-review",
+  "summary": "Blocked review: the artifact is empty.",
+  "observed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "inputs": [
+    {
+      "kind": "spec",
+      "id": "spec-1",
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+  ],
+  "prerequisite": "artifact is empty",
+  "status": "blocked",
+  "candidate": "candidate_A1",
+  "rubric_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "categories": {}
+}

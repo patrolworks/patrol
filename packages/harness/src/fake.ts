@@ -1,9 +1,15 @@
 /** Deterministic in-process fake harnesses for the Spec vertical; no spawn, no network. */
 
 import { createHash } from "node:crypto";
-import type { ProducerResult } from "../../contracts/src/index.ts";
+import {
+  type InputRef,
+  isReview,
+  type ProducerResult,
+  type ReviewStage,
+  type ScoreResult,
+  type TaskEnvelope,
+} from "../../contracts/src/index.ts";
 import type { Rubric } from "../../kernel/src/rubrics.ts";
-import { SCORE_SCHEMA } from "../../kernel/src/scoring.ts";
 
 export interface FakeProducerInput {
   key: string;
@@ -31,29 +37,16 @@ export interface BlindArtifact {
 }
 
 /**
- * The complete input a blind reviewer receives: the candidate artifact, the rubric and an opaque candidate id.
- * There is deliberately no harness, model, effort, persona, token count, vendor or author memory in this shape.
+ * The complete input a blind reviewer receives: the candidate artifact, the rubric, an opaque candidate id and the
+ * reviewer's own TaskEnvelope (identity, inputs and expected head). It carries no producer harness, model, effort,
+ * persona, token count or author memory.
  */
 export interface BlindReviewRequest {
   candidateId: string;
   artifact: BlindArtifact;
   rubric: Rubric;
   rubricSha256: string;
-}
-
-export interface RawScoreFinding {
-  category: string;
-  severity: "blocking" | "major" | "minor";
-  summary: string;
-  location: string | null;
-}
-
-export interface RawScoreDraft {
-  schema: typeof SCORE_SCHEMA;
-  candidate: string;
-  rubric_sha256: string;
-  categories: Record<string, { score: number; evidence: string }>;
-  findings: RawScoreFinding[];
+  envelope: TaskEnvelope;
 }
 
 export function fakeSha256(text: string): string {
@@ -128,12 +121,51 @@ export function produceFakeSpec(input: FakeProducerInput): FakeProducerOutput {
   };
 }
 
+function wireIdentity(request: BlindReviewRequest): {
+  schema_version: 1;
+  execution_id: string;
+  stage: ReviewStage;
+  observed_head_sha: string;
+  inputs: InputRef[];
+  candidate: string;
+  rubric_sha256: string;
+} {
+  const envelope = request.envelope;
+  if (!isReview(envelope.stage)) {
+    throw new Error("fake blind reviewer needs a review-stage envelope");
+  }
+  return {
+    schema_version: 1,
+    execution_id: envelope.execution_id,
+    stage: envelope.stage,
+    observed_head_sha: envelope.repository.expected_head_sha,
+    inputs: envelope.inputs.map((input) => ({ ...input })),
+    candidate: request.candidateId,
+    rubric_sha256: request.rubricSha256,
+  };
+}
+
+/** Canonical blocked ScoreResult wire document (no categories/findings keys). */
+export function fakeBlockedScore(
+  request: BlindReviewRequest,
+  prerequisite = "artifact is empty",
+): ScoreResult {
+  return {
+    ...wireIdentity(request),
+    summary: `Fake blind reviewer blocked candidate ${request.candidateId}: ${prerequisite}.`,
+    prerequisite,
+    status: "blocked",
+  };
+}
+
 /**
  * Score the artifact against the rubric deterministically. Every category gets 3 or 4 with concrete evidence,
- * derived from the artifact digest, candidate id and category id. The rubric digest is the one supplied by the
- * caller (the persisted receipt value), never recomputed here.
+ * derived from the artifact digest, candidate id and category id. An empty artifact produces a canonical blocked
+ * result with a prerequisite. The rubric digest and reviewer identity come from the request (receipt/envelope),
+ * never recomputed or taken from the producer.
  */
-export function reviewBlindSpec(request: BlindReviewRequest): RawScoreDraft {
+export function reviewBlindSpec(request: BlindReviewRequest): ScoreResult {
+  if (request.artifact.text.trim().length === 0) return fakeBlockedScore(request);
   const categories: Record<string, { score: number; evidence: string }> = {};
   for (const category of request.rubric.categories) {
     const hash = fakeSha256(
@@ -144,9 +176,10 @@ export function reviewBlindSpec(request: BlindReviewRequest): RawScoreDraft {
     categories[category.id] = { score, evidence };
   }
   return {
-    schema: SCORE_SCHEMA,
-    candidate: request.candidateId,
-    rubric_sha256: request.rubricSha256,
+    ...wireIdentity(request),
+    summary: `Fake blind reviewer scored candidate ${request.candidateId} against ${request.rubric.categories.length} categories.`,
+    prerequisite: null,
+    status: "scored",
     categories,
     findings: [],
   };

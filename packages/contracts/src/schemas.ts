@@ -3,7 +3,7 @@
 import { MAX_RESULT_BYTES } from "./results.ts";
 import { GATE_IDS, RUBRIC_SCHEMA } from "./rubric.ts";
 import type { JsonSchema } from "./schema.ts";
-import { PHASES, SLOTS, STAGES } from "./stages.ts";
+import { PHASES, REVIEW_STAGES, SLOTS, STAGES } from "./stages.ts";
 
 const DRAFT = "https://json-schema.org/draft/2020-12/schema";
 const SHA256 = "^[0-9a-f]{64}$";
@@ -152,19 +152,39 @@ export const producerResultSchema: JsonSchema = {
   },
 };
 
-export const scoreResultSchema: JsonSchema = {
-  $schema: DRAFT,
-  $id: "https://patrolworks.dev/contracts/score-result-1.schema.json",
-  title: "ScoreResult",
+const scoreCommonProperties: Record<string, JsonSchema> = {
+  schema_version: { const: 1 },
+  execution_id: { type: "string", minLength: 1 },
+  stage: { type: "string", enum: [...REVIEW_STAGES] },
+  summary: { type: "string", minLength: 1 },
+  observed_head_sha: { type: "string", pattern: GIT_SHA },
+  inputs: { type: "array", items: { $ref: "#/$defs/input" } },
+  outputs: { type: "array", items: { $ref: "#/$defs/output" } },
+  skills_used: { type: "array", items: { type: "string" } },
+  candidate: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" },
+  rubric_sha256: { type: "string", pattern: SHA256 },
+};
+
+const scoreCommonRequired = [
+  "schema_version",
+  "execution_id",
+  "stage",
+  "summary",
+  "observed_head_sha",
+  "inputs",
+  "status",
+  "candidate",
+  "rubric_sha256",
+];
+
+const scoredScoreResultSchema: JsonSchema = {
   type: "object",
   additionalProperties: false,
-  required: [...resultRequired, "status", "candidate", "rubric_sha256"],
+  required: [...scoreCommonRequired, "prerequisite", "categories", "findings"],
   properties: {
-    ...resultProperties,
-    stage: { type: "string", enum: ["spec-review", "plan-review", "build-review"] },
-    status: { type: "string", enum: ["scored", "blocked"] },
-    candidate: { type: "string", enum: [...SLOTS] },
-    rubric_sha256: { type: "string", pattern: SHA256 },
+    ...scoreCommonProperties,
+    prerequisite: { type: "null" },
+    status: { const: "scored" },
     categories: {
       type: "object",
       propertyNames: { type: "string", pattern: CATEGORY_ID },
@@ -193,6 +213,25 @@ export const scoreResultSchema: JsonSchema = {
       },
     },
   },
+};
+
+const blockedScoreResultSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: [...scoreCommonRequired, "prerequisite"],
+  properties: {
+    ...scoreCommonProperties,
+    prerequisite: { type: "string", minLength: 1, pattern: "\\S" },
+    status: { const: "blocked" },
+  },
+};
+
+export const scoreResultSchema: JsonSchema = {
+  $schema: DRAFT,
+  $id: "https://patrolworks.dev/contracts/score-result-1.schema.json",
+  title: "ScoreResult",
+  type: "object",
+  oneOf: [scoredScoreResultSchema, blockedScoreResultSchema],
   $defs: {
     input: inputRef,
     output: outputRef,

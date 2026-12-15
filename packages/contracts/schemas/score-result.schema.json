@@ -3,136 +3,206 @@
   "$id": "https://patrolworks.dev/contracts/score-result-1.schema.json",
   "title": "ScoreResult",
   "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "schema_version",
-    "execution_id",
-    "stage",
-    "summary",
-    "observed_head_sha",
-    "inputs",
-    "status",
-    "candidate",
-    "rubric_sha256"
-  ],
-  "properties": {
-    "schema_version": {
-      "const": 1
-    },
-    "execution_id": {
-      "type": "string",
-      "minLength": 1
-    },
-    "stage": {
-      "type": "string",
-      "enum": ["spec-review", "plan-review", "build-review"]
-    },
-    "summary": {
-      "type": "string",
-      "minLength": 1
-    },
-    "observed_head_sha": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "inputs": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/input"
-      }
-    },
-    "outputs": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/output"
-      }
-    },
-    "prerequisite": {
-      "anyOf": [
-        {
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "execution_id",
+        "stage",
+        "summary",
+        "observed_head_sha",
+        "inputs",
+        "status",
+        "candidate",
+        "rubric_sha256",
+        "prerequisite",
+        "categories",
+        "findings"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "execution_id": {
           "type": "string",
           "minLength": 1
         },
-        {
-          "type": "null"
-        }
-      ]
-    },
-    "skills_used": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "status": {
-      "type": "string",
-      "enum": ["scored", "blocked"]
-    },
-    "candidate": {
-      "type": "string",
-      "enum": ["A", "B", "C"]
-    },
-    "rubric_sha256": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
-    },
-    "categories": {
-      "type": "object",
-      "propertyNames": {
-        "type": "string",
-        "pattern": "^[a-z][a-z0-9_]{1,30}$"
-      },
-      "additionalProperties": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["score", "evidence"],
-        "properties": {
-          "score": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 4
-          },
-          "evidence": {
-            "type": "string",
-            "minLength": 1
+        "stage": {
+          "type": "string",
+          "enum": ["spec-review", "plan-review", "build-review"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "observed_head_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/input"
           }
-        }
-      }
-    },
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["severity", "category", "summary"],
-        "properties": {
-          "severity": {
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/output"
+          }
+        },
+        "skills_used": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "candidate": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "rubric_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "prerequisite": {
+          "type": "null"
+        },
+        "status": {
+          "const": "scored"
+        },
+        "categories": {
+          "type": "object",
+          "propertyNames": {
             "type": "string",
-            "enum": ["blocking", "major", "minor"]
+            "pattern": "^[a-z][a-z0-9_]{1,30}$"
           },
-          "category": {
-            "type": "string",
-            "minLength": 1
-          },
-          "summary": {
-            "type": "string",
-            "minLength": 1
-          },
-          "location": {
-            "anyOf": [
-              {
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["score", "evidence"],
+            "properties": {
+              "score": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4
+              },
+              "evidence": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["severity", "category", "summary"],
+            "properties": {
+              "severity": {
+                "type": "string",
+                "enum": ["blocking", "major", "minor"]
+              },
+              "category": {
                 "type": "string",
                 "minLength": 1
               },
-              {
-                "type": "null"
+              "summary": {
+                "type": "string",
+                "minLength": 1
+              },
+              "location": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
-            ]
+            }
           }
         }
       }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "execution_id",
+        "stage",
+        "summary",
+        "observed_head_sha",
+        "inputs",
+        "status",
+        "candidate",
+        "rubric_sha256",
+        "prerequisite"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "execution_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stage": {
+          "type": "string",
+          "enum": ["spec-review", "plan-review", "build-review"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "observed_head_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/input"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/output"
+          }
+        },
+        "skills_used": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "candidate": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "rubric_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "prerequisite": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "status": {
+          "const": "blocked"
+        }
+      }
     }
-  },
+  ],
   "$defs": {
     "input": {
       "type": "object",

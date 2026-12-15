@@ -10,8 +10,10 @@ export const STAGES = [
 ] as const;
 export type Stage = (typeof STAGES)[number];
 
-export type ProducerStage = "spec" | "plan" | "build";
-export type ReviewStage = "spec-review" | "plan-review" | "build-review";
+export const PRODUCER_STAGES = ["spec", "plan", "build"] as const;
+export type ProducerStage = (typeof PRODUCER_STAGES)[number];
+export const REVIEW_STAGES = ["spec-review", "plan-review", "build-review"] as const;
+export type ReviewStage = (typeof REVIEW_STAGES)[number];
 
 export const PHASES = ["Spec", "Plan", "Build"] as const;
 export type Phase = (typeof PHASES)[number];
