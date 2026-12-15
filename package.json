@@ -1,0 +1,26 @@
+{
+  "name": "patrol",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Patrol: orchestration of development card workflows across harnesses.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "bun@1.4.0",
+  "engines": {
+    "bun": ">=1.4.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "bun test",
+    "lint:md": "markdownlint-cli2",
+    "check": "bun run typecheck && bun run lint && bun run test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/bun": "1.4.0",
+    "markdownlint-cli2": "0.24.2",
+    "typescript": "5.9.3"
+  }
+}
