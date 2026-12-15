@@ -1,0 +1,12 @@
+schema: patrol.rubric.v1
+stage: Spec
+categories:
+  - id: clarity
+    weight: 3
+    floor: 2
+    question: Is every requirement checkable by a test?
+gates: [required_sections]
+threshold: 70
+tie_margin: 0
+required_sections: [Goal]
+max_bytes: 4096

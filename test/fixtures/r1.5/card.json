@@ -1,0 +1,7 @@
+{
+  "key": "C-1",
+  "repo": "acme/web",
+  "title": "Add health endpoint",
+  "description": "Add a deterministic health endpoint and cover it with a test.",
+  "workflow": "default"
+}

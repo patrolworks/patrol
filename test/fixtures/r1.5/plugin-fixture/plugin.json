@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "plugin-fixture",
+  "version": "1.0.0",
+  "description": "A minimal fixture plugin for the R1.5 engine and CLI tests.",
+  "author": "Patrol Works",
+  "license": "MIT",
+  "keywords": ["fixture", "test"]
+}

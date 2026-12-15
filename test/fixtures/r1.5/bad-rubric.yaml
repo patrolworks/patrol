@@ -1,0 +1,56 @@
+version: 1
+workflows:
+  default:
+    default: true
+    description: Fixture workflow pointing at an invalid rubric.
+    handoff: automatic
+    max_review_attempts: 3
+    max_infra_retries: 2
+    enabled_through: Spec
+    stages:
+      Spec:
+        candidates:
+          - agent: patrol-workflow:analyst
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-workflow:spec-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: invalid.rubric.yaml
+      Plan:
+        candidates:
+          - agent: patrol-workflow:architect
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-workflow:architecture-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: spec.rubric.yaml
+      Build:
+        candidates:
+          - agent: patrol-workflow:developer
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-workflow:code-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: spec.rubric.yaml
+workflow_limits:
+  fake: 1
+  http: 1
+runtime:
+  poll_seconds: 30
+  max_active: 2
+  standard_timeout_seconds: 60
+  build_timeout_seconds: 120
+repos:
+  acme/web:
+    backend:
+      kind: local
+      path: ./repo
+      branch: main
+      checks:
+        test: [bun, test]
