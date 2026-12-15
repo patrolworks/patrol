@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadConfig } from "../../packages/config/src/index.ts";
 import {
   digestPersona,
   loadPlugin,
@@ -195,6 +196,45 @@ describe("agent plugins 1.0 loader", () => {
     expect(digestPersona(plugin, "developer")).not.toBe(report.digests.developer ?? "");
     used.body = used.body.replace("\nedited", "");
     expect(digestPersona(plugin, "developer")).toBe(report.digests.developer ?? "");
+  });
+
+  test("every agent ref in the example config and the R1.5 fixture resolves", () => {
+    const plugins = loadPlugins(productRoots);
+    const byName = new Map(plugins.map((plugin) => [plugin.manifest.name, plugin]));
+    const files = [
+      join(import.meta.dir, "../../packages/config/patrol.example.yaml"),
+      join(import.meta.dir, "../fixtures/r1.5/patrol.yaml"),
+    ];
+    const resolved: string[] = [];
+    for (const file of files) {
+      const config = loadConfig(file);
+      for (const workflow of Object.values(config.workflows)) {
+        for (const [stage, spec] of Object.entries(workflow.stages)) {
+          const refs = [
+            ...spec.candidates.map((candidate) => candidate.agent),
+            spec.reviewer.agent,
+            ...(spec.reviewerFallback === null ? [] : [spec.reviewerFallback.agent]),
+          ];
+          for (const ref of refs) {
+            const separator = ref.indexOf(":");
+            const plugin = must(
+              byName.get(ref.slice(0, separator)),
+              `plugin for ${ref} in ${file} ${stage}`,
+            );
+            // Throws when the persona does not exist in that plugin.
+            personaOf(plugin, ref.slice(separator + 1));
+            resolved.push(ref);
+          }
+        }
+      }
+    }
+    // The regression: Plan/Build reviewers are the architecture-reviewer persona in its own
+    // plugin — stages the R1.5 vertical never resolves, so only this test catches a bad ref.
+    const architectureReviewers = resolved.filter((ref) => ref.endsWith(":architecture-reviewer"));
+    expect(architectureReviewers.length).toBeGreaterThan(0);
+    expect(new Set(architectureReviewers)).toEqual(
+      new Set(["patrol-architecture-reviewer:architecture-reviewer"]),
+    );
   });
 
   test("loadPlugins loads each plugin once and sorts by name", () => {

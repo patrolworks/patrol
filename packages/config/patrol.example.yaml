@@ -45,13 +45,17 @@ workflows:
             }
         reviewer:
           {
-            agent: patrol-architect:architecture-reviewer,
+            agent: patrol-architecture-reviewer:architecture-reviewer,
             harness: codex,
             model: gpt-6.2-sol,
             effort: high,
           }
         reviewer_fallback:
-          { agent: patrol-architect:architecture-reviewer, harness: pi, model: kimi-k3.1-pro }
+          {
+            agent: patrol-architecture-reviewer:architecture-reviewer,
+            harness: pi,
+            model: kimi-k3.1-pro,
+          }
         rubric: rubrics/plan.yaml
       Build:
         candidates:
@@ -111,13 +115,17 @@ workflows:
             }
         reviewer:
           {
-            agent: patrol-architect:architecture-reviewer,
+            agent: patrol-architecture-reviewer:architecture-reviewer,
             harness: codex,
             model: gpt-6.2-sol,
             effort: high,
           }
         reviewer_fallback:
-          { agent: patrol-architect:architecture-reviewer, harness: pi, model: kimi-k3.1-pro }
+          {
+            agent: patrol-architecture-reviewer:architecture-reviewer,
+            harness: pi,
+            model: kimi-k3.1-pro,
+          }
         rubric: rubrics/plan.yaml
       Build:
         candidates:
