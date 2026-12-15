@@ -1,0 +1,38 @@
+schema: patrol.rubric.v1
+stage: Spec
+threshold: 70
+tie_margin: 0
+max_bytes: 200000
+required_sections: [Goal, Requirements, Out of scope, Acceptance]
+gates: [contract_valid, required_sections, requirement_ids, max_size]
+categories:
+  - {
+      id: fidelity,
+      weight: 3,
+      floor: 2,
+      question: "Does the spec solve what the issue (and its telemetry, when given) asks, without inventing needs?",
+    }
+  - {
+      id: completeness,
+      weight: 2,
+      floor: 2,
+      question: "Are behaviour, edge cases and constraints covered well enough to plan without guessing?",
+    }
+  - {
+      id: testability,
+      weight: 2,
+      floor: 2,
+      question: "Can every requirement be checked by a concrete acceptance test?",
+    }
+  - {
+      id: clarity,
+      weight: 1,
+      floor: 1,
+      question: "Is it unambiguous and short, with one meaning per requirement?",
+    }
+  - {
+      id: scope,
+      weight: 2,
+      floor: 2,
+      question: "Is the scope the smallest that solves the issue, with what is out of scope written down?",
+    }

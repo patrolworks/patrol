@@ -44,8 +44,6 @@ export {
   type StageResult,
 } from "./results.ts";
 export {
-  type AnchorScore,
-  type CategoryAnchors,
   GATE_IDS,
   type GateId,
   RUBRIC_SCHEMA,

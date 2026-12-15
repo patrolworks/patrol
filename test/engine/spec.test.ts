@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -219,6 +219,96 @@ describe("Spec fake vertical", () => {
       expect(second.view.receipts).toHaveLength(2);
       expect(second.view.scores).toHaveLength(2);
       expect(second.view.selections).toHaveLength(1);
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("the engine validates the rubric once through kernel parseRubric", () => {
+    const state = tempState();
+    try {
+      addCard({
+        stateDir: state.dir,
+        key: "C-RUBRIC",
+        repo: "acme/web",
+        title: "Engine rubric validation",
+      });
+      const error = engineErrorOf(() => {
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-RUBRIC",
+          configPath: fixture("bad-rubric.yaml"),
+          pluginDirs: [PLUGINS],
+        });
+      });
+      expect(error.code).toBe("rubric");
+      expect(error.message).toContain("rubric.categories: at least two categories");
+      expect(error.message).not.toContain("must have at least 2 items");
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("the engine accepts rubric defaults and passes the contract_valid fact to the gates", () => {
+    const state = tempState();
+    try {
+      const rubricText = `schema: patrol.rubric.v1
+stage: Spec
+threshold: 70
+gates: [contract_valid]
+categories:
+  - id: clarity
+    weight: 3
+    floor: 2
+    question: Is every requirement checkable by a test?
+  - id: scope
+    weight: 1
+    floor: 1
+    question: Is the scope the smallest that solves the issue?
+`;
+      const configPath = join(state.dir, "patrol.yaml");
+      writeFileSync(configPath, readFileSync(fixture("patrol.yaml"), "utf8"));
+      writeFileSync(join(state.dir, "spec.rubric.yaml"), rubricText);
+      const raw = Bun.YAML.parse(rubricText);
+      const expectedRubric = parseRubric(raw);
+      const expectedDigest = rubricSha256(expectedRubric);
+      const explicitDigest = rubricSha256(
+        parseRubric({
+          ...(raw as Record<string, unknown>),
+          tie_margin: 0,
+          required_sections: [],
+          max_bytes: null,
+        }),
+      );
+      expect(expectedDigest).toBe(explicitDigest);
+      expect(expectedRubric.tieMargin).toBe(0);
+      expect(expectedRubric.requiredSections).toEqual([]);
+      expect(expectedRubric.maxBytes).toBeNull();
+
+      addCard({
+        stateDir: state.dir,
+        key: "C-CONTRACT",
+        repo: "acme/web",
+        title: "Contract fact",
+      });
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-CONTRACT",
+        configPath,
+        pluginDirs: [PLUGINS],
+      });
+      expect(result.card.columnName).toBe("done");
+      const producerReceipt = result.view.receipts.find((entry) => entry.status === "succeeded");
+      const reviewerReceipt = result.view.receipts.find((entry) => entry.status === "scored");
+      if (producerReceipt === undefined || reviewerReceipt === undefined) {
+        throw new Error("missing receipt");
+      }
+      const producerPayload = asRecord(producerReceipt.payload);
+      expect(producerPayload.rubric_sha256).toBe(expectedDigest);
+      const reviewerPayload = asRecord(reviewerReceipt.payload);
+      const gates = reviewerPayload.gates as Array<Record<string, unknown>>;
+      expect(gates).toEqual([{ id: "contract_valid", passed: true, detail: "" }]);
+      expect(asRecord(reviewerPayload.decision).winner).toBe("A");
     } finally {
       state.cleanup();
     }

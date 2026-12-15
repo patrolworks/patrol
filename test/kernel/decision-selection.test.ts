@@ -10,6 +10,7 @@ import {
   parseScoreResult,
   SCORE_SCHEMA,
   type ScoreResult,
+  total,
 } from "../../packages/kernel/src/scoring.ts";
 import {
   type CandidateEvidence,
@@ -44,6 +45,20 @@ const requirementsRubric = parseRubric({
 });
 
 const document = "# Goal\n\nShip it.\n\n## Requirements\n\nR1: does the thing.\n";
+
+const CANONICAL_GATES = [
+  "contract_valid",
+  "required_sections",
+  "requirement_ids",
+  "max_size",
+  "requirements_covered",
+  "tasks_have_tests",
+  "patch_applies",
+  "required_checks_pass",
+  "no_tests_deleted",
+] as const;
+
+const STAGE_GATE_IDS = ["contract_valid", "requirements_covered", "tasks_have_tests"] as const;
 
 function gatesOf(passed = true) {
   return [
@@ -224,14 +239,27 @@ describe("selection", () => {
     expect(decision.feedback.a).toContain("Total 50 is below 70");
   });
 
+  test("the half-to-even 56.25 replay flips a threshold cut from 56.3 to 56.2", () => {
+    // weights 3 and 1, scores 2 and 3: points 9, 56.25 -> 56.2; both categories stay at or above their floors.
+    const exact = scoreOf("a", 2, 3, [{ category: "clarity", severity: "major" }]);
+    expect(total(rubric, exact)).toBe(56.2);
+    const strict = select(parseRubric({ ...rawRubric, threshold: 56.3 }), [candidate("a", exact)]);
+    expect(strict.winner).toBeNull();
+    expect(strict.eligible.a).toBe(false);
+    expect(strict.reasons.a).toBe("total below 56.3");
+    const pass = select(parseRubric({ ...rawRubric, threshold: 56.2 }), [candidate("a", exact)]);
+    expect(pass.winner).toBe("a");
+    expect(pass.eligible.a).toBe(true);
+  });
+
   test("the tie margin widens the pool and the tie-break still decides", () => {
-    // a: 87.5 with one major finding. b: 81.3 with none. Inside a margin of 7 the tie-break prefers b.
+    // a: 87.5 with one major finding. b: 81.2 with none. Inside a margin of 7 the tie-break prefers b.
     const pool = () => [
       candidate("a", scoreOf("a", 4, 2, [{ category: "scope", severity: "major" }])),
       candidate("b", scoreOf("b", 3, 4)),
     ];
     const wide = select(parseRubric({ ...rawRubric, tie_margin: 7 }), pool());
-    expect(wide.totals).toEqual({ a: 87.5, b: 81.3 });
+    expect(wide.totals).toEqual({ a: 87.5, b: 81.2 });
     expect(wide.winner).toBe("b");
     expect(wide.tiebreak).toBe("fewer major findings");
 
@@ -262,7 +290,7 @@ describe("selection", () => {
   });
 
   test("the heaviest categories decide when totals and major counts tie", () => {
-    // Both total 81.3 with one major finding each; a has the heavier category higher (4 vs 3),
+    // Both total 81.2 with one major finding each; a has the heavier category higher (4 vs 3),
     // and b has fewer tokens, so the heavy-category rule has to come before tokens.
     const a = scoreOf("a", 4, 1, [{ category: "scope", severity: "major" }]);
     const b = scoreOf("b", 3, 4, [{ category: "clarity", severity: "major" }]);
@@ -270,7 +298,7 @@ describe("selection", () => {
       candidate("a", a, { tokens: 9000 }),
       candidate("b", b, { tokens: 1 }),
     ]);
-    expect(decision.totals).toEqual({ a: 81.3, b: 81.3 });
+    expect(decision.totals).toEqual({ a: 81.2, b: 81.2 });
     expect(decision.winner).toBe("a");
     expect(decision.tiebreak).toBe("higher score in the heaviest categories");
   });
@@ -346,5 +374,42 @@ describe("selection", () => {
       "index 111..000",
     ].join("\n");
     expect(runGates(deletionRubric, { text: deletesSource })[0]?.passed).toBe(true);
+  });
+
+  test("all nine canonical gates run in order and the stage facts fail closed when missing", () => {
+    const allGates = parseRubric({ ...rawRubric, gates: [...CANONICAL_GATES] });
+    const missing = runGates(allGates, { text: document });
+    expect(missing.map((result) => result.id)).toEqual([...CANONICAL_GATES]);
+    const missingById = new Map(missing.map((result) => [result.id, result]));
+    for (const id of STAGE_GATE_IDS) {
+      expect(missingById.get(id)?.passed).toBe(false);
+      expect(missingById.get(id)?.detail.length ?? 0).toBeGreaterThan(0);
+    }
+
+    const present = runGates(allGates, {
+      text: document,
+      patchApplies: true,
+      checks: "success",
+      contractValid: true,
+      requirementsCovered: true,
+      tasksHaveTests: true,
+    });
+    expect(present.map((result) => result.id)).toEqual([...CANONICAL_GATES]);
+    for (const result of present) {
+      expect(result.passed, result.id).toBe(true);
+      expect(result.detail, result.id).toBe("");
+    }
+
+    const failing = runGates(allGates, {
+      text: document,
+      contractValid: false,
+      requirementsCovered: false,
+      tasksHaveTests: false,
+    });
+    const failingById = new Map(failing.map((result) => [result.id, result]));
+    for (const id of STAGE_GATE_IDS) {
+      expect(failingById.get(id)?.passed).toBe(false);
+      expect(failingById.get(id)?.detail.length ?? 0).toBeGreaterThan(0);
+    }
   });
 });

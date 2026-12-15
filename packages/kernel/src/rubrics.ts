@@ -1,17 +1,11 @@
 import { createHash } from "node:crypto";
+import { GATE_IDS, type GateId } from "../../contracts/src/rubric.ts";
 
 /** Versioned rubrics: what a reviewer scores, and what the controller checks for itself. */
 export const RUBRIC_SCHEMA = "patrol.rubric.v1";
 
-export const GATE_IDS = [
-  "required_sections",
-  "requirement_ids",
-  "max_size",
-  "patch_applies",
-  "required_checks_pass",
-  "no_tests_deleted",
-] as const;
-export type GateId = (typeof GATE_IDS)[number];
+export type { GateId };
+export { GATE_IDS };
 
 export const STAGES = ["Spec", "Plan", "Build"] as const;
 export type Stage = (typeof STAGES)[number];
@@ -51,7 +45,7 @@ export interface Rubric {
   maxBytes: number | null;
 }
 
-const CATEGORY_ID = /^[a-z][a-z_]{1,30}$/;
+const CATEGORY_ID = /^[a-z][a-z0-9_]{1,30}$/;
 const RUBRIC_KEYS = [
   "schema",
   "stage",
@@ -62,18 +56,24 @@ const RUBRIC_KEYS = [
   "required_sections",
   "max_bytes",
 ] as const;
+const REQUIRED_RUBRIC_KEYS = ["schema", "stage", "categories", "gates", "threshold"] as const;
 const CATEGORY_KEYS = ["id", "weight", "floor", "question"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function exactKeys(record: Record<string, unknown>, keys: readonly string[], where: string): void {
+function exactKeys(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+  where: string,
+  required: readonly string[] = keys,
+): void {
   for (const key of Object.keys(record)) {
     if (!keys.includes(key)) throw new RubricError(`${where}: unknown field ${key}`);
   }
-  for (const key of keys) {
-    if (!(key in record)) throw new RubricError(`${where}: missing field ${key}`);
+  for (const key of required) {
+    if (!Object.hasOwn(record, key)) throw new RubricError(`${where}: missing field ${key}`);
   }
 }
 
@@ -101,7 +101,10 @@ function text(value: unknown, where: string, minimum: number): string {
 function parseCategory(value: unknown, where: string): RubricCategory {
   if (!isRecord(value)) throw new RubricError(`${where}: a category must be an object`);
   exactKeys(value, CATEGORY_KEYS, where);
-  const id = text(value.id, `${where}.id`, 2);
+  const id = value.id;
+  if (typeof id !== "string" || id.length < 2) {
+    throw new RubricError(`${where}.id: must be a string of at least 2 characters`);
+  }
   if (!CATEGORY_ID.test(id)) throw new RubricError(`${where}.id: must look like a category name`);
   return {
     id,
@@ -112,15 +115,14 @@ function parseCategory(value: unknown, where: string): RubricCategory {
 }
 
 /**
- * Strict validation of one rubric: `required_sections`, `tie_margin` and `max_bytes` are **required** keys today
- * (`max_bytes` may be `null`), because a rubric without them would be scored against defaults nobody wrote down.
- * Unknown fields, duplicate categories, fewer than two categories,
- * a threshold outside 0–100 and gates the kernel does not know are all refused: a rubric is data another
- * process will be scored against, so it cannot be silently widened.
+ * Strict validation of one rubric. `tie_margin`, `required_sections` and `max_bytes` are optional and default to
+ * `0`, `[]` and `null` when absent; unknown fields, duplicate categories, fewer than two categories, a threshold
+ * outside 0–100 and gates the kernel does not know are refused. A rubric is data another process will be scored
+ * against, so it cannot be silently widened.
  */
 export function parseRubric(value: unknown): Rubric {
   if (!isRecord(value)) throw new RubricError("rubric: must be an object");
-  exactKeys(value, RUBRIC_KEYS, "rubric");
+  exactKeys(value, RUBRIC_KEYS, "rubric", REQUIRED_RUBRIC_KEYS);
   if (value.schema !== RUBRIC_SCHEMA)
     throw new RubricError(`rubric.schema: must be ${RUBRIC_SCHEMA}`);
   if (!(STAGES as readonly string[]).includes(value.stage as string)) {
@@ -149,18 +151,24 @@ export function parseRubric(value: unknown): Rubric {
     gates.push(gate as GateId);
   }
   const threshold = number(value.threshold, "rubric.threshold", 0, 100);
-  const tieMargin = number(value.tie_margin, "rubric.tie_margin", 0, 20);
-  if (!Array.isArray(value.required_sections)) {
-    throw new RubricError("rubric.required_sections: must be a list");
+  let tieMargin = 0;
+  if (Object.hasOwn(value, "tie_margin")) {
+    tieMargin = number(value.tie_margin, "rubric.tie_margin", 0, 20);
   }
-  const requiredSections = value.required_sections.map((section, index) =>
-    text(section, `rubric.required_sections[${index}]`, 1).toLowerCase(),
-  );
-  if (new Set(requiredSections).size !== requiredSections.length) {
-    throw new RubricError("rubric.required_sections: duplicate section");
+  let requiredSections: string[] = [];
+  if (Object.hasOwn(value, "required_sections")) {
+    if (!Array.isArray(value.required_sections)) {
+      throw new RubricError("rubric.required_sections: must be a list");
+    }
+    requiredSections = value.required_sections.map((section, index) =>
+      text(section, `rubric.required_sections[${index}]`, 1).toLowerCase(),
+    );
+    if (new Set(requiredSections).size !== requiredSections.length) {
+      throw new RubricError("rubric.required_sections: duplicate section");
+    }
   }
   let maxBytes: number | null = null;
-  if (value.max_bytes !== null) {
+  if (Object.hasOwn(value, "max_bytes") && value.max_bytes !== null) {
     maxBytes = integer(value.max_bytes, "rubric.max_bytes", 1, Number.MAX_SAFE_INTEGER);
   }
   return {
@@ -175,26 +183,32 @@ export function parseRubric(value: unknown): Rubric {
   };
 }
 
-/** Canonical digest of a rubric: sorted keys, so the same rubric always has the same identity. */
+/** Canonical digest of the normalized rubric object (stable keys, lowercased/sorted sections, defaults applied). */
 export function rubricSha256(rubric: Rubric): string {
   const canonical = JSON.stringify({
     schema: rubric.schema,
     stage: rubric.stage,
     categories: [...rubric.categories]
-      .sort((left, right) => left.id.localeCompare(right.id))
       .map((category) => ({
         id: category.id,
         weight: category.weight,
         floor: category.floor,
-        question: category.question,
-      })),
-    gates: [...rubric.gates].sort(),
+        question: category.question.trim(),
+      }))
+      .sort((left, right) => compareText(left.id, right.id)),
+    gates: [...rubric.gates].sort(compareText),
     threshold: rubric.threshold,
-    tie_margin: rubric.tieMargin,
-    required_sections: [...rubric.requiredSections].sort(),
-    max_bytes: rubric.maxBytes,
+    tie_margin: rubric.tieMargin ?? 0,
+    required_sections: [...(rubric.requiredSections ?? [])]
+      .map((section) => section.trim().toLowerCase())
+      .sort(compareText),
+    max_bytes: rubric.maxBytes ?? null,
   });
   return createHash("sha256").update(canonical).digest("hex");
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 export function categoryById(rubric: Rubric, id: string): RubricCategory {
