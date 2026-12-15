@@ -1,0 +1,100 @@
+/** Card lifecycle commands that only touch the board and executions: `add` and `stop`. */
+
+import { REPO_NAME, WORKFLOW_NAME } from "../../config/src/index.ts";
+import { type CardRow, openStore } from "../../store/src/index.ts";
+import { EngineError } from "./errors.ts";
+import { type CardView, readCardView, stateDbPath } from "./read.ts";
+
+export interface AddCardOptions {
+  stateDir: string;
+  key: string;
+  repo: string;
+  title: string;
+  description?: string;
+  workflow?: string;
+}
+
+export interface StopCardOptions {
+  stateDir: string;
+  cardKey: string;
+}
+
+export interface StopCardResult {
+  card: CardRow;
+  view: CardView;
+  cancelledExecutions: string[];
+}
+
+export function terminalStopReason(card: CardRow): string | null {
+  if (card.columnName === "done" || card.state === "done") {
+    return `card ${card.key} is done and cannot be stopped`;
+  }
+  if (card.columnName === "discarded" || card.state === "discarded") {
+    return `card ${card.key} is discarded and cannot be stopped`;
+  }
+  if (card.state === "stopped") {
+    return `card ${card.key} is already stopped and cannot be stopped`;
+  }
+  return null;
+}
+
+export function addCard(options: AddCardOptions): CardRow {
+  const key = options.key.trim();
+  const repo = options.repo.trim();
+  const title = options.title.trim();
+  const workflow = (options.workflow ?? "default").trim();
+  if (key.length === 0) throw new EngineError("input", "card key must be a non-empty string");
+  if (!REPO_NAME.test(repo)) {
+    throw new EngineError("input", `repository ${JSON.stringify(repo)} must be <owner>/<name>`);
+  }
+  if (title.length === 0) throw new EngineError("input", "card title must be a non-empty string");
+  if (!WORKFLOW_NAME.test(workflow)) {
+    throw new EngineError(
+      "input",
+      `workflow name ${JSON.stringify(workflow)} must match ^[a-z][a-z0-9-]{0,30}$`,
+    );
+  }
+  const store = openStore(stateDbPath(options.stateDir));
+  try {
+    return store.ensureCard({
+      key,
+      repo,
+      title,
+      description: options.description ?? "",
+      workflow,
+      column: "backlog",
+    });
+  } finally {
+    store.close();
+  }
+}
+
+export function stopCard(options: StopCardOptions): StopCardResult {
+  const dbPath = stateDbPath(options.stateDir);
+  const store = openStore(dbPath);
+  try {
+    const card = store.getCard(options.cardKey);
+    if (card === null) {
+      throw new EngineError("card", `card ${options.cardKey} is not on the board`);
+    }
+    const refusal = terminalStopReason(card);
+    if (refusal !== null) throw new EngineError("card", refusal);
+    const view = readCardView(dbPath, card.key);
+    const running = view?.executions.filter((execution) => execution.status === "running") ?? [];
+    for (const execution of running) {
+      store.finishExecution(execution.id, "cancelled", "stopped by operator");
+    }
+    const stopped = store.moveCard(card.key, "blocked", "stopped");
+    const after = readCardView(dbPath, card.key);
+    if (after === null) {
+      throw new EngineError("state", `card ${card.key} disappeared after stop`);
+    }
+    return {
+      card: stopped,
+      view: after,
+      cancelledExecutions: running.map((execution) => execution.id),
+    };
+  } finally {
+    store.close();
+  }
+}
