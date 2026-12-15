@@ -14,6 +14,7 @@ inputs; no archived code or planning history is committed here.
 - [AGENTS.md](AGENTS.md) - how a change is made in this repository: cards, review, integration and security.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - target architecture, boundaries and extension ports.
 - [docs/SECURITY.md](docs/SECURITY.md) - trust boundaries, credentials and secret handling.
+- [docs/PLUGINS.md](docs/PLUGINS.md) - plugin format, personas and the themes they share.
 
 ## License
 

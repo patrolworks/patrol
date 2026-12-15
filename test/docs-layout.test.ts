@@ -10,6 +10,7 @@ const repoRoot = resolve(import.meta.dir, "..");
 const ROOT_DOCS = ["AGENTS.md", "README.md"];
 const DOCS_DIRECTORY = "docs";
 const DOC_MOVED_FROM_ROOT = ["ARCHITECTURE.md", "SECURITY.md"];
+const DOCS_LONG_FORM = ["ARCHITECTURE.md", "PLUGINS.md", "SECURITY.md"];
 
 function rootMarkdownFiles(): string[] {
   return readdirSync(repoRoot, { withFileTypes: true })
@@ -67,7 +68,7 @@ describe("documentation layout", () => {
       expect(existsSync(join(repoRoot, name))).toBe(false);
     }
     expect(markdownFilesIn(DOCS_DIRECTORY)).toEqual(
-      DOC_MOVED_FROM_ROOT.map((name) => join(DOCS_DIRECTORY, name)).sort(),
+      DOCS_LONG_FORM.map((name) => join(DOCS_DIRECTORY, name)).sort(),
     );
   });
 
@@ -82,11 +83,11 @@ describe("documentation layout", () => {
     }
   });
 
-  test("the root documents link to the documents that moved", () => {
+  test("the root documents link to the documents that live in docs/", () => {
     const targets = ROOT_DOCS.flatMap((source) => relativeLinks(source)).map((link) =>
       relative(repoRoot, resolvedTarget(link)),
     );
-    for (const name of DOC_MOVED_FROM_ROOT) {
+    for (const name of DOCS_LONG_FORM) {
       expect(targets).toContain(join(DOCS_DIRECTORY, name));
     }
   });
