@@ -10,31 +10,31 @@ workflows:
     stages:
       Spec:
         candidates:
-          - agent: patrol-workflow:analyst
+          - agent: patrol-analyst:analyst
             harness: fake
             model: fake-model
         reviewer:
-          agent: patrol-workflow:spec-reviewer
+          agent: patrol-spec-reviewer:spec-reviewer
           harness: http
           model: fake-review-model
         rubric: invalid.rubric.yaml
       Plan:
         candidates:
-          - agent: patrol-workflow:architect
+          - agent: patrol-architect:architect
             harness: fake
             model: fake-model
         reviewer:
-          agent: patrol-workflow:architecture-reviewer
+          agent: patrol-architecture-reviewer:architecture-reviewer
           harness: http
           model: fake-review-model
         rubric: spec.rubric.yaml
       Build:
         candidates:
-          - agent: patrol-workflow:developer
+          - agent: patrol-developer:developer
             harness: fake
             model: fake-model
         reviewer:
-          agent: patrol-workflow:code-reviewer
+          agent: patrol-code-reviewer:code-reviewer
           harness: http
           model: fake-review-model
         rubric: spec.rubric.yaml

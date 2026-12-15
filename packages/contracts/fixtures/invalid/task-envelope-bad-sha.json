@@ -15,7 +15,7 @@
     "expected_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   },
   "profile": {
-    "name": "patrol-workflow:developer",
+    "name": "patrol-developer:developer",
     "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
   },
   "inputs": [],

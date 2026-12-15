@@ -46,7 +46,7 @@ const envelope: TaskEnvelope = {
   candidate: "A",
   issue: { number: 1, snapshot_sha256: "f".repeat(64) },
   repository: { base_sha: "a".repeat(40), expected_head_sha: "a".repeat(40) },
-  profile: { name: "patrol-workflow:spec-reviewer", sha256: "d".repeat(64) },
+  profile: { name: "patrol-spec-reviewer:spec-reviewer", sha256: "d".repeat(64) },
   inputs: [{ kind: "spec", id: "spec-1", sha256: "e".repeat(64) }],
   feedback: [],
   limits: { deadline_seconds: 60 },
@@ -59,7 +59,7 @@ describe("fake producer", () => {
     title: "Add health endpoint",
     slot: "A",
     executionId: "exec-1",
-    skillsUsed: ["patrol-workflow:specification"],
+    skillsUsed: ["patrol-analyst:specification"],
   };
 
   test("is deterministic and derived from key/repo/title/slot", () => {
@@ -166,9 +166,9 @@ describe("fake blind reviewer", () => {
     expect(request).not.toHaveProperty("slot");
     expect(request).not.toHaveProperty("agent");
     expect(request).not.toHaveProperty("effort");
-    expect(envelope.profile.name).toBe("patrol-workflow:spec-reviewer");
+    expect(envelope.profile.name).toBe("patrol-spec-reviewer:spec-reviewer");
     const serialized = JSON.stringify(request);
-    expect(serialized).not.toContain("patrol-workflow:analyst");
+    expect(serialized).not.toContain("patrol-analyst:analyst");
     expect(serialized).not.toContain("fake-model");
   });
 

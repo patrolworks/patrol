@@ -185,11 +185,11 @@ describe("Spec fake vertical", () => {
       expect(validateTaskEnvelope(producerPayload.task_envelope)).toEqual([]);
       expect(validateProducerResult(producerPayload.producer_result)).toEqual([]);
       const persona = asRecord(producerPayload.persona);
-      expect(persona.agent).toBe("patrol-workflow:analyst");
+      expect(persona.agent).toBe("patrol-analyst:analyst");
       expect(persona.digest).toBe(asRecord(asRecord(producerPayload.task_envelope).profile).sha256);
       expect(persona.skills_used).toEqual([
-        "patrol-workflow:repository-conventions",
-        "patrol-workflow:specification",
+        "patrol-analyst:repository-conventions",
+        "patrol-analyst:specification",
       ]);
 
       const reviewerPayload = asRecord(reviewerReceipt.payload);
@@ -211,7 +211,7 @@ describe("Spec fake vertical", () => {
       expect(repository.expected_head_sha).toBe(
         String(asRecord(producerPayload.producer_result).observed_head_sha),
       );
-      expect(asRecord(reviewerEnvelope.profile).name).toBe("patrol-workflow:spec-reviewer");
+      expect(asRecord(reviewerEnvelope.profile).name).toBe("patrol-spec-reviewer:spec-reviewer");
       const scoreReceipt = asRecord(reviewerPayload.score);
       const rawScore = asRecord(scoreReceipt.raw);
       const normalizedScore = asRecord(scoreReceipt.normalized);
@@ -231,10 +231,10 @@ describe("Spec fake vertical", () => {
       expect(decision.winner).toBe("A");
       expect(asRecord(decision.digests).A).toBe(artifact.sha256);
       const reviewerPersona = asRecord(reviewerPayload.persona);
-      expect(reviewerPersona.agent).toBe("patrol-workflow:spec-reviewer");
+      expect(reviewerPersona.agent).toBe("patrol-spec-reviewer:spec-reviewer");
       expect(reviewerPersona.skills_used).toEqual([
-        "patrol-workflow:repository-conventions",
-        "patrol-workflow:spec-review",
+        "patrol-spec-reviewer:repository-conventions",
+        "patrol-spec-reviewer:spec-review",
       ]);
 
       expect(view.scores).toHaveLength(2);
@@ -657,8 +657,8 @@ categories:
       expect(request.envelope.repository.base_sha).toBe(
         request.envelope.repository.expected_head_sha,
       );
-      expect(request.envelope.profile.name).toBe("patrol-workflow:spec-reviewer");
-      expect(JSON.stringify(request)).not.toContain("patrol-workflow:analyst");
+      expect(request.envelope.profile.name).toBe("patrol-spec-reviewer:spec-reviewer");
+      expect(JSON.stringify(request)).not.toContain("patrol-analyst:analyst");
       expect(JSON.stringify(request)).not.toContain("fake-model");
       const producerReceipt = result.view.receipts.find((entry) => entry.status === "succeeded");
       const producerPayload = asRecord(producerReceipt?.payload);

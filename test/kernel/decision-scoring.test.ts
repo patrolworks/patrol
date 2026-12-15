@@ -162,12 +162,12 @@ describe("canonical ScoreResult scoring", () => {
   test("optional outputs and skills_used are preserved and validated", () => {
     const raw = score({
       outputs: [{ kind: "spec", filename: "spec.md" }],
-      skills_used: ["patrol-workflow:spec-review"],
+      skills_used: ["patrol-spec-reviewer:spec-review"],
     });
     expect(validateScoreResult(raw)).toEqual([]);
     const parsed = parseScored(raw);
     expect(parsed.outputs).toEqual([{ kind: "spec", filename: "spec.md" }]);
-    expect(parsed.skillsUsed).toEqual(["patrol-workflow:spec-review"]);
+    expect(parsed.skillsUsed).toEqual(["patrol-spec-reviewer:spec-review"]);
     expect(scoreWire(parsed).outputs).toEqual([{ kind: "spec", filename: "spec.md" }]);
   });
 
@@ -498,7 +498,7 @@ describe("contract/kernel score parity closed list", () => {
         value: score({
           candidate: "candidate_A1",
           outputs: [{ kind: "spec", filename: "spec.md" }],
-          skills_used: ["patrol-workflow:spec-review"],
+          skills_used: ["patrol-spec-reviewer:spec-review"],
         }),
         context: { ...expected, expectedCandidate: "candidate_A1" },
       },
