@@ -7,11 +7,17 @@ loaded, and the loader names the plugin, the persona or the skill that failed.
 ## Layout
 
 ```text
-plugins/patrol-workflow/
+plugins/patrol-<persona>/
   plugin.json                                  the manifest, closed keys only
-  skills/<theme>/SKILL.md                      one theme per directory
-  org.patrolworks.patrol/agents/<persona>.md   the personas, a client extension
+  skills/<theme>/SKILL.md                      the themes this persona uses
+  org.patrolworks.patrol/agents/<persona>.md   the persona, a client extension
 ```
+
+Each product persona ships in its own plugin: `plugins/patrol-analyst/`, `plugins/patrol-spec-reviewer/`,
+`plugins/patrol-architect/`, `plugins/patrol-architecture-reviewer/`, `plugins/patrol-developer/`,
+`plugins/patrol-code-reviewer/` and `plugins/patrol-scout/`. The manifest `name` matches the directory
+(`patrol-<persona>`), `version` is `0.2.0`, and `skillsUsed` prefixes themes with the owning plugin
+(for example `patrol-developer:implementation`).
 
 The manifest has exactly seven keys: `$schema`, `name`, `version`, `description`, `author`, `license` and `keywords`.
 `$schema` must be `https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`, `name` must equal the directory name
@@ -76,18 +82,22 @@ and a theme no persona references.
 harness, model and effort when the persona pins them, and the body of every theme it names — sorted, so the digest
 does not depend on file order. `skillsUsed` returns the same themes as `plugin:theme` names, sorted, for a receipt.
 
-## The product plugin
+## The product plugins
 
-`plugins/patrol-workflow` ships seven personas over ten themes:
+Seven plugins carry the seven product personas over ten unique themes (18 theme copies):
 
-| Persona | Themes |
-| --- | --- |
-| `analyst` | specification, repository-conventions |
-| `spec-reviewer` | spec-review, repository-conventions |
-| `architect` | planning, test-strategy, repository-conventions |
-| `architecture-reviewer` | architecture-review, repository-conventions |
-| `developer` | implementation, test-strategy, repository-conventions |
-| `code-reviewer` | code-review, test-strategy |
-| `scout` | improvement-triage, evidence, repository-conventions, test-strategy |
+| Plugin | Persona | Themes |
+| --- | --- | --- |
+| `plugins/patrol-analyst/` | `analyst` | specification, repository-conventions |
+| `plugins/patrol-spec-reviewer/` | `spec-reviewer` | spec-review, repository-conventions |
+| `plugins/patrol-architect/` | `architect` | planning, test-strategy, repository-conventions |
+| `plugins/patrol-architecture-reviewer/` | `architecture-reviewer` | architecture-review, repository-conventions |
+| `plugins/patrol-developer/` | `developer` | implementation, test-strategy, repository-conventions |
+| `plugins/patrol-code-reviewer/` | `code-reviewer` | code-review, test-strategy |
+| `plugins/patrol-scout/` | `scout` | improvement-triage, evidence, repository-conventions, test-strategy |
 
-Every theme is referenced at least once, which `bun run check` enforces through `test/plugins`.
+A theme used by more than one persona is copied byte for byte into each plugin that names it; `test/plugins`
+fails the check when two copies of the same theme drift apart. Every theme is referenced at least once, and no
+plugin carries a README, a symlink or a path that escapes the plugin root. Each persona keeps its canonical
+digest, so a run records the same identity it always did — only the `plugin:persona` prefix changed
+(each persona now resolves under its own `patrol-<persona>` plugin).

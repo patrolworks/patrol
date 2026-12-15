@@ -16,7 +16,7 @@
     { "kind": "build-report", "filename": "build-report.md" }
   ],
   "prerequisite": null,
-  "skills_used": ["patrol-workflow:implementation"],
+  "skills_used": ["patrol-developer:implementation"],
   "status": "succeeded",
   "scope": ["src/kernel"]
 }

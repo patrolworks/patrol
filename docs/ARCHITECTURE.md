@@ -99,8 +99,9 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   fails with `StoreError("migration")`), and restores and verifies `foreign_keys = 1` on success and failure. The
   pre-0002 schema is not supported beyond this migration.
 - `packages/plugins`: Agent Plugins 1.0 manifest/skills validation plus persona agent files, digest and
-  `skills_used`. Personas are agent markdown files; skills are cohesive reusable themes. `plugins/patrol-workflow`
-  ships the seven product personas and ten themes.
+  `skills_used`. Personas are agent markdown files; skills are cohesive reusable themes. The seven product
+  personas ship one per plugin (`plugins/patrol-<persona>/`) over ten unique themes, with shared themes copied
+  byte for byte into each plugin that names them.
 - `packages/harness`: deterministic in-process fake producer and blind fake reviewer (`fake.ts`), with results
   derived from the card key, repository, title, slot and artifact. The reviewer emits the canonical score wire
   using the reviewer TaskEnvelope from the blind request (`execution_id`, `stage`, `inputs`, `observed_head_sha`

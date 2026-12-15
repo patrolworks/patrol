@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "patrol-developer",
+  "version": "0.2.0",
+  "description": "Patrol workflow: developer persona and the themes it uses.",
+  "author": "Patrol Works",
+  "license": "MIT",
+  "keywords": ["patrol", "workflow", "persona", "skills", "review"]
+}

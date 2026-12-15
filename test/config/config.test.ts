@@ -105,7 +105,7 @@ describe("example configuration", () => {
       "A",
       "B",
     ]);
-    expect(defaultWorkflow.stages.Spec.candidates[0]?.agent).toBe("patrol-workflow:analyst");
+    expect(defaultWorkflow.stages.Spec.candidates[0]?.agent).toBe("patrol-analyst:analyst");
     expect(defaultWorkflow.stages.Spec.candidates[0]?.effort).toBeNull();
     expect(defaultWorkflow.stages.Spec.candidates[0]?.contexts).toEqual([]);
     expect(defaultWorkflow.stages.Spec.reviewer.harness).toBe("codex");
@@ -271,7 +271,7 @@ describe("errors name the file, key and workflow", () => {
     const candidate = list(
       at(badAgent, "workflows", "fast", "stages", "Spec").candidates,
     )[0] as Raw;
-    candidate.agent = "patrol-workflow";
+    candidate.agent = "patrol-analyst";
     expect(errorFor(badAgent).message).toContain(
       "workflows.fast.stages.Spec.candidates[0].agent: must be <plugin>:<persona>",
     );

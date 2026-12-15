@@ -12,53 +12,57 @@ workflows:
     stages:
       Spec:
         candidates:
-          - { agent: patrol-workflow:analyst, harness: pi, model: kimi-k3.1-pro }
-          - {
-              agent: patrol-workflow:analyst,
-              harness: claude,
-              model: claude-opus-5-5,
-              effort: high,
-            }
-        reviewer:
-          { agent: patrol-workflow:spec-reviewer, harness: codex, model: gpt-6.2-sol, effort: high }
-        reviewer_fallback:
-          { agent: patrol-workflow:spec-reviewer, harness: opencode, model: deepseek-v4.1-flash }
-        rubric: rubrics/spec.yaml
-      Plan:
-        candidates:
-          - {
-              agent: patrol-workflow:architect,
-              harness: claude,
-              model: claude-opus-5-5,
-              effort: high,
-              contexts: [codebase, memory],
-            }
-          - {
-              agent: patrol-workflow:architect,
-              harness: opencode,
-              model: deepseek-v4.1-flash,
-              contexts: [codebase],
-            }
+          - { agent: patrol-analyst:analyst, harness: pi, model: kimi-k3.1-pro }
+          - { agent: patrol-analyst:analyst, harness: claude, model: claude-opus-5-5, effort: high }
         reviewer:
           {
-            agent: patrol-workflow:architecture-reviewer,
+            agent: patrol-spec-reviewer:spec-reviewer,
             harness: codex,
             model: gpt-6.2-sol,
             effort: high,
           }
         reviewer_fallback:
-          { agent: patrol-workflow:architecture-reviewer, harness: pi, model: kimi-k3.1-pro }
+          {
+            agent: patrol-spec-reviewer:spec-reviewer,
+            harness: opencode,
+            model: deepseek-v4.1-flash,
+          }
+        rubric: rubrics/spec.yaml
+      Plan:
+        candidates:
+          - {
+              agent: patrol-architect:architect,
+              harness: claude,
+              model: claude-opus-5-5,
+              effort: high,
+              contexts: [codebase, memory],
+            }
+          - {
+              agent: patrol-architect:architect,
+              harness: opencode,
+              model: deepseek-v4.1-flash,
+              contexts: [codebase],
+            }
+        reviewer:
+          {
+            agent: patrol-architect:architecture-reviewer,
+            harness: codex,
+            model: gpt-6.2-sol,
+            effort: high,
+          }
+        reviewer_fallback:
+          { agent: patrol-architect:architecture-reviewer, harness: pi, model: kimi-k3.1-pro }
         rubric: rubrics/plan.yaml
       Build:
         candidates:
           - {
-              agent: patrol-workflow:developer,
+              agent: patrol-developer:developer,
               harness: opencode,
               model: deepseek-v4.1-flash,
               contexts: [codebase, memory],
             }
           - {
-              agent: patrol-workflow:developer,
+              agent: patrol-developer:developer,
               harness: claude,
               model: claude-opus-5-5,
               effort: high,
@@ -66,14 +70,14 @@ workflows:
             }
         reviewer:
           {
-            agent: patrol-workflow:code-reviewer,
+            agent: patrol-code-reviewer:code-reviewer,
             harness: codex,
             model: gpt-6.2-sol,
             effort: high,
             contexts: [impact],
           }
         reviewer_fallback:
-          { agent: patrol-workflow:code-reviewer, harness: pi, model: kimi-k3.1-pro }
+          { agent: patrol-code-reviewer:code-reviewer, harness: pi, model: kimi-k3.1-pro }
         rubric: rubrics/build.yaml
 
   fast:
@@ -85,40 +89,21 @@ workflows:
     stages:
       Spec:
         candidates:
-          - {
-              agent: patrol-workflow:analyst,
-              harness: claude,
-              model: claude-opus-5-5,
-              effort: high,
-            }
-        reviewer:
-          { agent: patrol-workflow:spec-reviewer, harness: codex, model: gpt-6.2-sol, effort: high }
-        reviewer_fallback:
-          { agent: patrol-workflow:spec-reviewer, harness: pi, model: kimi-k3.1-pro }
-        rubric: rubrics/spec.yaml
-      Plan:
-        candidates:
-          - {
-              agent: patrol-workflow:architect,
-              harness: claude,
-              model: claude-opus-5-5,
-              effort: high,
-              contexts: [codebase, memory],
-            }
+          - { agent: patrol-analyst:analyst, harness: claude, model: claude-opus-5-5, effort: high }
         reviewer:
           {
-            agent: patrol-workflow:architecture-reviewer,
+            agent: patrol-spec-reviewer:spec-reviewer,
             harness: codex,
             model: gpt-6.2-sol,
             effort: high,
           }
         reviewer_fallback:
-          { agent: patrol-workflow:architecture-reviewer, harness: pi, model: kimi-k3.1-pro }
-        rubric: rubrics/plan.yaml
-      Build:
+          { agent: patrol-spec-reviewer:spec-reviewer, harness: pi, model: kimi-k3.1-pro }
+        rubric: rubrics/spec.yaml
+      Plan:
         candidates:
           - {
-              agent: patrol-workflow:developer,
+              agent: patrol-architect:architect,
               harness: claude,
               model: claude-opus-5-5,
               effort: high,
@@ -126,14 +111,33 @@ workflows:
             }
         reviewer:
           {
-            agent: patrol-workflow:code-reviewer,
+            agent: patrol-architect:architecture-reviewer,
+            harness: codex,
+            model: gpt-6.2-sol,
+            effort: high,
+          }
+        reviewer_fallback:
+          { agent: patrol-architect:architecture-reviewer, harness: pi, model: kimi-k3.1-pro }
+        rubric: rubrics/plan.yaml
+      Build:
+        candidates:
+          - {
+              agent: patrol-developer:developer,
+              harness: claude,
+              model: claude-opus-5-5,
+              effort: high,
+              contexts: [codebase, memory],
+            }
+        reviewer:
+          {
+            agent: patrol-code-reviewer:code-reviewer,
             harness: codex,
             model: gpt-6.2-sol,
             effort: high,
             contexts: [impact],
           }
         reviewer_fallback:
-          { agent: patrol-workflow:code-reviewer, harness: pi, model: kimi-k3.1-pro }
+          { agent: patrol-code-reviewer:code-reviewer, harness: pi, model: kimi-k3.1-pro }
         rubric: rubrics/build.yaml
 
 workflow_limits:

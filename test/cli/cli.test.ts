@@ -281,7 +281,7 @@ describe("CLI fake Spec vertical", () => {
       expect(Object.hasOwn(normalizedScore, "adjusted")).toBe(false);
       expect(asRecord(reviewerPayload.decision).winner).toBe("A");
       const persona = asRecord(producerPayload.persona);
-      expect(persona.agent).toBe("patrol-workflow:analyst");
+      expect(persona.agent).toBe("patrol-analyst:analyst");
       expect(String(persona.digest)).toMatch(/^[0-9a-f]{64}$/);
       expect(asArray(persona.skills_used).length).toBeGreaterThan(0);
 
