@@ -19,6 +19,7 @@ import {
   produceFakeSpec,
   reviewBlindSpec,
 } from "../../harness/src/index.ts";
+import { applyIntent, type CardCursor, type CardIntent } from "../../kernel/src/commands.ts";
 import { type GateResult, runGates } from "../../kernel/src/gates.ts";
 import { parseRubric, type Rubric, RubricError, rubricSha256 } from "../../kernel/src/rubrics.ts";
 import {
@@ -407,6 +408,24 @@ function decisionReason(decision: Decision, candidateId: string): string {
   return why.startsWith("review blocked:") ? why : `blocked: ${why}`;
 }
 
+function cursorOf(card: CardRow): CardCursor {
+  return { state: card.state, stage: card.stage };
+}
+
+function advanceCursor(cursor: CardCursor, intent: CardIntent): CardCursor {
+  const result = applyIntent(intent, cursor);
+  if (!result.ok) throw new EngineError("card", result.reason);
+  return result.to;
+}
+
+function transitionCard(
+  store: ReturnType<typeof openStore>,
+  key: string,
+  cursor: CardCursor,
+): CardRow {
+  return wrapStore(() => store.transitionCard(key, cursor));
+}
+
 function wrapStore<T>(action: () => T): T {
   try {
     return action();
@@ -458,11 +477,14 @@ function runSpecWithStore(input: {
   if (card === null) {
     throw new EngineError("card", `card ${options.cardKey} is not on the board`);
   }
-  if (card.columnName === "discarded" || card.state === "discarded") {
+  if (card.state === "discarded") {
     throw new EngineError("card", `card ${card.key} is discarded and cannot be started`);
   }
   if (card.state === "stopped") {
-    throw new EngineError("card", `card ${card.key} is stopped and cannot be started`);
+    throw new EngineError(
+      "card",
+      `card ${card.key} is stopped and cannot be started (resuming a stopped card is R2.3)`,
+    );
   }
   const existingView = readCardView(dbPath, card.key);
   const existingSelection = existingView?.selections.find((selection) => selection.round === 1);
@@ -473,7 +495,7 @@ function runSpecWithStore(input: {
     }
     return { card: current, view: existingView, idempotent: true };
   }
-  if (card.columnName !== "backlog") {
+  if (card.state !== "backlog" || card.columnName !== "backlog") {
     throw new EngineError(
       "card",
       `card ${card.key} is in ${card.columnName}/${card.state} and cannot be started`,
@@ -485,6 +507,10 @@ function runSpecWithStore(input: {
     configPath: options.configPath,
     pluginDirs: options.pluginDirs,
     workflowName,
+  });
+  const startCursor = advanceCursor(advanceCursor(cursorOf(card), { kind: "start", arg: null }), {
+    kind: "enter-stage",
+    stage: "spec",
   });
   let currentCard = card;
   if (setup.workflow.name !== card.workflow) {
@@ -511,7 +537,7 @@ function runSpecWithStore(input: {
   });
   let producerAccepted = false;
   try {
-    wrapStore(() => store.moveCard(currentCard.key, "running", "running"));
+    transitionCard(store, currentCard.key, startCursor);
 
     const envelope: TaskEnvelope = {
       schema_version: 1,
@@ -603,6 +629,10 @@ function runSpecWithStore(input: {
     finishExecution(store, candidateExec.id, "accepted", "succeeded");
     producerAccepted = true;
 
+    const reviewCursor = advanceCursor(startCursor, {
+      kind: "enter-stage",
+      stage: "spec-review",
+    });
     // The digest used to validate the reviewer's score is read back from the persisted producer receipt.
     const rubricDigest = storedRubricDigest(dbPath, candidateExec.id);
     const reviewerExec = startExecution(store, {
@@ -614,6 +644,7 @@ function runSpecWithStore(input: {
       round: 1,
     });
     try {
+      transitionCard(store, currentCard.key, reviewCursor);
       const reviewerEnvelope: TaskEnvelope = {
         schema_version: 1,
         execution_id: reviewerExec.id,
@@ -748,9 +779,11 @@ function runSpecWithStore(input: {
             ? `review blocked: ${score.prerequisite}`
             : "blocked";
       finishExecution(store, reviewerExec.id, "accepted", reviewerReason);
-      const targetColumn = decision.winner === null ? "blocked" : "done";
-      const targetState = decision.winner === null ? "blocked" : "done";
-      wrapStore(() => store.moveCard(currentCard.key, targetColumn, targetState));
+      const finalCursor = advanceCursor(reviewCursor, {
+        kind: "finish-stage",
+        outcome: decision.winner === null ? "blocked" : "done",
+      });
+      transitionCard(store, currentCard.key, finalCursor);
     } catch (error) {
       try {
         finishExecution(store, reviewerExec.id, "failed", "review failed");
@@ -773,15 +806,18 @@ function runSpecWithStore(input: {
       } catch {
         // Preserve the original failure.
       }
-    } else {
-      try {
-        const current = store.getCard(currentCard.key);
-        if (current !== null && current.columnName === "running") {
-          store.moveCard(currentCard.key, "blocked", "blocked");
-        }
-      } catch {
-        // Preserve the original failure.
+    }
+    try {
+      const current = store.getCard(currentCard.key);
+      if (current !== null && current.state === "running") {
+        const finished = applyIntent(
+          { kind: "finish-stage", outcome: "blocked" },
+          cursorOf(current),
+        );
+        if (finished.ok) transitionCard(store, currentCard.key, finished.to);
       }
+    } catch {
+      // Preserve the original failure.
     }
     throw error;
   }

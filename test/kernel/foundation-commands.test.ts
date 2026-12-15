@@ -1,14 +1,21 @@
 import { describe, expect, test } from "bun:test";
+import * as commandModule from "../../packages/kernel/src/commands.ts";
 import {
   applyIntent,
   authorize,
+  CARD_COLUMNS,
+  CARD_STATES,
+  type CardCursor,
   type CardState,
+  COLUMN_OF_STATE,
   type Command,
   type CommandKind,
-  checkState,
+  columnOf,
+  isCardState,
+  isStage,
   parse,
-  transition,
   validate,
+  validateCardCursor,
 } from "../../packages/kernel/src/commands.ts";
 
 const exact: Array<[string, Command]> = [
@@ -211,6 +218,14 @@ describe("state rules and intents", () => {
     return null;
   }
 
+  function commandOf(kind: CommandKind): Command {
+    return { kind, arg: exampleArg(kind) };
+  }
+
+  function cursor(state: CardState, stage: CardCursor["stage"] = null): CardCursor {
+    return { state, stage };
+  }
+
   const states: CardState[] = [
     "backlog",
     "running",
@@ -223,33 +238,79 @@ describe("state rules and intents", () => {
     "discarded",
   ];
 
+  test("the canonical state and column sets and their single map are exact", () => {
+    expect([...CARD_STATES]).toEqual(states);
+    expect(CARD_COLUMNS).toEqual([
+      "backlog",
+      "ready",
+      "running",
+      "review",
+      "done",
+      "blocked",
+      "discarded",
+    ]);
+    expect(COLUMN_OF_STATE).toEqual({
+      backlog: "backlog",
+      ready: "ready",
+      running: "running",
+      "awaiting-approval": "review",
+      blocked: "blocked",
+      deploying: "running",
+      stopped: "blocked",
+      done: "done",
+      discarded: "discarded",
+    });
+    for (const state of states) expect(columnOf(state)).toBe(COLUMN_OF_STATE[state]);
+    expect(isCardState("running")).toBe(true);
+    expect(isCardState("idle")).toBe(false);
+    expect(isStage("spec-review")).toBe(true);
+    expect(isStage("review")).toBe(false);
+    expect(validateCardCursor({ state: "done", stage: "spec-review" })).toBeNull();
+    expect(validateCardCursor({ state: "idle" as CardState, stage: null })).not.toBeNull();
+    expect(validateCardCursor({ state: "done", stage: "review" as never })).not.toBeNull();
+  });
+
+  test("checkState and transition are internal and not exported", () => {
+    expect("checkState" in commandModule).toBe(false);
+    expect("transition" in commandModule).toBe(false);
+  });
+
   test("a command is refused outside its allowed state and names the command", () => {
-    const approve: Command = { kind: "approve", arg: "r-1" };
-    expect(checkState(approve, "awaiting-approval")).toBeNull();
-    expect(checkState(approve, "running")).toBe(
-      "approve is not allowed in state running (allowed: awaiting-approval)",
-    );
-    expect(transition(approve, "running")).toBeNull();
-    expect(transition(approve, "awaiting-approval")).toBe("running");
+    const approve = commandOf("approve");
+    const refused = applyIntent(approve, cursor("running", "spec"));
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.reason).toBe(
+        "approve is not allowed in state running (allowed: awaiting-approval)",
+      );
+    }
+    const accepted = applyIntent(approve, cursor("awaiting-approval", "spec"));
+    expect(accepted).toEqual({
+      ok: true,
+      intent: approve,
+      from: { state: "awaiting-approval", stage: "spec" },
+      to: { state: "running", stage: "spec" },
+    });
   });
 
   test("applyIntent validates syntax and state together", () => {
-    const start = applyIntent({ kind: "start", arg: "fast" }, "backlog");
+    const startIntent: Command = { kind: "start", arg: "fast" };
+    const start = applyIntent(startIntent, cursor("backlog"));
     expect(start).toEqual({
       ok: true,
-      command: { kind: "start", arg: "fast" },
-      from: "backlog",
-      to: "running",
+      intent: startIntent,
+      from: { state: "backlog", stage: null },
+      to: { state: "running", stage: null },
     });
-    const badState = applyIntent({ kind: "start", arg: "fast" }, "done");
+    const badState = applyIntent(startIntent, cursor("done"));
     expect(badState.ok).toBe(false);
     if (!badState.ok) expect(badState.reason).toContain("start is not allowed in state done");
-    const badSyntax = applyIntent({ kind: "restart", arg: "deploy" }, "running");
+    const badSyntax = applyIntent({ kind: "restart", arg: "deploy" }, cursor("running"));
     expect(badSyntax.ok).toBe(false);
     if (!badSyntax.ok) expect(badSyntax.reason).toBe("restart needs spec, plan or build");
   });
 
-  test("the lifecycle maps every command to a deterministic next state", () => {
+  test("the lifecycle maps every command to its deterministic next state", () => {
     const moves: Array<[CommandKind, CardState, CardState]> = [
       ["add", "backlog", "backlog"],
       ["start", "backlog", "running"],
@@ -258,6 +319,8 @@ describe("state rules and intents", () => {
       ["retry", "blocked", "running"],
       ["revise", "blocked", "running"],
       ["restart", "ready", "running"],
+      ["stop", "backlog", "stopped"],
+      ["stop", "ready", "stopped"],
       ["stop", "running", "stopped"],
       ["discard", "backlog", "discarded"],
       ["review", "ready", "ready"],
@@ -268,12 +331,120 @@ describe("state rules and intents", () => {
       ["deploy-confirm", "deploying", "done"],
     ];
     for (const [kind, from, to] of moves) {
-      const command = { kind, arg: exampleArg(kind) } satisfies Command;
-      expect(applyIntent(command, from)).toEqual({ ok: true, command, from, to });
+      const command = commandOf(kind);
+      expect(applyIntent(command, cursor(from, "spec-review"))).toEqual({
+        ok: true,
+        intent: command,
+        from: { state: from, stage: "spec-review" },
+        to: { state: to, stage: kind === "discard" ? null : "spec-review" },
+      });
     }
   });
 
-  test("discarded cards accept no further commands", () => {
+  test("only stop gained backlog and ready; every other command keeps its allowed states", () => {
+    const allowed: Record<CommandKind, readonly CardState[]> = {
+      add: ["backlog"],
+      start: ["backlog", "stopped"],
+      approve: ["awaiting-approval"],
+      retry: ["blocked", "stopped"],
+      revise: ["awaiting-approval", "blocked", "ready", "stopped"],
+      restart: ["running", "awaiting-approval", "blocked", "ready", "stopped", "deploying"],
+      stop: ["backlog", "ready", "running", "awaiting-approval", "blocked", "deploying"],
+      discard: [
+        "backlog",
+        "running",
+        "awaiting-approval",
+        "blocked",
+        "ready",
+        "stopped",
+        "deploying",
+      ],
+      review: ["ready", "done"],
+      fix: ["ready", "done"],
+      improve: ["backlog", "done"],
+      deploy: ["done"],
+      "deploy-confirm": ["deploying"],
+    };
+    for (const kind of Object.keys(allowed) as CommandKind[]) {
+      const command = commandOf(kind);
+      for (const state of states) {
+        const result = applyIntent(command, cursor(state, "spec"));
+        if (allowed[kind].includes(state)) {
+          expect(result.ok, `${kind} in ${state}`).toBe(true);
+        } else {
+          expect(result.ok, `${kind} in ${state}`).toBe(false);
+          if (!result.ok) {
+            expect(result.reason).toBe(
+              `${kind} is not allowed in state ${state} (allowed: ${allowed[kind].join(", ")})`,
+            );
+          }
+        }
+      }
+    }
+  });
+
+  test("stop refuses done, stopped and discarded cards", () => {
+    for (const state of ["done", "stopped", "discarded"] as const) {
+      const result = applyIntent({ kind: "stop", arg: null }, cursor(state, "spec-review"));
+      expect(result.ok).toBe(false);
+    }
+  });
+
+  test("enter-stage only changes the stage of a running card", () => {
+    const enter = { kind: "enter-stage", stage: "spec-review" } as const;
+    expect(applyIntent(enter, cursor("running", "spec"))).toEqual({
+      ok: true,
+      intent: enter,
+      from: { state: "running", stage: "spec" },
+      to: { state: "running", stage: "spec-review" },
+    });
+    for (const state of states) {
+      if (state === "running") continue;
+      const result = applyIntent(enter, cursor(state, "spec"));
+      expect(result.ok, state).toBe(false);
+      if (!result.ok)
+        expect(result.reason).toContain(`enter-stage is not allowed in state ${state}`);
+    }
+    const invalid = applyIntent(
+      { kind: "enter-stage", stage: "review" as never },
+      cursor("running", "spec"),
+    );
+    expect(invalid.ok).toBe(false);
+  });
+
+  test("finish-stage requires running with a non-null stage and preserves that stage", () => {
+    for (const [outcome, state] of [
+      ["done", "done"],
+      ["blocked", "blocked"],
+    ] as const) {
+      const intent = { kind: "finish-stage", outcome } as const;
+      expect(applyIntent(intent, cursor("running", "spec-review"))).toEqual({
+        ok: true,
+        intent,
+        from: { state: "running", stage: "spec-review" },
+        to: { state, stage: "spec-review" },
+      });
+    }
+    const missingStage = applyIntent(
+      { kind: "finish-stage", outcome: "done" },
+      cursor("running", null),
+    );
+    expect(missingStage.ok).toBe(false);
+    for (const state of states) {
+      if (state === "running") continue;
+      for (const outcome of ["done", "blocked"] as const) {
+        const result = applyIntent({ kind: "finish-stage", outcome }, cursor(state, "spec-review"));
+        expect(result.ok, `${state}/${outcome}`).toBe(false);
+      }
+    }
+    const invalidOutcome = applyIntent(
+      { kind: "finish-stage", outcome: "stopped" as never },
+      cursor("running", "spec"),
+    );
+    expect(invalidOutcome.ok).toBe(false);
+  });
+
+  test("discarded cards accept no further commands and add only starts in backlog", () => {
     for (const kind of [
       "start",
       "approve",
@@ -284,13 +455,11 @@ describe("state rules and intents", () => {
       "discard",
       "deploy",
     ] as const) {
-      const command = { kind, arg: exampleArg(kind) } satisfies Command;
-      const result = applyIntent(command, "discarded");
-      expect(result.ok).toBe(false);
+      expect(applyIntent(commandOf(kind), cursor("discarded")).ok).toBe(false);
     }
     for (const state of states) {
       if (state === "backlog") continue;
-      expect(applyIntent({ kind: "add", arg: null }, state).ok).toBe(false);
+      expect(applyIntent({ kind: "add", arg: null }, cursor(state)).ok).toBe(false);
     }
   });
 });

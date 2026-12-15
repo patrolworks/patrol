@@ -90,8 +90,10 @@ describe("executions", () => {
     const fixture = tempStore({ now: () => 5 });
     try {
       fixture.store.putCard({ key: "backlog", repo: "patrol", title: "B" });
-      fixture.store.putCard({ key: "ready-1", repo: "patrol", title: "R1", column: "ready" });
-      fixture.store.putCard({ key: "ready-2", repo: "patrol", title: "R2", column: "ready" });
+      fixture.store.putCard({ key: "ready-1", repo: "patrol", title: "R1" });
+      fixture.store.putCard({ key: "ready-2", repo: "patrol", title: "R2" });
+      fixture.store.transitionCard("ready-1", { state: "ready", stage: null });
+      fixture.store.transitionCard("ready-2", { state: "ready", stage: null });
       expect(fixture.store.nextDispatch()?.key).toBe("ready-1");
 
       fixture.store.startExecution({
@@ -102,7 +104,7 @@ describe("executions", () => {
       });
       expect(fixture.store.nextDispatch()?.key).toBe("ready-2");
 
-      fixture.store.moveCard("ready-2", "running");
+      fixture.store.transitionCard("ready-2", { state: "running", stage: null });
       expect(fixture.store.nextDispatch()).toBeNull();
     } finally {
       fixture.cleanup();

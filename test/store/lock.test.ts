@@ -84,7 +84,7 @@ describe("single writer", () => {
       writeFileSync(`${path}.lock`, "0\n", "utf8");
       const store = openStore(path);
       try {
-        expect(store.schemaVersion).toBe(1);
+        expect(store.schemaVersion).toBe(2);
       } finally {
         store.close();
       }

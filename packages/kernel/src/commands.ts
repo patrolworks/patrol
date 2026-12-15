@@ -1,3 +1,5 @@
+import { STAGES, type Stage } from "../../contracts/src/index.ts";
+
 /** Operator commands: syntactic rules, permission rules and the basic card-state transitions. */
 
 export const MAX_FEEDBACK = 16 * 1024;
@@ -31,20 +33,80 @@ export type Comment = {
   updated_at: number;
 };
 
-export type CardState =
-  | "backlog"
-  | "running"
-  | "awaiting-approval"
-  | "blocked"
-  | "ready"
-  | "deploying"
-  | "done"
-  | "stopped"
-  | "discarded";
+export const CARD_STATES = [
+  "backlog",
+  "running",
+  "awaiting-approval",
+  "blocked",
+  "ready",
+  "deploying",
+  "done",
+  "stopped",
+  "discarded",
+] as const;
+export type CardState = (typeof CARD_STATES)[number];
 
-export type CommandResult =
-  | { ok: true; command: Command; from: CardState; to: CardState }
-  | { ok: false; command: Command; reason: string };
+export const CARD_COLUMNS = [
+  "backlog",
+  "ready",
+  "running",
+  "review",
+  "done",
+  "blocked",
+  "discarded",
+] as const;
+export type CardColumn = (typeof CARD_COLUMNS)[number];
+
+/** The single state-to-column map; column_name is only a cache derived from CardState through this table. */
+export const COLUMN_OF_STATE: Readonly<Record<CardState, CardColumn>> = {
+  backlog: "backlog",
+  ready: "ready",
+  running: "running",
+  "awaiting-approval": "review",
+  blocked: "blocked",
+  deploying: "running",
+  stopped: "blocked",
+  done: "done",
+  discarded: "discarded",
+};
+
+export function columnOf(state: CardState): CardColumn {
+  const column = (COLUMN_OF_STATE as Readonly<Record<string, CardColumn | undefined>>)[state];
+  if (column === undefined) throw new Error(`unknown card state ${JSON.stringify(state)}`);
+  return column;
+}
+
+export function isCardState(value: unknown): value is CardState {
+  return typeof value === "string" && (CARD_STATES as readonly string[]).includes(value);
+}
+
+export function isStage(value: unknown): value is Stage {
+  return typeof value === "string" && (STAGES as readonly string[]).includes(value);
+}
+
+/** A card's canonical state and workflow stage; `stage` is independent of the board column. */
+export type CardCursor = {
+  state: CardState;
+  stage: Stage | null;
+};
+
+/** Runtime validation shared by the store and callers that construct a cursor from persistence. */
+export function validateCardCursor(cursor: CardCursor): string | null {
+  if (!isCardState(cursor.state)) return `invalid card state ${JSON.stringify(cursor.state)}`;
+  if (cursor.stage !== null && !isStage(cursor.stage)) {
+    return `invalid card stage ${JSON.stringify(cursor.stage)}`;
+  }
+  return null;
+}
+
+export type CardIntent =
+  | Command
+  | { kind: "enter-stage"; stage: Stage }
+  | { kind: "finish-stage"; outcome: "done" | "blocked" };
+
+export type CardIntentResult =
+  | { ok: true; intent: CardIntent; from: CardCursor; to: CardCursor }
+  | { ok: false; intent: CardIntent; reason: string };
 
 const NO_ARGUMENT: readonly CommandKind[] = ["add", "retry", "stop", "review", "deploy-confirm"];
 
@@ -161,7 +223,10 @@ const STATE_RULES: Record<
     allowed: ["running", "awaiting-approval", "blocked", "ready", "stopped", "deploying"],
     next: "running",
   },
-  stop: { allowed: ["running", "awaiting-approval", "blocked", "deploying"], next: "stopped" },
+  stop: {
+    allowed: ["backlog", "ready", "running", "awaiting-approval", "blocked", "deploying"],
+    next: "stopped",
+  },
   discard: {
     allowed: [
       "backlog",
@@ -181,7 +246,7 @@ const STATE_RULES: Record<
   "deploy-confirm": { allowed: ["deploying"], next: "done" },
 };
 
-export function checkState(command: Command, state: CardState): string | null {
+function commandStateError(command: Command, state: CardState): string | null {
   const rule = STATE_RULES[command.kind];
   if (!rule.allowed.includes(state)) {
     return `${command.kind} is not allowed in state ${state} (allowed: ${rule.allowed.join(", ")})`;
@@ -189,20 +254,67 @@ export function checkState(command: Command, state: CardState): string | null {
   return null;
 }
 
-export function transition(command: Command, state: CardState): CardState | null {
+function commandTransition(command: Command, state: CardState): CardState | null {
   const rule = STATE_RULES[command.kind];
   if (!rule.allowed.includes(state)) return null;
   return rule.next === "same" ? state : rule.next;
 }
 
-/** Validate syntax and the card-state precondition, returning the next state. */
-export function applyIntent(command: Command, state: CardState): CommandResult {
-  const invalid = validate(command);
-  if (invalid !== null) return { ok: false, command, reason: invalid };
-  const stateError = checkState(command, state);
-  if (stateError !== null) return { ok: false, command, reason: stateError };
-  const next = transition(command, state);
-  if (next === null)
-    return { ok: false, command, reason: `${command.kind} is not allowed in state ${state}` };
-  return { ok: true, command, from: state, to: next };
+function copyCursor(cursor: CardCursor): CardCursor {
+  return { state: cursor.state, stage: cursor.stage };
+}
+
+/**
+ * The single card-state/stage transition function for operator commands and workflow stage intents.
+ * Commands keep their syntax/state rules (D1: `stop` is allowed from backlog and ready as well);
+ * `enter-stage` only runs while the card is running and replaces the stage; `finish-stage` only runs while
+ * running with a non-null stage and moves to done/blocked preserving that stage.
+ */
+export function applyIntent(intent: CardIntent, card: CardCursor): CardIntentResult {
+  const from = copyCursor(card);
+  if (intent.kind === "enter-stage") {
+    if (!isStage(intent.stage)) {
+      return { ok: false, intent, reason: "enter-stage needs a valid stage" };
+    }
+    if (card.state !== "running") {
+      return { ok: false, intent, reason: `enter-stage is not allowed in state ${card.state}` };
+    }
+    return {
+      ok: true,
+      intent,
+      from,
+      to: { state: card.state, stage: intent.stage },
+    };
+  }
+  if (intent.kind === "finish-stage") {
+    if (intent.outcome !== "done" && intent.outcome !== "blocked") {
+      return { ok: false, intent, reason: "finish-stage needs outcome done or blocked" };
+    }
+    if (card.state !== "running") {
+      return { ok: false, intent, reason: `finish-stage is not allowed in state ${card.state}` };
+    }
+    if (card.stage === null) {
+      return { ok: false, intent, reason: "finish-stage requires a stage in state running" };
+    }
+    return {
+      ok: true,
+      intent,
+      from,
+      to: { state: intent.outcome, stage: card.stage },
+    };
+  }
+  const invalid = validate(intent);
+  if (invalid !== null) return { ok: false, intent, reason: invalid };
+  const stateError = commandStateError(intent, card.state);
+  if (stateError !== null) return { ok: false, intent, reason: stateError };
+  const next = commandTransition(intent, card.state);
+  if (next === null) {
+    return { ok: false, intent, reason: `${intent.kind} is not allowed in state ${card.state}` };
+  }
+  return {
+    ok: true,
+    intent,
+    from,
+    to: { state: next, stage: intent.kind === "discard" ? null : card.stage },
+  };
 }

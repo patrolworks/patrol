@@ -3,7 +3,14 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { CardColumn, CardRow, ExecutionStatus, SelectionRow } from "../../store/src/index.ts";
+import type { Stage } from "../../contracts/src/index.ts";
+import type {
+  CardColumn,
+  CardRow,
+  CardState,
+  ExecutionStatus,
+  SelectionRow,
+} from "../../store/src/index.ts";
 
 export function stateDbPath(stateDir: string): string {
   return join(stateDir, "patrol.db");
@@ -71,7 +78,8 @@ interface CardRecord {
   title: string;
   description: string;
   column_name: CardColumn;
-  state: string;
+  state: CardState;
+  stage: Stage | null;
   workflow: string;
   generation: number;
   created_at: number;
@@ -139,6 +147,7 @@ function cardOf(record: CardRecord): CardRow {
     description: record.description,
     columnName: record.column_name,
     state: record.state,
+    stage: record.stage,
     workflow: record.workflow,
     generation: record.generation,
     createdAt: record.created_at,

@@ -2,21 +2,20 @@ import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type { Stage } from "../../contracts/src/index.ts";
+import {
+  CARD_COLUMNS,
+  type CardColumn,
+  type CardCursor,
+  type CardState,
+  columnOf,
+  validateCardCursor,
+} from "../../kernel/src/commands.ts";
 import { StoreError } from "./errors.ts";
 import { acquireWriterLock } from "./lock.ts";
 import { applyMigrations, currentVersion } from "./migrations.ts";
 
-/** The board columns. A card is in exactly one of them; `state` holds the run state inside the column. */
-export const CARD_COLUMNS = [
-  "backlog",
-  "ready",
-  "running",
-  "review",
-  "done",
-  "blocked",
-  "discarded",
-] as const;
-export type CardColumn = (typeof CARD_COLUMNS)[number];
+export { CARD_COLUMNS, type CardColumn, type CardCursor, type CardState };
 
 export const EXECUTION_STATUSES = ["running", "accepted", "failed", "cancelled"] as const;
 export type ExecutionStatus = (typeof EXECUTION_STATUSES)[number];
@@ -33,7 +32,8 @@ export interface CardRow {
   title: string;
   description: string;
   columnName: CardColumn;
-  state: string;
+  state: CardState;
+  stage: Stage | null;
   workflow: string;
   generation: number;
   createdAt: number;
@@ -45,7 +45,6 @@ export interface CardInput {
   repo: string;
   title: string;
   description?: string;
-  column?: CardColumn;
   workflow?: string;
 }
 
@@ -112,7 +111,8 @@ interface CardRecord {
   title: string;
   description: string;
   column_name: CardColumn;
-  state: string;
+  state: CardState;
+  stage: Stage | null;
   workflow: string;
   generation: number;
   created_at: number;
@@ -184,6 +184,7 @@ function cardOf(record: CardRecord): CardRow {
     description: record.description,
     columnName: record.column_name,
     state: record.state,
+    stage: record.stage,
     workflow: record.workflow,
     generation: record.generation,
     createdAt: record.created_at,
@@ -264,12 +265,12 @@ function asStoreError(error: unknown, label: string): never {
   if (message.includes("artifacts are immutable")) {
     throw new StoreError("immutable", "artifacts cannot be changed after they are written");
   }
+  if (error instanceof StoreError) throw error;
   if (
     /UNIQUE constraint failed|FOREIGN KEY constraint failed|CHECK constraint failed/i.test(message)
   ) {
     throw new StoreError("constraint", label);
   }
-  if (error instanceof StoreError) throw error;
   throw new StoreError("open", label);
 }
 
@@ -374,11 +375,12 @@ export class Store {
   putCard(input: CardInput): CardRow {
     this.assertOpen();
     const now = this.clock();
+    const column = columnOf("backlog");
     try {
       this.database
         .query(
-          `insert into cards (key, repo, title, description, column_name, workflow, created_at, updated_at)
-           values (?, ?, ?, ?, ?, ?, ?, ?)
+          `insert into cards (key, repo, title, description, column_name, state, stage, workflow, created_at, updated_at)
+           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            on conflict (key) do update set
              repo = excluded.repo,
              title = excluded.title,
@@ -391,7 +393,9 @@ export class Store {
           input.repo,
           input.title,
           input.description ?? "",
-          input.column ?? "backlog",
+          column,
+          "backlog",
+          null,
           input.workflow ?? "default",
           now,
           now,
@@ -431,16 +435,19 @@ export class Store {
     return records.map(cardOf);
   }
 
-  moveCard(key: string, column: CardColumn, state?: string): CardRow {
+  transitionCard(key: string, cursor: CardCursor): CardRow {
     this.assertOpen();
+    const invalid = validateCardCursor(cursor);
+    if (invalid !== null) throw new StoreError("constraint", invalid);
+    const column = columnOf(cursor.state);
     try {
       this.database
         .query(
-          "update cards set column_name = ?, state = coalesce(?, state), updated_at = ? where key = ?",
+          "update cards set state = ?, stage = ?, column_name = ?, updated_at = ? where key = ?",
         )
-        .run(column, state ?? null, this.clock(), key);
+        .run(cursor.state, cursor.stage, column, this.clock(), key);
     } catch (error) {
-      asStoreError(error, "the card could not be moved");
+      asStoreError(error, "the card could not be transitioned");
     }
     const card = this.getCard(key);
     if (card === null) throw new StoreError("constraint", "the card does not exist");

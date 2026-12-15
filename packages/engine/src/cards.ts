@@ -1,6 +1,7 @@
 /** Card lifecycle commands that only touch the board and executions: `add` and `stop`. */
 
 import { REPO_NAME, WORKFLOW_NAME } from "../../config/src/index.ts";
+import { applyIntent, type CardCursor } from "../../kernel/src/commands.ts";
 import { type CardRow, openStore } from "../../store/src/index.ts";
 import { EngineError } from "./errors.ts";
 import { type CardView, readCardView, stateDbPath } from "./read.ts";
@@ -26,10 +27,10 @@ export interface StopCardResult {
 }
 
 export function terminalStopReason(card: CardRow): string | null {
-  if (card.columnName === "done" || card.state === "done") {
+  if (card.state === "done") {
     return `card ${card.key} is done and cannot be stopped`;
   }
-  if (card.columnName === "discarded" || card.state === "discarded") {
+  if (card.state === "discarded") {
     return `card ${card.key} is discarded and cannot be stopped`;
   }
   if (card.state === "stopped") {
@@ -62,7 +63,6 @@ export function addCard(options: AddCardOptions): CardRow {
       title,
       description: options.description ?? "",
       workflow,
-      column: "backlog",
     });
   } finally {
     store.close();
@@ -79,12 +79,15 @@ export function stopCard(options: StopCardOptions): StopCardResult {
     }
     const refusal = terminalStopReason(card);
     if (refusal !== null) throw new EngineError("card", refusal);
+    const cursor: CardCursor = { state: card.state, stage: card.stage };
+    const intent = applyIntent({ kind: "stop", arg: null }, cursor);
+    if (!intent.ok) throw new EngineError("card", intent.reason);
     const view = readCardView(dbPath, card.key);
     const running = view?.executions.filter((execution) => execution.status === "running") ?? [];
     for (const execution of running) {
       store.finishExecution(execution.id, "cancelled", "stopped by operator");
     }
-    const stopped = store.moveCard(card.key, "blocked", "stopped");
+    const stopped = store.transitionCard(card.key, intent.to);
     const after = readCardView(dbPath, card.key);
     if (after === null) {
       throw new EngineError("state", `card ${card.key} disappeared after stop`);
