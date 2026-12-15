@@ -181,7 +181,7 @@ describe("store reader", () => {
   });
 
   test("the board and the card view are the writer's projections, in the same order", () => {
-    const fixture = tempStore({ now: () => 1_000 });
+    const fixture = tempStore();
     try {
       fixture.store.putCard({ key: "card-2", repo: "patrol", title: "Second" });
       fixture.store.putCard({ key: "card-1", repo: "patrol", title: "First" });
@@ -316,12 +316,15 @@ describe("store reader", () => {
     }
   });
 
-  test("a read-only connection reads a WAL store that still has its -wal and -shm files", () => {
+  test("a read-only connection reads a WAL store while its -wal and -shm files exist", () => {
     const fixture = tempStore();
+    // A second connection keeps the store open and the WAL files on disk, which is the state a CLI read meets
+    // while another Patrol process is running.
+    const wal = new Database(fixture.path, { readwrite: true });
     try {
       fixture.store.putCard({ key: "card-1", repo: "patrol", title: "Card" });
-      fixture.store.close();
       expect(existsSync(`${fixture.path}-wal`)).toBe(true);
+      expect(existsSync(`${fixture.path}-shm`)).toBe(true);
       const reader = openStoreReader(fixture.path);
       try {
         expect(reader?.board().map((card) => card.key)).toEqual(["card-1"]);
@@ -329,6 +332,7 @@ describe("store reader", () => {
         reader?.close();
       }
     } finally {
+      wal.close();
       fixture.cleanup();
     }
   });
