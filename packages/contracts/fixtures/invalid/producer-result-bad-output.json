@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "execution_id": "ex-1",
+  "stage": "build",
+  "summary": "Unsafe output filename.",
+  "observed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "inputs": [],
+  "outputs": [
+    { "kind": "patch", "filename": "../changes.patch.txt" },
+    { "kind": "build-report", "filename": "build-report.md" }
+  ],
+  "prerequisite": null,
+  "skills_used": [],
+  "status": "succeeded",
+  "scope": []
+}

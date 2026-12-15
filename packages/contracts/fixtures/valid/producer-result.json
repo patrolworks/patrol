@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "execution_id": "ex-1",
+  "stage": "build",
+  "summary": "Implemented the kernel workflow model and tests.",
+  "observed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "inputs": [
+    {
+      "kind": "plan",
+      "id": "plan-1",
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+  ],
+  "outputs": [
+    { "kind": "patch", "filename": "changes.patch.txt" },
+    { "kind": "build-report", "filename": "build-report.md" }
+  ],
+  "prerequisite": null,
+  "skills_used": ["patrol-workflow:implementation"],
+  "status": "succeeded",
+  "scope": ["src/kernel"]
+}

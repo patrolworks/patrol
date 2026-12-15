@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "execution_id": "ex-2",
+  "stage": "build-review",
+  "summary": "Blocking finding without a location.",
+  "observed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "inputs": [],
+  "outputs": [],
+  "prerequisite": null,
+  "skills_used": [],
+  "status": "scored",
+  "candidate": "A",
+  "rubric_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "categories": {
+    "correctness": { "score": 3, "evidence": "Reasonable." }
+  },
+  "findings": [
+    {
+      "severity": "blocking",
+      "category": "correctness",
+      "summary": "Needs a fix.",
+      "location": null
+    }
+  ]
+}

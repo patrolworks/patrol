@@ -1,0 +1,167 @@
+# Example Patrol configuration: strict YAML, two workflows and a local repository backend.
+version: 1
+
+workflows:
+  default:
+    default: true
+    description: Two candidates per phase, blind review against a rubric.
+    handoff: automatic
+    max_review_attempts: 3
+    max_infra_retries: 2
+    enabled_through: Build
+    stages:
+      Spec:
+        candidates:
+          - { agent: patrol-workflow:analyst, harness: pi, model: kimi-k3.1-pro }
+          - {
+              agent: patrol-workflow:analyst,
+              harness: claude,
+              model: claude-opus-5-5,
+              effort: high,
+            }
+        reviewer:
+          { agent: patrol-workflow:spec-reviewer, harness: codex, model: gpt-6.2-sol, effort: high }
+        reviewer_fallback:
+          { agent: patrol-workflow:spec-reviewer, harness: opencode, model: deepseek-v4.1-flash }
+        rubric: rubrics/spec.yaml
+      Plan:
+        candidates:
+          - {
+              agent: patrol-workflow:architect,
+              harness: claude,
+              model: claude-opus-5-5,
+              effort: high,
+              contexts: [codebase, memory],
+            }
+          - {
+              agent: patrol-workflow:architect,
+              harness: opencode,
+              model: deepseek-v4.1-flash,
+              contexts: [codebase],
+            }
+        reviewer:
+          {
+            agent: patrol-workflow:architecture-reviewer,
+            harness: codex,
+            model: gpt-6.2-sol,
+            effort: high,
+          }
+        reviewer_fallback:
+          { agent: patrol-workflow:architecture-reviewer, harness: pi, model: kimi-k3.1-pro }
+        rubric: rubrics/plan.yaml
+      Build:
+        candidates:
+          - {
+              agent: patrol-workflow:developer,
+              harness: opencode,
+              model: deepseek-v4.1-flash,
+              contexts: [codebase, memory],
+            }
+          - {
+              agent: patrol-workflow:developer,
+              harness: claude,
+              model: claude-opus-5-5,
+              effort: high,
+              contexts: [codebase],
+            }
+        reviewer:
+          {
+            agent: patrol-workflow:code-reviewer,
+            harness: codex,
+            model: gpt-6.2-sol,
+            effort: high,
+            contexts: [impact],
+          }
+        reviewer_fallback:
+          { agent: patrol-workflow:code-reviewer, harness: pi, model: kimi-k3.1-pro }
+        rubric: rubrics/build.yaml
+
+  fast:
+    description: One candidate per phase, blind review against a rubric.
+    handoff: manual
+    max_review_attempts: 2
+    max_infra_retries: 1
+    enabled_through: Plan
+    stages:
+      Spec:
+        candidates:
+          - {
+              agent: patrol-workflow:analyst,
+              harness: claude,
+              model: claude-opus-5-5,
+              effort: high,
+            }
+        reviewer:
+          { agent: patrol-workflow:spec-reviewer, harness: codex, model: gpt-6.2-sol, effort: high }
+        reviewer_fallback:
+          { agent: patrol-workflow:spec-reviewer, harness: pi, model: kimi-k3.1-pro }
+        rubric: rubrics/spec.yaml
+      Plan:
+        candidates:
+          - {
+              agent: patrol-workflow:architect,
+              harness: claude,
+              model: claude-opus-5-5,
+              effort: high,
+              contexts: [codebase, memory],
+            }
+        reviewer:
+          {
+            agent: patrol-workflow:architecture-reviewer,
+            harness: codex,
+            model: gpt-6.2-sol,
+            effort: high,
+          }
+        reviewer_fallback:
+          { agent: patrol-workflow:architecture-reviewer, harness: pi, model: kimi-k3.1-pro }
+        rubric: rubrics/plan.yaml
+      Build:
+        candidates:
+          - {
+              agent: patrol-workflow:developer,
+              harness: claude,
+              model: claude-opus-5-5,
+              effort: high,
+              contexts: [codebase, memory],
+            }
+        reviewer:
+          {
+            agent: patrol-workflow:code-reviewer,
+            harness: codex,
+            model: gpt-6.2-sol,
+            effort: high,
+            contexts: [impact],
+          }
+        reviewer_fallback:
+          { agent: patrol-workflow:code-reviewer, harness: pi, model: kimi-k3.1-pro }
+        rubric: rubrics/build.yaml
+
+workflow_limits:
+  agy: 2
+  claude: 2
+  codex: 1
+  grok: 2
+  opencode: 2
+  pi: 2
+
+runtime:
+  poll_seconds: 30
+  max_active: 4
+  standard_timeout_seconds: 1200
+  build_timeout_seconds: 3600
+
+repos:
+  acme/web:
+    backend:
+      kind: local
+      path: ./web
+      branch: main
+      checks:
+        test: [bun, test]
+
+# Optional extension sections are free-form mappings owned by each extension.
+extensions:
+  telemetry:
+    provider: local
+  context:
+    provider: local

@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://patrolworks.dev/contracts/rubric-1.schema.json",
+  "title": "Rubric",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "stage", "threshold", "gates", "categories"],
+  "properties": {
+    "schema": {
+      "const": "patrol.rubric.v1"
+    },
+    "stage": {
+      "type": "string",
+      "enum": ["Spec", "Plan", "Build"]
+    },
+    "threshold": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "tie_margin": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 20
+    },
+    "max_bytes": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "required_sections": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "gates": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "contract_valid",
+          "required_sections",
+          "requirement_ids",
+          "max_size",
+          "requirements_covered",
+          "tasks_have_tests",
+          "patch_applies",
+          "required_checks_pass",
+          "no_tests_deleted"
+        ]
+      }
+    },
+    "categories": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "weight", "floor", "question"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{1,30}$"
+          },
+          "weight": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10
+          },
+          "floor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4
+          },
+          "question": {
+            "type": "string",
+            "minLength": 10
+          },
+          "anchors": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[0-4]$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  }
+}
