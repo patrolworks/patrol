@@ -76,8 +76,8 @@ function parseFinding(value: unknown, rubric: Rubric, index: number): Finding {
   let location: string | null = null;
   if (value.location !== null && value.location !== undefined) {
     const raw = nonEmpty(value.location, `${where}.location`);
-    if (!LOCATION.test(raw)) {
-      throw new ScoreError(`${where}.location: must look like path:line`);
+    if (!LOCATION.test(raw) || raw.startsWith("/") || raw.includes("..")) {
+      throw new ScoreError(`${where}.location: must look like a relative path:line`);
     }
     location = raw;
   }
@@ -93,18 +93,29 @@ function parseFinding(value: unknown, rubric: Rubric, index: number): Finding {
  * The scores are integers 0–4 with evidence; a finding must name a category of the rubric; a blocking finding
  * must carry `path:line`; a category scored 2 or below must have a finding in that category, and a category
  * scored 4 with a finding is lowered to 3, because 4 means "no finding at all".
+ *
+ * Rounding: the total is rounded half **up** at the first decimal (`Math.round`). The engine's earlier behaviour
+ * rounded half to even; that difference only shows on exact `.x5` values and is decided here, once, with a test.
+ *
+ * Digest: `rubricDigest` is the digest the caller owns — in the engine it will be the digest recorded with the
+ * rubric receipt, not a value recomputed at validation time. The claimed digest must equal it; the rubric is not
+ * re-hashed here.
  */
 export function parseScoreResult(
   rubric: Rubric,
   rubricDigest: string,
   value: unknown,
+  expectedCandidate?: string,
 ): ScoreResult {
   if (!isRecord(value)) throw new ScoreError("score: must be an object");
   exactKeys(value, SCORE_KEYS, "score");
   if (value.schema !== SCORE_SCHEMA) throw new ScoreError(`score.schema: must be ${SCORE_SCHEMA}`);
   const candidate = nonEmpty(value.candidate, "score.candidate");
+  if (expectedCandidate !== undefined && candidate !== expectedCandidate) {
+    throw new ScoreError("score.candidate: the score belongs to another candidate");
+  }
   const claimed = nonEmpty(value.rubric_sha256, "score.rubric_sha256");
-  if (claimed !== rubricDigest || claimed !== rubricSha256(rubric)) {
+  if (claimed !== rubricDigest) {
     throw new ScoreError("score.rubric_sha256: does not match the rubric in this run");
   }
   if (!isRecord(value.categories)) throw new ScoreError("score.categories: must be an object");

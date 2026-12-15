@@ -2,6 +2,15 @@ import { failedGates, type GateResult } from "./gates.ts";
 import type { Rubric } from "./rubrics.ts";
 import { belowFloor, blockingFindings, majorFindings, type ScoreResult, total } from "./scoring.ts";
 
+export class SelectionError extends Error {
+  readonly code = "selection";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SelectionError";
+  }
+}
+
 /**
  * The explicit decision of one round: who wins, who was eligible and why, the totals, the checks each
  * candidate faced, the tie-break that decided it, and the digest that identifies each candidate. It is a value:
@@ -119,6 +128,18 @@ function feedbackOf(rubric: Rubric, evidence: CandidateEvidence): string[] {
  * candidate there is no winner and every candidate carries feedback.
  */
 export function select(rubric: Rubric, candidates: readonly CandidateEvidence[]): Decision {
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (seen.has(candidate.slot)) {
+      throw new SelectionError(`two candidates share the slot ${candidate.slot}`);
+    }
+    seen.add(candidate.slot);
+    if (candidate.score !== null && candidate.score.candidate !== candidate.slot) {
+      throw new SelectionError(
+        `the score of slot ${candidate.slot} belongs to ${candidate.score.candidate}`,
+      );
+    }
+  }
   const totals: Record<string, number> = {};
   const checks: Record<string, GateResult[]> = {};
   const digests: Record<string, string> = {};

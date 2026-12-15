@@ -11,7 +11,11 @@ import {
   SCORE_SCHEMA,
   type ScoreResult,
 } from "../../packages/kernel/src/scoring.ts";
-import { type CandidateEvidence, select } from "../../packages/kernel/src/selection.ts";
+import {
+  type CandidateEvidence,
+  SelectionError,
+  select,
+} from "../../packages/kernel/src/selection.ts";
 
 const rawRubric = {
   schema: RUBRIC_SCHEMA,
@@ -33,6 +37,11 @@ const rawRubric = {
 };
 const rubric: Rubric = parseRubric(rawRubric);
 const digest = rubricSha256(rubric);
+const requirementsRubric = parseRubric({
+  ...rawRubric,
+  gates: ["requirement_ids"],
+  required_sections: ["Goal"],
+});
 
 const document = "# Goal\n\nShip it.\n\n## Requirements\n\nR1: does the thing.\n";
 
@@ -119,12 +128,6 @@ describe("selection", () => {
   });
 
   test("equal totals are decided by the tie-break order", () => {
-    const minor = scoreOf("a", 3, 4, [{ category: "clarity", severity: "minor" }]);
-    const major = scoreOf("b", 4, 3, [{ category: "clarity", severity: "major" }]);
-    // Both total 81.2/81.3-ish? Keep them exactly equal by construction below instead.
-    expect(minor.categories.clarity?.score).toBe(3);
-    expect(major.categories.clarity?.score).toBe(3);
-
     const sameTotal = [
       candidate("a", scoreOf("a", 3, 4, [{ category: "clarity", severity: "major" }]), {
         tokens: 50,
@@ -236,6 +239,42 @@ describe("selection", () => {
     expect(strict.winner).toBe("a");
   });
 
+  test("a score written for another slot cannot win", () => {
+    const stolen = scoreOf("b", 4, 4);
+    expect(() => select(rubric, [candidate("a", stolen)])).toThrow(SelectionError);
+    let code = "none";
+    try {
+      select(rubric, [candidate("a", stolen)]);
+    } catch (error) {
+      code = error instanceof SelectionError ? error.code : "other";
+    }
+    expect(code).toBe("selection");
+  });
+
+  test("two candidates cannot share a slot", () => {
+    let code = "none";
+    try {
+      select(rubric, [candidate("a", scoreOf("a", 3, 4)), candidate("a", scoreOf("a", 4, 4))]);
+    } catch (error) {
+      code = error instanceof SelectionError ? error.code : "other";
+    }
+    expect(code).toBe("selection");
+  });
+
+  test("the heaviest categories decide when totals and major counts tie", () => {
+    // Both total 81.3 with one major finding each; a has the heavier category higher (4 vs 3),
+    // and b has fewer tokens, so the heavy-category rule has to come before tokens.
+    const a = scoreOf("a", 4, 1, [{ category: "scope", severity: "major" }]);
+    const b = scoreOf("b", 3, 4, [{ category: "clarity", severity: "major" }]);
+    const decision = select(rubric, [
+      candidate("a", a, { tokens: 9000 }),
+      candidate("b", b, { tokens: 1 }),
+    ]);
+    expect(decision.totals).toEqual({ a: 81.3, b: 81.3 });
+    expect(decision.winner).toBe("a");
+    expect(decision.tiebreak).toBe("higher score in the heaviest categories");
+  });
+
   test("gates are the ones the rubric asks for", () => {
     const results = runGates(rubric, { text: document, checks: "success" });
     expect(results.map((result) => [result.id, result.passed])).toEqual([
@@ -243,10 +282,69 @@ describe("selection", () => {
       ["required_checks_pass", true],
     ]);
     const failing = runGates(rubric, { text: "# Goal\n", checks: "failure" });
-    expect(failing.map((result) => result.passed)).toEqual([true, false]);
+    expect(failing.map((result) => [result.id, result.passed])).toEqual([
+      ["required_sections", true],
+      ["required_checks_pass", false],
+    ]);
+    // B2: the failing gate must be a failing verdict, not only a detail string.
     const missingSections = runGates(rubric, { text: "# Nothing\n", checks: "success" });
+    expect(missingSections[0]?.passed).toBe(false);
     expect(missingSections[0]?.detail).toBe("missing: goal");
     const unchecked = runGates(rubric, { text: document });
+    expect(unchecked[1]?.passed).toBe(false);
     expect(unchecked[1]?.detail).toBe("the checks were not reported");
+  });
+
+  test("requirement ids must be written as R1: lines", () => {
+    const withRequirements = runGates(rubric, { text: document, checks: "success" });
+    expect(withRequirements[0]?.passed).toBe(true);
+    const without = runGates(requirementsRubric, { text: "# Goal\n\nno requirement here\n" });
+    expect(without).toEqual([
+      { id: "requirement_ids", passed: false, detail: "no requirement written as `R1: ...`" },
+    ]);
+    const numbering = runGates(requirementsRubric, {
+      text: "R2: second\nR1: first\nR3: third\n",
+    });
+    expect(numbering[0]?.passed).toBe(true);
+  });
+
+  test("a candidate larger than the byte cap is refused", () => {
+    const capped = parseRubric({ ...rawRubric, gates: ["max_size"], max_bytes: 40 });
+    expect(runGates(capped, { text: "# Goal\n", checks: "success" })).toEqual([
+      { id: "max_size", passed: true, detail: "" },
+    ]);
+    const tooLarge = runGates(capped, { text: `# Goal\n${"x".repeat(100)}`, checks: "success" });
+    expect(tooLarge[0]?.passed).toBe(false);
+    expect(tooLarge[0]?.detail).toContain("bytes > 40");
+  });
+
+  test("a patch that does not apply, or was not checked, is refused", () => {
+    const patchRubric = parseRubric({ ...rawRubric, gates: ["patch_applies"] });
+    expect(runGates(patchRubric, { text: "diff", patchApplies: true })[0]?.passed).toBe(true);
+    const refused = runGates(patchRubric, { text: "diff", patchApplies: false });
+    expect(refused[0]?.passed).toBe(false);
+    expect(refused[0]?.detail).toBe("the patch does not apply");
+    // B4: no facts must never pass.
+    const missing = runGates(patchRubric, { text: "diff" });
+    expect(missing[0]?.passed).toBe(false);
+    expect(missing[0]?.detail).toBe("the patch was not checked");
+  });
+
+  test("deleting a test file is refused", () => {
+    const deletionRubric = parseRubric({ ...rawRubric, gates: ["no_tests_deleted"] });
+    const deletesTest = [
+      "diff --git a/test/kernel/decision.test.ts b/test/kernel/decision.test.ts",
+      "deleted file mode 100644",
+      "index 111..000",
+    ].join("\n");
+    const deleting = runGates(deletionRubric, { text: deletesTest });
+    expect(deleting[0]?.passed).toBe(false);
+    expect(deleting[0]?.detail).toContain("test/kernel/decision.test.ts");
+    const deletesSource = [
+      "diff --git a/packages/kernel/src/gates.ts b/packages/kernel/src/gates.ts",
+      "deleted file mode 100644",
+      "index 111..000",
+    ].join("\n");
+    expect(runGates(deletionRubric, { text: deletesSource })[0]?.passed).toBe(true);
   });
 });

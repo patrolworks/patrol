@@ -60,7 +60,8 @@ describe("patrol.rubric.v1", () => {
     expect(rubricSha256(rubric)).toHaveLength(64);
     const heavier = parseRubric(
       withChange((value) => {
-        (value.categories as Array<Record<string, unknown>>)[0]!.weight = 5;
+        const first = (value.categories as Array<Record<string, unknown>>)[0];
+        if (first !== undefined) first.weight = 5;
       }),
     );
     expect(rubricSha256(heavier)).not.toBe(rubricSha256(rubric));
@@ -92,19 +93,26 @@ describe("patrol.rubric.v1", () => {
       }),
       withChange((value) => {
         const categories = value.categories as Array<Record<string, unknown>>;
-        categories[1]!.id = categories[0]!.id;
+        const second = categories[1];
+        const first = categories[0];
+        if (second !== undefined && first !== undefined) second.id = first.id;
       }),
       withChange((value) => {
-        (value.categories as Array<Record<string, unknown>>)[0]!.weight = 0;
+        const first = (value.categories as Array<Record<string, unknown>>)[0];
+        if (first !== undefined) first.weight = 0;
       }),
       withChange((value) => {
-        (value.categories as Array<Record<string, unknown>>)[0]!.floor = 5;
+        const first = (value.categories as Array<Record<string, unknown>>)[0];
+        if (first !== undefined) first.floor = 5;
       }),
       withChange((value) => {
         value.threshold = 101;
       }),
       withChange((value) => {
         value.gates = ["no_such_gate"];
+      }),
+      withChange((value) => {
+        value.gates = ["max_size", "max_size"];
       }),
       withChange((value) => {
         value.max_bytes = 0;
@@ -123,9 +131,11 @@ describe("patrol.rubric.v1", () => {
     }
   });
 
-  test("a parsed rubric is a value the rest of the kernel can trust", () => {
-    const rubric: Rubric = parseRubric(specRubric);
-    expect(Object.isFrozen(rubric)).toBe(false);
+  test("a parsed rubric is a copy the caller cannot change through the input", () => {
+    const input = JSON.parse(JSON.stringify(specRubric)) as Record<string, unknown>;
+    const rubric: Rubric = parseRubric(input);
+    ((input.categories as Array<Record<string, unknown>>)[0] as Record<string, unknown>).weight = 9;
+    expect(rubric.categories[0]?.weight).toBe(3);
     expect(() => categoryById(rubric, "absent")).toThrow(RubricError);
   });
 });

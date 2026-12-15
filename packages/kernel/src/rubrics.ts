@@ -112,7 +112,9 @@ function parseCategory(value: unknown, where: string): RubricCategory {
 }
 
 /**
- * Strict validation of one rubric. Unknown fields, duplicate categories, fewer than two categories,
+ * Strict validation of one rubric: `required_sections`, `tie_margin` and `max_bytes` are **required** keys today
+ * (`max_bytes` may be `null`), because a rubric without them would be scored against defaults nobody wrote down.
+ * Unknown fields, duplicate categories, fewer than two categories,
  * a threshold outside 0–100 and gates the kernel does not know are all refused: a rubric is data another
  * process will be scored against, so it cannot be silently widened.
  */
@@ -141,7 +143,10 @@ export function parseRubric(value: unknown): Rubric {
     if (!(GATE_IDS as readonly string[]).includes(gate as string)) {
       throw new RubricError(`rubric.gates: unknown gate ${String(gate)}`);
     }
-    if (!gates.includes(gate as GateId)) gates.push(gate as GateId);
+    if (gates.includes(gate as GateId)) {
+      throw new RubricError(`rubric.gates: duplicate gate ${String(gate)}`);
+    }
+    gates.push(gate as GateId);
   }
   const threshold = number(value.threshold, "rubric.threshold", 0, 100);
   const tieMargin = number(value.tie_margin, "rubric.tie_margin", 0, 20);

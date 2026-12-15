@@ -200,6 +200,39 @@ describe("patrol.score.v1", () => {
     }
   });
 
+  test("a score for another candidate is refused", () => {
+    expect(codeOf(() => parseScoreResult(rubric, digest, score(), "candidate-b"))).toBe("score");
+    expect(() => parseScoreResult(rubric, digest, score(), "candidate-a")).not.toThrow();
+  });
+
+  test("the total rounds half up at the first decimal, as documented", () => {
+    // weights 3 and 1, scores 3 and 0: exactly 56.25 — half up gives 56.3, half to even would give 56.2.
+    const parsed = parseScoreResult(
+      rubric,
+      digest,
+      score({
+        categories: {
+          clarity: { score: 3, evidence: "one gap" },
+          scope: { score: 0, evidence: "absent" },
+        },
+        findings: [
+          { category: "clarity", severity: "minor", summary: "gap", location: "spec.md:2" },
+          { category: "scope", severity: "major", summary: "absent", location: "spec.md:3" },
+        ],
+      }),
+    );
+    expect(total(rubric, parsed)).toBe(56.3);
+  });
+
+  test("a finding location must be a relative path inside the artifact", () => {
+    for (const location of ["/etc/passwd:1", "../outside.md:1", "spec.md", "spec.md:0x1"]) {
+      const value = score({
+        findings: [{ category: "scope", severity: "major", summary: "x", location }],
+      });
+      expect(codeOf(() => parseScoreResult(rubric, digest, value))).toBe("score");
+    }
+  });
+
   test("the floor is read from the rubric", () => {
     const parsed = parseScoreResult(
       rubric,
