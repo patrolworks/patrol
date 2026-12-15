@@ -216,7 +216,7 @@ function renderBoard(columns: Record<CardColumn, CardRow[]>): string {
     lines.push(`${titleCase(column)} (${cards.length})`);
     for (const card of cards) {
       lines.push(
-        `  ${card.key}  ${card.repo}  ${card.title}  state=${card.state} workflow=${card.workflow}`,
+        `  ${card.key}  ${card.repo}  ${card.title}  state=${card.state} stage=${card.stage ?? "none"} workflow=${card.workflow}`,
       );
     }
   }
@@ -240,7 +240,7 @@ function renderShow(view: CardView): string {
     `  repo: ${card.repo}`,
     `  title: ${card.title}`,
     `  description: ${card.description}`,
-    `  column: ${card.columnName}  state: ${card.state}  workflow: ${card.workflow}  generation: ${card.generation}`,
+    `  column: ${card.columnName}  state: ${card.state}  stage: ${card.stage ?? "none"}  workflow: ${card.workflow}  generation: ${card.generation}`,
     "Executions:",
   ];
   if (view.executions.length === 0) lines.push("  (none)");
@@ -284,7 +284,7 @@ function renderStatus(view: CardView): string {
   const selection = view.selections.at(-1) ?? null;
   const artifact = view.artifacts.at(-1) ?? null;
   const lines = [
-    `${card.key}: ${card.columnName}/${card.state} (workflow ${card.workflow})`,
+    `${card.key}: ${card.columnName}/${card.state} stage=${card.stage ?? "none"} (workflow ${card.workflow})`,
     execution === null
       ? "execution: none"
       : `execution: ${execution.id} dispatch=${execution.dispatchKey} slot=${execution.slot} status=${execution.status} reason=${execution.reason}`,

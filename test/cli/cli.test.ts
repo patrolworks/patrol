@@ -219,17 +219,29 @@ describe("CLI fake Spec vertical", () => {
       expect(started.code).toBe(0);
       expect(started.stdout).toContain("C-1: done/done");
       expect(started.stdout).toContain("winner=A");
+      expect(started.stdout).toContain("total 93.8");
       expect(started.stdout).toContain("selection:");
       expect(started.stdout).toContain("digests:");
       expect(started.stdout).toContain("artifact: spec");
 
       const status = await run(["status", "C-1", "--state", state.dir]);
       expect(status.code).toBe(0);
-      expect(status.stdout).toContain("C-1: done/done");
+      expect(status.stdout).toContain("C-1: done/done stage=spec-review");
       expect(status.stdout).toContain("execution:");
       expect(status.stdout).toContain("selection:");
       expect(status.stdout).toContain("winner=A");
+      expect(status.stdout).toContain("total 93.8");
       expect(status.stdout).toContain("artifact: spec");
+
+      const boardAfter = await run(["board", "--state", state.dir]);
+      expect(boardAfter.code).toBe(0);
+      expect(boardAfter.stdout).toContain("Done (1)");
+      expect(boardAfter.stdout).toContain("stage=spec-review");
+      const boardAfterJson = JSON.parse(
+        (await run(["board", "--state", state.dir, "--json"])).stdout,
+      ) as Record<string, unknown>;
+      const doneColumn = asArray(asRecord(boardAfterJson.columns).done);
+      expect(asRecord(doneColumn[0]).stage).toBe("spec-review");
 
       const showJsonResult = await run(["show", "C-1", "--state", state.dir, "--json"]);
       expect(showJsonResult.code).toBe(0);
@@ -237,6 +249,7 @@ describe("CLI fake Spec vertical", () => {
       const viewCard = asRecord(view.card);
       expect(viewCard.columnName).toBe("done");
       expect(viewCard.state).toBe("done");
+      expect(viewCard.stage).toBe("spec-review");
       const executions = asArray(view.executions);
       expect(executions).toHaveLength(2);
       const artifacts = asArray(view.artifacts);
@@ -288,6 +301,7 @@ describe("CLI fake Spec vertical", () => {
       expect(statusJsonResult.code).toBe(0);
       const statusJson = asRecord(JSON.parse(statusJsonResult.stdout));
       expect(asRecord(statusJson.card).columnName).toBe("done");
+      expect(asRecord(statusJson.card).stage).toBe("spec-review");
       expect(asRecord(statusJson.execution).status).toBe("accepted");
       expect(asRecord(statusJson.selection).id).toBe(selection.id);
       expect(asRecord(statusJson.artifact).sha256).toBe(artifact.sha256);
@@ -295,6 +309,7 @@ describe("CLI fake Spec vertical", () => {
       const showHuman = await run(["show", "C-1", "--state", state.dir]);
       expect(showHuman.code).toBe(0);
       expect(showHuman.stdout).toContain("Card C-1");
+      expect(showHuman.stdout).toContain("stage: spec-review");
       expect(showHuman.stdout).toContain("Executions:");
       expect(showHuman.stdout).toContain("Artifacts:");
       expect(showHuman.stdout).toContain("# Goal");
@@ -337,6 +352,7 @@ describe("CLI fake Spec vertical", () => {
       expect(repeatedView.scores).toEqual(view.scores);
       expect(repeatedView.selections).toEqual(view.selections);
       expect(asRecord(repeatedView.card).updatedAt).toBe(viewCard.updatedAt);
+      expect(asRecord(repeatedView.card).stage).toBe("spec-review");
 
       const stopDone = await run(["stop", "C-1", "--state", state.dir]);
       expect(stopDone.code).not.toBe(0);
@@ -363,6 +379,7 @@ describe("CLI fake Spec vertical", () => {
       const statusJson = asRecord(JSON.parse(status.stdout));
       expect(asRecord(statusJson.card).columnName).toBe("blocked");
       expect(asRecord(statusJson.card).state).toBe("stopped");
+      expect(asRecord(statusJson.card).stage).toBeNull();
 
       const stopAgain = await run(["stop", "C-2", "--state", state.dir]);
       expect(stopAgain.code).not.toBe(0);
@@ -411,6 +428,8 @@ describe("CLI fake Spec vertical", () => {
         JSON.parse((await run(["show", "C-4", "--state", state.dir, "--json"])).stdout),
       );
       expect(asRecord(before.card).columnName).toBe("blocked");
+      expect(asRecord(before.card).state).toBe("blocked");
+      expect(asRecord(before.card).stage).toBe("spec-review");
       expect(asArray(before.selections)).toHaveLength(1);
       expect(asArray(before.artifacts)).toHaveLength(1);
       const beforeSelection = asRecord(asArray(before.selections)[0]);
@@ -427,6 +446,8 @@ describe("CLI fake Spec vertical", () => {
         JSON.parse((await run(["show", "C-4", "--state", state.dir, "--json"])).stdout),
       );
       expect(asRecord(after.card).state).toBe("stopped");
+      expect(asRecord(after.card).columnName).toBe("blocked");
+      expect(asRecord(after.card).stage).toBe("spec-review");
       expect(asArray(after.artifacts)).toEqual(asArray(before.artifacts));
       expect(asArray(after.selections)).toEqual(asArray(before.selections));
       expect(asArray(after.scores)).toEqual(asArray(before.scores));
@@ -469,7 +490,8 @@ describe("CLI fail-closed validation", () => {
           JSON.parse((await run(["show", item.key, "--state", state.dir, "--json"])).stdout),
         );
         expect(asRecord(view.card).columnName).toBe("backlog");
-        expect(asRecord(view.card).state).toBe("idle");
+        expect(asRecord(view.card).state).toBe("backlog");
+        expect(asRecord(view.card).stage).toBeNull();
         expect(asArray(view.executions)).toEqual([]);
         expect(asArray(view.artifacts)).toEqual([]);
         expect(asArray(view.selections)).toEqual([]);

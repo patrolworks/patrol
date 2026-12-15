@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -24,9 +25,10 @@ import {
   fakeRepositorySha,
   reviewBlindSpec,
 } from "../../packages/harness/src/index.ts";
+import type { CardCursor } from "../../packages/kernel/src/commands.ts";
 import { parseRubric, type Rubric, rubricSha256 } from "../../packages/kernel/src/rubrics.ts";
 import { parseScoreResult, type ScoreExpectation } from "../../packages/kernel/src/scoring.ts";
-import { openStore } from "../../packages/store/src/index.ts";
+import { openStore, Store } from "../../packages/store/src/index.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const FIXTURES = join(ROOT, "test/fixtures/r1.5");
@@ -144,6 +146,7 @@ describe("Spec fake vertical", () => {
       expect(result.idempotent).toBe(false);
       expect(result.card.columnName).toBe("done");
       expect(result.card.state).toBe("done");
+      expect(result.card.stage).toBe("spec-review");
 
       const view = result.view;
       expect(view.executions).toHaveLength(2);
@@ -282,6 +285,7 @@ describe("Spec fake vertical", () => {
       expect(second.idempotent).toBe(true);
       expect(second.view).toEqual(first.view);
       expect(second.card.columnName).toBe("done");
+      expect(second.card.stage).toBe("spec-review");
       expect(second.view.executions).toHaveLength(2);
       expect(second.view.artifacts).toHaveLength(1);
       expect(second.view.receipts).toHaveLength(2);
@@ -448,7 +452,8 @@ categories:
       expect(view?.selections).toEqual([]);
       expect(view?.scores).toEqual([]);
       expect(view?.card.columnName).toBe("blocked");
-      expect(view?.card.state).not.toBe("done");
+      expect(view?.card.state).toBe("blocked");
+      expect(view?.card.stage).toBe("spec-review");
       const executions = view?.executions ?? [];
       expect(executions.some((entry) => entry.status === "running")).toBe(false);
       const reviewerExec = executions.find((entry) => entry.slot === "reviewer");
@@ -490,6 +495,7 @@ categories:
       expect(view?.selections).toEqual([]);
       expect(view?.scores).toEqual([]);
       expect(view?.card.columnName).toBe("blocked");
+      expect(view?.card.stage).toBe("spec-review");
     } finally {
       state.cleanup();
     }
@@ -538,6 +544,7 @@ categories:
       expect(error.message).toContain("candidate");
       const view = readCardView(stateDbPath(state.dir), "C-DIVERGE");
       expect(view?.card.columnName).toBe("blocked");
+      expect(view?.card.stage).toBe("spec-review");
       expect(view?.selections).toEqual([]);
       expect(view?.executions.some((entry) => entry.status === "running")).toBe(false);
       expect(view?.executions.find((entry) => entry.slot === "reviewer")?.status).toBe("failed");
@@ -577,6 +584,7 @@ categories:
       });
       expect(result.card.columnName).toBe("blocked");
       expect(result.card.state).toBe("blocked");
+      expect(result.card.stage).toBe("spec-review");
       expect(result.view.scores).toEqual([]);
       expect(result.view.selections).toHaveLength(1);
       const selection = result.view.selections[0];
@@ -815,6 +823,7 @@ categories:
       });
       expect(result.card.columnName).toBe("blocked");
       expect(result.card.state).toBe("blocked");
+      expect(result.card.stage).toBe("spec-review");
       expect(result.view.selections).toHaveLength(1);
       const selection = result.view.selections[0];
       if (selection === undefined) throw new Error("missing selection");
@@ -831,6 +840,7 @@ categories:
       const stopped = stopCard({ stateDir: state.dir, cardKey: "C-BLOCKED" });
       expect(stopped.card.columnName).toBe("blocked");
       expect(stopped.card.state).toBe("stopped");
+      expect(stopped.card.stage).toBe("spec-review");
       expect(stopped.view.artifacts.map((entry) => entry.id)).toEqual([artifactId]);
       expect(stopped.view.selections.map((entry) => entry.id)).toEqual([selectionId]);
       const error = engineErrorOf(() => stopCard({ stateDir: state.dir, cardKey: "C-BLOCKED" }));
@@ -918,7 +928,8 @@ categories:
         expect(error.message).toMatch(item.pattern);
         const view = readCardView(stateDbPath(state.dir), item.card);
         expect(view?.card.columnName).toBe("backlog");
-        expect(view?.card.state).toBe("idle");
+        expect(view?.card.state).toBe("backlog");
+        expect(view?.card.stage).toBeNull();
         expect(view?.executions).toEqual([]);
         expect(view?.artifacts).toEqual([]);
         expect(view?.selections).toEqual([]);
@@ -977,7 +988,7 @@ categories:
       addCard({ stateDir: state.dir, key: "C-DISC", repo: "acme/web", title: "Discarded card" });
       const store = openStore(stateDbPath(state.dir));
       try {
-        store.moveCard("C-DISC", "discarded", "discarded");
+        store.transitionCard("C-DISC", { state: "discarded", stage: null });
       } finally {
         store.close();
       }
@@ -1022,6 +1033,241 @@ categories:
           addCard({ stateDir: state.dir, key: "C-3", repo: "acme/web", title: " " }),
         ).code,
       ).toBe("input");
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("runSpec chains intents in memory and writes one cursor per transition", () => {
+    const state = tempState();
+    const calls: Array<{ key: string; cursor: CardCursor }> = [];
+    const original = Store.prototype.transitionCard;
+    Store.prototype.transitionCard = function (this: Store, key: string, cursor: CardCursor) {
+      calls.push({ key, cursor });
+      return original.call(this, key, cursor);
+    };
+    try {
+      addCard({ stateDir: state.dir, key: "C-WRITES", repo: "acme/web", title: "Writes" });
+      runSpec({
+        stateDir: state.dir,
+        cardKey: "C-WRITES",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+      });
+    } finally {
+      Store.prototype.transitionCard = original;
+      state.cleanup();
+    }
+    expect(calls).toEqual([
+      { key: "C-WRITES", cursor: { state: "running", stage: "spec" } },
+      { key: "C-WRITES", cursor: { state: "running", stage: "spec-review" } },
+      { key: "C-WRITES", cursor: { state: "done", stage: "spec-review" } },
+    ]);
+  });
+
+  test("a producer failure before acceptance marks failed and blocks at stage spec in one card write", () => {
+    const state = tempState();
+    const calls: Array<CardCursor> = [];
+    const original = Store.prototype.transitionCard;
+    Store.prototype.transitionCard = function (this: Store, key: string, cursor: CardCursor) {
+      calls.push(cursor);
+      return original.call(this, key, cursor);
+    };
+    try {
+      addCard({ stateDir: state.dir, key: "C-PREFAIL", repo: "acme/web", title: "Pre fail" });
+      const error = engineErrorOf(() =>
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-PREFAIL",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            produce: () => {
+              throw new EngineError("harness", "producer failed before acceptance");
+            },
+          },
+        }),
+      );
+      expect(error.code).toBe("harness");
+      const view = readCardView(stateDbPath(state.dir), "C-PREFAIL");
+      expect(view?.card.columnName).toBe("blocked");
+      expect(view?.card.state).toBe("blocked");
+      expect(view?.card.stage).toBe("spec");
+      const executions = view?.executions ?? [];
+      expect(executions).toHaveLength(1);
+      expect(executions[0]?.slot).toBe("A");
+      expect(executions[0]?.status).toBe("failed");
+      expect(executions.some((entry) => entry.status === "running")).toBe(false);
+      expect(view?.selections).toEqual([]);
+      expect(calls).toEqual([
+        { state: "running", stage: "spec" },
+        { state: "blocked", stage: "spec" },
+      ]);
+    } finally {
+      Store.prototype.transitionCard = original;
+      state.cleanup();
+    }
+  });
+
+  test("startSpec refuses non-backlog cards and names R2.3 when stopped", () => {
+    const state = tempState();
+    try {
+      addCard({ stateDir: state.dir, key: "C-START-STOP", repo: "acme/web", title: "Stopped" });
+      stopCard({ stateDir: state.dir, cardKey: "C-START-STOP" });
+      const stoppedError = engineErrorOf(() =>
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-START-STOP",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+        }),
+      );
+      expect(stoppedError.code).toBe("card");
+      expect(stoppedError.message).toContain("stopped");
+      expect(stoppedError.message).toContain("cannot be started");
+      expect(stoppedError.message).toContain("R2.3");
+      const stoppedView = readCardView(stateDbPath(state.dir), "C-START-STOP");
+      expect(stoppedView?.card.columnName).toBe("blocked");
+      expect(stoppedView?.card.state).toBe("stopped");
+      expect(stoppedView?.card.stage).toBeNull();
+      expect(stoppedView?.executions).toEqual([]);
+
+      addCard({ stateDir: state.dir, key: "C-START-READY", repo: "acme/web", title: "Ready" });
+      addCard({ stateDir: state.dir, key: "C-START-DONE", repo: "acme/web", title: "Done" });
+      addCard({ stateDir: state.dir, key: "C-START-DISC", repo: "acme/web", title: "Discard" });
+      const store = openStore(stateDbPath(state.dir));
+      try {
+        store.transitionCard("C-START-READY", { state: "ready", stage: null });
+        store.transitionCard("C-START-DONE", { state: "done", stage: "spec-review" });
+        store.transitionCard("C-START-DISC", { state: "discarded", stage: null });
+      } finally {
+        store.close();
+      }
+      const readyError = engineErrorOf(() =>
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-START-READY",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+        }),
+      );
+      expect(readyError.message).toContain("ready/ready");
+      expect(readyError.message).toContain("cannot be started");
+      const doneError = engineErrorOf(() =>
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-START-DONE",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+        }),
+      );
+      expect(doneError.message).toContain("done/done");
+      const discardedError = engineErrorOf(() =>
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-START-DISC",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+        }),
+      );
+      expect(discardedError.message).toContain("discarded");
+      const doneView = readCardView(stateDbPath(state.dir), "C-START-DONE");
+      expect(doneView?.card.stage).toBe("spec-review");
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("stop preserves the stage and projects stopped to the blocked column", () => {
+    const state = tempState();
+    try {
+      addCard({ stateDir: state.dir, key: "C-STOP-BACK", repo: "acme/web", title: "Backlog" });
+      const backlogStopped = stopCard({ stateDir: state.dir, cardKey: "C-STOP-BACK" });
+      expect(backlogStopped.card.state).toBe("stopped");
+      expect(backlogStopped.card.columnName).toBe("blocked");
+      expect(backlogStopped.card.stage).toBeNull();
+
+      addCard({ stateDir: state.dir, key: "C-STOP-RUN", repo: "acme/web", title: "Running" });
+      const store = openStore(stateDbPath(state.dir));
+      try {
+        store.transitionCard("C-STOP-RUN", { state: "running", stage: "spec" });
+      } finally {
+        store.close();
+      }
+      const runningStopped = stopCard({ stateDir: state.dir, cardKey: "C-STOP-RUN" });
+      expect(runningStopped.card.state).toBe("stopped");
+      expect(runningStopped.card.columnName).toBe("blocked");
+      expect(runningStopped.card.stage).toBe("spec");
+      expect(runningStopped.view.card.stage).toBe("spec");
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("a store transition failure leaves the card at its previous cursor", () => {
+    const state = tempState();
+    try {
+      addCard({ stateDir: state.dir, key: "C-TRANSFAIL", repo: "acme/web", title: "Fail" });
+      const raw = new Database(stateDbPath(state.dir));
+      try {
+        raw.exec(
+          "create trigger cards_injected_failure before update on cards begin select raise(abort, 'injected transition failure'); end;",
+        );
+      } finally {
+        raw.close();
+      }
+      const error = engineErrorOf(() =>
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-TRANSFAIL",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+        }),
+      );
+      expect(error.code).toBe("store");
+      const view = readCardView(stateDbPath(state.dir), "C-TRANSFAIL");
+      expect(view?.card.columnName).toBe("backlog");
+      expect(view?.card.state).toBe("backlog");
+      expect(view?.card.stage).toBeNull();
+      const executions = view?.executions ?? [];
+      expect(executions).toHaveLength(1);
+      expect(executions[0]?.status).toBe("failed");
+      expect(executions.some((entry) => entry.status === "running")).toBe(false);
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("a failed stage write never leaves an observable running card with a null stage", () => {
+    const state = tempState();
+    try {
+      addCard({ stateDir: state.dir, key: "C-STAGE-FAIL", repo: "acme/web", title: "Stage fail" });
+      const raw = new Database(stateDbPath(state.dir));
+      try {
+        raw.exec(
+          "create trigger cards_stage_failure before update on cards when new.stage is not null begin select raise(abort, 'injected stage failure'); end;",
+        );
+      } finally {
+        raw.close();
+      }
+      const error = engineErrorOf(() =>
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-STAGE-FAIL",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+        }),
+      );
+      expect(error.code).toBe("store");
+      const view = readCardView(stateDbPath(state.dir), "C-STAGE-FAIL");
+      expect(view?.card.state).not.toBe("running");
+      expect(view?.card.state).toBe("backlog");
+      expect(view?.card.stage).toBeNull();
+      expect(view?.card.columnName).toBe("backlog");
+      const executions = view?.executions ?? [];
+      expect(executions).toHaveLength(1);
+      expect(executions[0]?.status).toBe("failed");
+      expect(executions.some((entry) => entry.status === "running")).toBe(false);
     } finally {
       state.cleanup();
     }
