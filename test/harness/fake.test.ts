@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { validateProducerResult } from "../../packages/contracts/src/index.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
+  type TaskEnvelope,
+  validateProducerResult,
+  validateScoreResult,
+  validateTaskEnvelope,
+} from "../../packages/contracts/src/index.ts";
+import {
+  fakeBlockedScore,
   fakeIssueDigest,
   fakeIssueNumber,
   fakeRepositorySha,
@@ -26,6 +34,22 @@ const rubric: Rubric = {
   tieMargin: 0,
   requiredSections: [],
   maxBytes: null,
+};
+
+const envelope: TaskEnvelope = {
+  schema_version: 1,
+  execution_id: "exec-review-1",
+  card_id: "C-1",
+  generation: 1,
+  stage: "spec-review",
+  attempt: 1,
+  candidate: "A",
+  issue: { number: 1, snapshot_sha256: "f".repeat(64) },
+  repository: { base_sha: "a".repeat(40), expected_head_sha: "a".repeat(40) },
+  profile: { name: "patrol-workflow:spec-reviewer", sha256: "d".repeat(64) },
+  inputs: [{ kind: "spec", id: "spec-1", sha256: "e".repeat(64) }],
+  feedback: [],
+  limits: { deadline_seconds: 60 },
 };
 
 describe("fake producer", () => {
@@ -72,14 +96,24 @@ describe("fake blind reviewer", () => {
     artifact: { kind: "spec" as const, digest: "a".repeat(64), text: "# Goal\n\nR1: do it.\n" },
     rubric,
     rubricSha256: "b".repeat(64),
+    envelope,
   };
 
-  test("returns a valid deterministic score for every rubric category", () => {
+  test("emits the canonical scored wire result with reviewer identity", () => {
+    expect(validateTaskEnvelope(envelope)).toEqual([]);
     const first = reviewBlindSpec(request);
     expect(reviewBlindSpec(request)).toEqual(first);
-    expect(first.schema).toBe("patrol.score.v1");
+    expect(first.schema_version).toBe(1);
+    expect(first.execution_id).toBe(envelope.execution_id);
+    expect(first.stage).toBe("spec-review");
+    expect(first.observed_head_sha).toBe(envelope.repository.expected_head_sha);
+    expect(first.inputs).toEqual(envelope.inputs);
+    expect(first.summary.length).toBeGreaterThan(0);
+    expect(first.status).toBe("scored");
     expect(first.candidate).toBe("A");
     expect(first.rubric_sha256).toBe("b".repeat(64));
+    if (first.status !== "scored") throw new Error("expected scored");
+    expect(first.prerequisite).toBeNull();
     expect(Object.keys(first.categories).sort()).toEqual(["clarity", "scope"]);
     for (const entry of Object.values(first.categories)) {
       expect(entry.score).toBeGreaterThanOrEqual(3);
@@ -87,17 +121,43 @@ describe("fake blind reviewer", () => {
       expect(entry.evidence.length).toBeGreaterThan(0);
     }
     expect(first.findings).toEqual([]);
+    expect(validateScoreResult(first)).toEqual([]);
+
     const changed = reviewBlindSpec({
       ...request,
       artifact: { ...request.artifact, digest: "c".repeat(64) },
     });
+    expect(changed.status).toBe("scored");
+    if (changed.status !== "scored") throw new Error("expected scored");
     expect(changed.categories).not.toEqual(first.categories);
+    const moved = reviewBlindSpec({
+      ...request,
+      envelope: { ...envelope, execution_id: "exec-review-2" },
+    });
+    expect(moved.execution_id).toBe("exec-review-2");
   });
 
-  test("the blind request shape has no author harness/model/slot fields", () => {
+  test("emits a canonical blocked result with prerequisite and no categories/findings", () => {
+    const blocked = reviewBlindSpec({
+      ...request,
+      artifact: { ...request.artifact, text: "   " },
+    });
+    expect(blocked.status).toBe("blocked");
+    expect(blocked.prerequisite).toBe("artifact is empty");
+    expect(Object.hasOwn(blocked, "categories")).toBe(false);
+    expect(Object.hasOwn(blocked, "findings")).toBe(false);
+    expect(validateScoreResult(blocked)).toEqual([]);
+    const explicit = fakeBlockedScore(request, "missing specimen");
+    expect(explicit.status).toBe("blocked");
+    expect(explicit.prerequisite).toBe("missing specimen");
+    expect(validateScoreResult(explicit)).toEqual([]);
+  });
+
+  test("the blind request shape has no producer or author metadata", () => {
     expect(Object.keys(request).sort()).toEqual([
       "artifact",
       "candidateId",
+      "envelope",
       "rubric",
       "rubricSha256",
     ]);
@@ -106,11 +166,28 @@ describe("fake blind reviewer", () => {
     expect(request).not.toHaveProperty("slot");
     expect(request).not.toHaveProperty("agent");
     expect(request).not.toHaveProperty("effort");
+    expect(envelope.profile.name).toBe("patrol-workflow:spec-reviewer");
+    const serialized = JSON.stringify(request);
+    expect(serialized).not.toContain("patrol-workflow:analyst");
+    expect(serialized).not.toContain("fake-model");
   });
 
   test("uses the supplied rubric digest rather than recomputing it", () => {
     const digest = "c".repeat(64);
     const result = reviewBlindSpec({ ...request, rubricSha256: digest });
     expect(result.rubric_sha256).toBe(digest);
+  });
+
+  test("no longer imports or emits the old patrol.score.v1 shape", () => {
+    const source = readFileSync(
+      join(import.meta.dir, "../../packages/harness/src/fake.ts"),
+      "utf8",
+    );
+    expect(source).not.toContain("SCORE_SCHEMA");
+    expect(source).not.toContain("patrol.score.v1");
+    const result = reviewBlindSpec(request);
+    expect(result).not.toHaveProperty("schema");
+    expect(JSON.stringify(result)).not.toContain("patrol.score.v1");
+    expect(validateScoreResult(result)).toEqual([]);
   });
 });

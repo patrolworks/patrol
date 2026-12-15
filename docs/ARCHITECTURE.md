@@ -28,7 +28,13 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   `context/1`, `module/1`), with valid and invalid fixtures and a dependency-free schema validator. The rubric
   schema accepts omitted `tie_margin`, `required_sections` and `max_bytes` defaults, shares the category id pattern
   `^[a-z][a-z0-9_]{1,30}$` with the kernel, keeps the canonical nine-gate list and order, and has no per-category
-  `anchors` field (the score anchors are kernel constants).
+  `anchors` field (the score anchors are kernel constants). `ScoreResult` is one closed `oneOf` union with one shape
+  per status: `scored` requires `prerequisite: null`, `categories` and `findings` present, with integer 0–4 scores,
+  evidence, finding categories and a nullable relative location; `blocked` requires a non-empty `prerequisite`
+  string and forbids the `categories` and `findings` keys (even empty values). `candidate` is an opaque string
+  matching `^[A-Za-z0-9_-]{1,64}$`, not a slot enum. The schema walker implements `oneOf` (exactly one branch
+  matches) and propagates the root schema into branches so `#/$defs/input` and `#/$defs/output` resolve inside the
+  union; it does not rely on `if`/`then` or `uniqueItems`.
 - `packages/config`: strict YAML loading with native `Bun.YAML`. Validates workflows (`default`/`fast` style,
   stages `Spec|Plan|Build`, 1–3 candidates, reviewer and fallback harness separation, rubric, handoff, attempts,
   retries, `enabled_through`), per-harness `workflow_limits`, runtime timeouts/`max_active`, local `repos` and
@@ -46,8 +52,21 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   contracts and kernel; `contract_valid` passes only with the engine's validated-producer fact, and
   `requirements_covered`/`tasks_have_tests` fail closed with a detail when their fact is absent, as do patch,
   checks and any other missing fact. `total` rounds half to even at one decimal with exact integer arithmetic
-  (`56.25 -> 56.2`, `18.75 -> 18.8`). The kernel source tree allows only relative imports plus the exact
-  statement `import { createHash } from "node:crypto"`; aliases, defaults, namespaces, random crypto APIs,
+  (`56.25 -> 56.2`, `18.75 -> 18.8`) and refuses a blocked result. The rubric digest is over the normalized rubric
+  object, not the YAML file bytes, so it is not comparable byte-for-byte with a raw file SHA-256. The canonical
+  `ScoreResult` parser validates one shape per status and checks identity against the caller's expectation
+  (`expectedCandidate`, execution id, review stage, inputs and `observed_head_sha` equal to the reviewer
+  envelope's `expected_head_sha` — a valid but different 40-hex SHA is refused), checks
+  `rubric.stage == phaseOf(stage)` through the contracts helper, and compares `rubric_sha256` with the
+  receipt-owned digest without recomputing it. A scored result may lower a 4 to 3 when a finding names its
+  category; `adjusted` is returned only on the internal parsed type and never on the wire document. A blocked
+  result has a non-empty prerequisite, no categories/findings and no total. Selection marks a blocked review
+  ineligible with reason `review blocked: <prerequisite>` without calling `total`. The contract validator checks
+  shape and the generic finding rules; the closed contract/kernel difference list is rubric-context coverage/extra
+  categories, caller identity (`rubric_sha256`, candidate, execution, stage, inputs, observed head),
+  `rubric.stage` versus `phaseOf(stage)`, relative location format, and the score ≤2 finding requirement (kept out
+  of `scoreSemantics`). The kernel source tree allows only relative imports plus the exact statement
+  `import { createHash } from "node:crypto"`; aliases, defaults, namespaces, random crypto APIs,
   `node:crypto/promises`, global `crypto.`, `node:fs`/`path`/`os`/`child_process`, `bun:*`, `require`, dynamic
   imports, clocks and filesystem calls are refused.
 - `packages/store`: SQLite (`bun:sqlite`, WAL, single writer lock, numbered migrations) for cards, requests,
@@ -57,14 +76,26 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   `skills_used`. Personas are agent markdown files; skills are cohesive reusable themes. `plugins/patrol-workflow`
   ships the seven product personas and ten themes.
 - `packages/harness`: deterministic in-process fake producer and blind fake reviewer (`fake.ts`), with results
-  derived from the card key, repository, title, slot and artifact. No spawn or network is used in this slice.
+  derived from the card key, repository, title, slot and artifact. The reviewer emits the canonical score wire
+  using the reviewer TaskEnvelope from the blind request (`execution_id`, `stage`, `inputs`, `observed_head_sha`
+  from `expected_head_sha`) and the receipt-owned rubric digest, never the old `patrol.score.v1` shape or producer
+  details; an empty artifact produces a blocked result with a prerequisite. No spawn or network is used in this
+  slice.
 - `packages/engine`: the vertical runner. It opens the store at `<state>/patrol.db`, loads strict config, plugins
   and the rubric YAML, validates the rubric once through the kernel `parseRubric` path, resolves the
   candidate/reviewer personas, runs the single fake Spec candidate, stores the immutable spec artifact and
-  receipts, builds a blind review request (artifact, rubric, candidate id and the rubric digest read back from the
-  producer receipt), validates the score with the kernel, runs gates and selection, and persists scores, decision
-  and selection idempotently. The engine passes the validated-producer `contract_valid` fact to `runGates`; gates
-  without facts fail closed. It also provides `add`/`stop` and the read-only board/card projections.
+  receipts, and reads the rubric digest back from the producer receipt. For review it starts the reviewer
+  execution before invoking the reviewer or parsing its score, builds a reviewer `TaskEnvelope` (`stage:
+  spec-review`, the reviewer `execution_id`, `inputs: [{kind:"spec", id: artifact.id, sha256: artifact.sha256}]`,
+  and `observed_head_sha`/`expected_head_sha` from the deterministic 40-hex repository head, never zeros), passes
+  only that reviewer envelope in the blind request, refuses identity divergence without overwriting claims, and
+  marks the reviewer execution failed on any review or score error (leaving no running execution). It runs gates
+  and selection, stores the reviewer receipt with both the raw and normalized score wire documents, writes the
+  normalized category scores (with 4→3 applied) to the store for scored results, skips scores/total for blocked
+  results, and persists the decision idempotently. The engine passes the validated-producer `contract_valid` fact
+  to `runGates`; gates without facts fail closed. It also provides `add`/`stop` and the read-only board/card
+  projections. State databases and receipts from the earlier pre-canonical score contract are not migrated or read
+  for compatibility: `show` operates on a newly created database in this contract generation.
 - `apps/cli`: the `patrol` binary (`apps/cli/src/main.ts`, `bin.patrol` in `package.json`) with `add`, `board`,
   `show`, `start`, `status`, `stop`, `help` and `version`, `--state`, `--config`, `--plugins`, card flags,
   `--json` and non-zero exit codes with human errors.
@@ -77,11 +108,13 @@ The implemented workflow is one card through the Spec phase:
 2. `start` validates the workflow (`enabled_through: Spec`, one candidate), loads plugins/rubric, runs the fake
    producer, validates `TaskEnvelope`/`ProducerResult` with the contracts and stores the spec artifact and
    producer receipt.
-3. The blind fake reviewer receives only the artifact, the parsed rubric, the candidate id and the receipt's
-   rubric digest; the kernel validates its `ScoreResult`.
-4. Kernel gates + selection decide the winner (or blocked with no eligible candidate); the engine passes the
-   `contract_valid` fact from its producer-result validation and persists scores, reviewer receipt, selection
-   (`winner`, `reason`, `digests`) and moves the card to `done` or `blocked`.
+3. The engine starts the reviewer execution, builds the reviewer TaskEnvelope and gives the blind fake reviewer
+   only the artifact, the parsed rubric, the candidate id, the receipt's rubric digest and that reviewer
+   envelope. The kernel validates the canonical `ScoreResult` shape and identity context.
+4. Kernel gates + selection decide the winner (or blocked with no eligible candidate / `review blocked:
+   <prerequisite>`); the engine passes the `contract_valid` fact from its producer-result validation and persists
+   scores (normalized, none for blocked), the reviewer receipt (raw and normalized wire score, no internal
+   `adjusted` field), selection (`winner`, `reason`, `digests`) and moves the card to `done` or `blocked`.
 5. Repeating `start` on a card with a persisted decision returns the same execution/artifact/selection without
    writing duplicates; reopening the state reads the same rows from SQLite.
 
