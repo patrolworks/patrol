@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,6 +38,39 @@ describe("single writer", () => {
       second.putCard({ key: "card-1", repo: "patrol", title: "Card" });
       expect(second.listBoard()).toHaveLength(1);
       second.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("an immediate transaction holds the write lock before any statement runs", () => {
+    const directory = mkdtempSync(join(tmpdir(), "patrol-store-immediate-"));
+    const path = join(directory, "patrol.db");
+    try {
+      const store = openStore(path);
+      try {
+        store.putCard({ key: "card-1", repo: "patrol", title: "Card" });
+        store.transaction(() => {
+          // A second connection must not be able to start its own immediate transaction while ours is open,
+          // even though this callback has not written anything yet: that is what BEGIN IMMEDIATE buys.
+          const rival = new Database(path, { readwrite: true });
+          try {
+            rival.exec("pragma busy_timeout = 10");
+            let refused = false;
+            try {
+              rival.exec("begin immediate");
+              rival.exec("rollback");
+            } catch (error) {
+              refused = /busy|locked/i.test(error instanceof Error ? error.message : "");
+            }
+            expect(refused).toBe(true);
+          } finally {
+            rival.close();
+          }
+        });
+      } finally {
+        store.close();
+      }
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

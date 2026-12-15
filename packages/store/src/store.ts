@@ -280,9 +280,17 @@ function digest(data: Uint8Array): string {
 /**
  * The Patrol store: one SQLite file in WAL mode, one writer at a time, migrations applied on open.
  *
- * Every write goes through `transaction`, which uses `BEGIN IMMEDIATE` so two connections cannot interleave a
- * read-modify-write. The invariants live in the schema (unique dispatch key, one running execution per slot,
- * immutable artifacts, idempotent outbox) and the API is the thin layer the engine and the CLI use.
+ * Two levels of atomicity, and the difference matters:
+ *
+ * - each public write is a **single statement**, which SQLite commits on its own (autocommit); the schema's
+ *   constraints make that statement all-or-nothing, so `putCard`, `claimRequest`, `enqueueOutbox` and the rest are
+ *   atomic without a transaction around them;
+ * - `transaction(fn)` is for work that needs **more than one statement** to be one unit. It opens `BEGIN IMMEDIATE`,
+ *   taking the write lock up front so a second connection cannot slip a read-modify-write between our statements.
+ *
+ * The writer lock next to the file keeps a second process out; `BEGIN IMMEDIATE` covers another connection inside
+ * this process. The invariants live in the schema (unique dispatch key, one running execution per slot, immutable
+ * artifacts, idempotent outbox) and the API is the thin layer the engine and the CLI use.
  */
 export class Store {
   private readonly database: Database;
@@ -346,7 +354,10 @@ export class Store {
     this.releaseLock();
   }
 
-  /** One immediate transaction: the whole callback is one unit of work, or nothing happened. */
+  /**
+   * One `BEGIN IMMEDIATE` transaction: the whole callback is one unit of work, or nothing happened, and the write
+   * lock is held from the first statement so another connection cannot interleave with it.
+   */
   transaction<T>(fn: () => T): T {
     this.assertOpen();
     try {
