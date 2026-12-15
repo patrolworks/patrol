@@ -17,24 +17,22 @@ export const GATE_IDS = [
 ] as const;
 export type GateId = (typeof GATE_IDS)[number];
 
-export type AnchorScore = "0" | "1" | "2" | "3" | "4";
-export type CategoryAnchors = Partial<Record<AnchorScore, string>>;
-
 export type RubricCategory = {
   id: string;
   weight: number;
   floor: number;
   question: string;
-  /** Optional per-category anchors for scores 0..4; the global scale lives in the scoring kernel. */
-  anchors?: CategoryAnchors;
 };
 
 export type Rubric = {
   schema: typeof RUBRIC_SCHEMA;
   stage: Phase;
   threshold: number;
+  /** Defaults to 0 when omitted from the document. */
   tie_margin?: number;
+  /** Defaults to null when omitted from the document. */
   max_bytes?: number | null;
+  /** Defaults to [] when omitted from the document. */
   required_sections?: string[];
   gates: GateId[];
   categories: RubricCategory[];

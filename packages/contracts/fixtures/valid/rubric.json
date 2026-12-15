@@ -11,11 +11,7 @@
       "id": "correctness",
       "weight": 4,
       "floor": 2,
-      "question": "Does the change do what the plan asks without breaking existing behaviour?",
-      "anchors": {
-        "0": "absent or wrong",
-        "4": "no finding at all, with concrete evidence"
-      }
+      "question": "Does the change do what the plan asks without breaking existing behaviour?"
     },
     {
       "id": "tests",

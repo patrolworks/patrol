@@ -205,8 +205,8 @@ describe("patrol.score.v1", () => {
     expect(() => parseScoreResult(rubric, digest, score(), "candidate-a")).not.toThrow();
   });
 
-  test("the total rounds half up at the first decimal, as documented", () => {
-    // weights 3 and 1, scores 3 and 0: exactly 56.25 — half up gives 56.3, half to even would give 56.2.
+  test("the total rounds half to even at the first decimal with exact integer arithmetic", () => {
+    // weights 3 and 1, scores 3 and 0: exactly 56.25 — the even floor wins, so the result is 56.2.
     const parsed = parseScoreResult(
       rubric,
       digest,
@@ -221,7 +221,26 @@ describe("patrol.score.v1", () => {
         ],
       }),
     );
-    expect(total(rubric, parsed)).toBe(56.3);
+    expect(total(rubric, parsed)).toBe(56.2);
+  });
+
+  test("an odd tenth tie rounds up: 18.75 becomes 18.8", () => {
+    // weights 3 and 1, scores 1 and 0: points 3, denominator 16, 1000*3/16 = 187.5 -> q=187 odd -> 188/10.
+    const parsed = parseScoreResult(
+      rubric,
+      digest,
+      score({
+        categories: {
+          clarity: { score: 1, evidence: "one requirement, no test named" },
+          scope: { score: 0, evidence: "absent" },
+        },
+        findings: [
+          { category: "clarity", severity: "major", summary: "no test", location: "spec.md:2" },
+          { category: "scope", severity: "major", summary: "absent", location: "spec.md:3" },
+        ],
+      }),
+    );
+    expect(total(rubric, parsed)).toBe(18.8);
   });
 
   test("a finding location must be a relative path inside the artifact", () => {

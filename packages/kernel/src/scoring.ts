@@ -94,8 +94,9 @@ function parseFinding(value: unknown, rubric: Rubric, index: number): Finding {
  * must carry `path:line`; a category scored 2 or below must have a finding in that category, and a category
  * scored 4 with a finding is lowered to 3, because 4 means "no finding at all".
  *
- * Rounding: the total is rounded half **up** at the first decimal (`Math.round`). The engine's earlier behaviour
- * rounded half to even; that difference only shows on exact `.x5` values and is decided here, once, with a test.
+ * Rounding: the total is rounded half to **even** at the first decimal using exact integer arithmetic
+ * (`num = 1000 * points`, `den = 4 * weights`, half-to-even on `q = floor(num/den)`), so exact `.x5` values such
+ * as `56.25` and `18.75` round to `56.2` and `18.8` deterministically.
  *
  * Digest: `rubricDigest` is the digest the caller owns — in the engine it will be the digest recorded with the
  * rubric receipt, not a value recomputed at validation time. The claimed digest must equal it; the rubric is not
@@ -166,14 +167,21 @@ export function parseScoreResult(
   };
 }
 
-/** `round(100 · Σ(weight · score) / (4 · Σweight), 1)`, the one formula every stage uses. */
+/** `round_half_even(100 · Σ(weight · score) / (4 · Σweight), 1)` using exact integer arithmetic. */
 export function total(rubric: Rubric, score: ScoreResult): number {
   const weights = totalWeight(rubric);
   const points = rubric.categories.reduce(
     (sum, category) => sum + category.weight * (score.categories[category.id]?.score ?? 0),
     0,
   );
-  return Math.round(((100 * points) / (4 * weights)) * 10) / 10;
+  const numerator = 1000 * points;
+  const denominator = 4 * weights;
+  let rounded = Math.floor(numerator / denominator);
+  const remainder = numerator % denominator;
+  if (2 * remainder > denominator || (2 * remainder === denominator && rounded % 2 === 1)) {
+    rounded += 1;
+  }
+  return rounded / 10;
 }
 
 export function categoryScore(score: ScoreResult, rubric: Rubric, id: string): number {

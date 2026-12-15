@@ -1,0 +1,21 @@
+{
+  "schema": "patrol.rubric.v1",
+  "stage": "Spec",
+  "threshold": 70,
+  "gates": ["required_sections"],
+  "categories": [
+    {
+      "id": "clarity",
+      "weight": 3,
+      "floor": 2,
+      "question": "Is every requirement checkable by a test?",
+      "anchors": { "4": "concrete evidence" }
+    },
+    {
+      "id": "scope",
+      "weight": 1,
+      "floor": 1,
+      "question": "Is the scope the smallest that solves the issue?"
+    }
+  ]
+}

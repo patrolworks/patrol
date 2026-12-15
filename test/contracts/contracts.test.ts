@@ -7,6 +7,7 @@ import {
   assertScoreResult,
   assertTaskEnvelope,
   ContractError,
+  GATE_IDS,
   type JsonSchema,
   SCHEMAS,
   type SchemaName,
@@ -67,6 +68,26 @@ describe("valid fixtures", () => {
     expect(validateRubric(value)).toEqual([]);
     expect(assertRubric(value).schema).toBe("patrol.rubric.v1");
   });
+
+  test("Rubric defaults (tie_margin, required_sections, max_bytes omitted)", () => {
+    const value = json("fixtures/valid/rubric-defaults.json");
+    expect(validateRubric(value)).toEqual([]);
+    expect(assertRubric(value).schema).toBe("patrol.rubric.v1");
+  });
+});
+
+test("the canonical gate set has nine ids in the documented order", () => {
+  expect([...GATE_IDS]).toEqual([
+    "contract_valid",
+    "required_sections",
+    "requirement_ids",
+    "max_size",
+    "requirements_covered",
+    "tasks_have_tests",
+    "patch_applies",
+    "required_checks_pass",
+    "no_tests_deleted",
+  ]);
 });
 
 describe("invalid fixtures are refused with the offending key", () => {
@@ -123,6 +144,12 @@ describe("invalid fixtures are refused with the offending key", () => {
       validate: validateRubric,
       assert: assertRubric,
       mention: "unexpected",
+    },
+    {
+      file: "rubric-anchors.json",
+      validate: validateRubric,
+      assert: assertRubric,
+      mention: "anchors",
     },
     {
       file: "rubric-duplicate-category.json",

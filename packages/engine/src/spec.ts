@@ -6,7 +6,6 @@ import { type Config, loadConfig, type WorkflowSpec } from "../../config/src/ind
 import {
   type TaskEnvelope,
   validateProducerResult,
-  validateRubric,
   validateTaskEnvelope,
 } from "../../contracts/src/index.ts";
 import {
@@ -179,13 +178,6 @@ function loadSpecRubric(
     throw new EngineError(
       "rubric",
       `rubric ${JSON.stringify(rubricConfigPath)}: invalid YAML: ${messageOf(error)}`,
-    );
-  }
-  const contractErrors = validateRubric(raw);
-  if (contractErrors.length > 0) {
-    throw new EngineError(
-      "rubric",
-      `rubric ${JSON.stringify(rubricConfigPath)}: ${contractErrors.join("; ")}`,
     );
   }
   let rubric: Rubric;
@@ -553,6 +545,11 @@ function runSpecWithStore(input: {
     if (produced.result.execution_id !== candidateExec.id || produced.result.stage !== "spec") {
       throw new EngineError("contract", "ProducerResult does not belong to this spec execution");
     }
+    const contractValid =
+      envelopeErrors.length === 0 &&
+      resultErrors.length === 0 &&
+      produced.result.execution_id === candidateExec.id &&
+      produced.result.stage === "spec";
 
     const artifactData = new TextEncoder().encode(produced.artifact);
     const artifact = wrapStore(() =>
@@ -612,7 +609,7 @@ function runSpecWithStore(input: {
       candidateId: slot,
       rawScore,
     });
-    const gates = runGates(setup.rubric, { text: produced.artifact });
+    const gates = runGates(setup.rubric, { text: produced.artifact, contractValid });
     const decision = decideSpec({
       rubric: setup.rubric,
       candidateId: slot,

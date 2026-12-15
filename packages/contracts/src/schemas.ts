@@ -211,7 +211,9 @@ export const rubricSchema: JsonSchema = {
     stage: { type: "string", enum: [...PHASES] },
     threshold: { type: "number", minimum: 0, maximum: 100 },
     tie_margin: { type: "number", minimum: 0, maximum: 20 },
-    max_bytes: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+    max_bytes: {
+      anyOf: [{ type: "integer", minimum: 1, maximum: 9007199254740991 }, { type: "null" }],
+    },
     required_sections: { type: "array", items: { type: "string", minLength: 1 } },
     gates: {
       type: "array",
@@ -229,11 +231,6 @@ export const rubricSchema: JsonSchema = {
           weight: { type: "integer", minimum: 1, maximum: 10 },
           floor: { type: "integer", minimum: 0, maximum: 4 },
           question: { type: "string", minLength: 10 },
-          anchors: {
-            type: "object",
-            propertyNames: { type: "string", pattern: "^[0-4]$" },
-            additionalProperties: { type: "string", minLength: 1 },
-          },
         },
       },
     },

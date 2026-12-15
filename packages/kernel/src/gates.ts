@@ -17,6 +17,12 @@ export interface ArtifactFacts {
   patchApplies?: boolean;
   /** CI state for the candidate, when the stage runs checks. */
   checks?: CheckState;
+  /** Engine fact: the producer result passed the contract checks. Missing is a failed gate. */
+  contractValid?: boolean;
+  /** Plan fact: the plan covers every requirement. Missing is a failed gate. */
+  requirementsCovered?: boolean;
+  /** Plan fact: every plan task names its proving test. Missing is a failed gate. */
+  tasksHaveTests?: boolean;
 }
 
 const REQUIREMENT = /^\s*(?:[-*]\s+)?(?:\*\*)?(R\d+)(?:\*\*)?\s*[:.)]/gm;
@@ -87,19 +93,51 @@ export function deletedTestsGate(text: string): GateResult {
   );
 }
 
+function factGate(
+  id: GateId,
+  fact: boolean | undefined,
+  missing: string,
+  failed: string,
+): GateResult {
+  if (fact === undefined) return gate(id, false, missing);
+  return gate(id, fact, fact ? "" : failed);
+}
+
 /**
  * Run the gates the rubric asks for, in the rubric's order. A gate whose facts are not available for this
- * artifact is refused rather than assumed to pass: a missing patch or a missing CI state cannot be silent.
+ * artifact is refused rather than assumed to pass: a missing contract, stage fact, patch or CI state cannot be
+ * silent.
  */
 export function runGates(rubric: Rubric, facts: ArtifactFacts): GateResult[] {
   return rubric.gates.map((id) => {
     switch (id) {
+      case "contract_valid":
+        return factGate(
+          "contract_valid",
+          facts.contractValid,
+          "the producer result was not validated",
+          "the producer result failed the contract",
+        );
       case "required_sections":
         return sectionsGate(facts.text, rubric.requiredSections);
       case "requirement_ids":
         return requirementsGate(facts.text);
       case "max_size":
         return maxSizeGate(facts.text, rubric.maxBytes);
+      case "requirements_covered":
+        return factGate(
+          "requirements_covered",
+          facts.requirementsCovered,
+          "the requirement coverage was not checked",
+          "the plan does not cover every requirement",
+        );
+      case "tasks_have_tests":
+        return factGate(
+          "tasks_have_tests",
+          facts.tasksHaveTests,
+          "the task tests were not checked",
+          "a task has no test",
+        );
       case "patch_applies":
         return facts.patchApplies === undefined
           ? gate("patch_applies", false, "the patch was not checked")
