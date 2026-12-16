@@ -17,10 +17,12 @@ part of this core corpus.
 | `contracts/fixtures/valid/` | Contract fixtures | 7 valid fixtures (rubric, rubric defaults, score-result variants, task envelope, producer result) |
 | `contracts/fixtures/invalid/` | Contract fixtures | 25 invalid fixtures preserving the archived valid/invalid classification |
 | `kernel/fixtures/` | YAML rubric fixtures | 7 rubric YAML files copied from archived `r1.5`, `r2.0a1` and `r2.2` fixture sets; they represent **6 distinct rubrics** (`r1.5-spec.rubric.yaml` and `r2.2-spec.rubric.yaml` are byte-identical) |
-| `kernel/vectors.json` | Golden vectors | 103 kernel vectors: rubric parse/normalize, scoring half-even, gates, rounds, commands/applyIntent, selection, workflow, problems, scheduler |
-| `canonical/vectors.json` | Canonical JSON/digest vectors | 11 vectors with the normalized rubric object's canonical JSON string and SHA-256 digest (key order, category order, sections case/whitespace/non-ASCII ordering, defaults, unicode, archived YAML rubrics) |
-| `events/vectors.jsonl` | JSONL event/parse vectors | 15 neutral event/parse lines with contiguous `seq`, event types and core error outcomes (no ANSI control data or secrets) |
-| `manifest.json` | Manifest | Source archive commit, required coverage/categories, reference proof record, per-file SHA-256 hashes, counts and provenance |
+| `kernel/vectors.json` | Golden vectors (R1.2, unchanged) | 103 original kernel vectors: rubric parse/normalize, scoring half-even, gates, rounds, commands/applyIntent, selection, workflow, problems, scheduler |
+| `supplement/kernel-vectors.json` | Golden vectors (R1.3.1 supplement) | 29 JS×Rust edge vectors: commands 10, gates 8, problems 6, rubric-parse 2, scoring 2, selection 1 |
+| `canonical/vectors.json` | Canonical JSON/digest vectors (R1.2, unchanged) | 11 original vectors with normalized rubric canonical JSON and SHA-256 digest |
+| `supplement/canonical-vectors.json` | Canonical JSON/digest vectors (R1.3.1 supplement) | 3 vectors for `70.0`/`5.0` number format, fractional threshold/tie_margin (`70.5`/`4.5`, `70.25`/`0.75`) |
+| `events/vectors.jsonl` | JSONL event/parse vectors (R1.2, unchanged) | 15 neutral event/parse lines with contiguous `seq`, event types and core error outcomes (no ANSI control data or secrets) |
+| `manifest.json` | Manifest | Source archive commit, final totals, required coverage/categories, supplement IDs, reference proof record, per-file SHA-256 hashes, counts and provenance |
 
 Every vector carries `id`, `category`, `input`, `expected`, `outcome` (`ok` or `error`) and a neutral `source`
 (`archive_commit` + relative repository path + optional case detail). IDs are globally unique across all files.
@@ -38,11 +40,104 @@ harness:
   `applyIntent` returns `{ok: false}` (aggregate vectors are `error` if any case is refused); or a blocked score has
   no total (`total()` throws).
 
-Coverage categories and minimums are fixed in both `crates/patrol-contracts/tests/conformance.rs` and
+Coverage categories and **exact final counts** are fixed in both `crates/patrol-contracts/tests/conformance.rs` and
 `scripts/conformance/reference-proof.mjs` (not only in `manifest.json`), and the mandatory half-even IDs
-(`kernel/scoring/half-even-56.25-to-56.2` → 56.2 and `kernel/scoring/half-even-18.75-to-18.8` → 18.8) are required:
-`rubric-parse`, `scoring`, `canonical-json`, `gates`, `rounds`, `commands`, `selection`, `workflow`, `problems`,
-`scheduler`, `events`.
+(`kernel/scoring/half-even-56.25-to-56.2` → 56.2 and `kernel/scoring/half-even-18.75-to-18.8` → 18.8) are required.
+
+## R1.3.1 JS×Rust supplement
+
+The supplement lives in `conformance/supplement/`; the R1.2 data files (`kernel/vectors.json`,
+`canonical/vectors.json`, `events/vectors.jsonl`, 32 fixtures, 4 schemas and 7 YAML files) are **byte-identical** to
+R1.2 (their SHA-256 hashes are pinned in the Rust harness and in the proof script). Supplement cases are derived
+from the frozen reference behavior:
+
+- **commands** (`10`): `parse`/`validate` trim and `trimEnd` behavior for U+FEFF (trimmed/whitespace) and U+0085
+  (not trimmed by JS `trim`/`trimEnd`, preserved inside arguments), CRLF/multibyte arguments, and UTF-8 byte limits
+  at the exact boundary and one byte over for discard reasons (`500` bytes: 250×`é` = 500 bytes vs 501 bytes) and
+  revise/fix/improve feedback (`16 KiB` = 16384 bytes: 8192×`é` vs 8193×`é` + ASCII 16385), including parse returning
+  `null` over the limit and exact validation messages.
+- **rubric-parse/scoring** (`2` + `2`): JSON number format `70.0`/`5.0` normalizing to `70`/`5` (same digest) and
+  fractional `threshold`/`tie_margin` (`70.5`/`4.5`) with weighted half-even total and threshold equality selection
+  (`68.8` total equals `68.8` threshold).
+- **canonical-json** (`3`): canonical bytes/digest for literal `70.0`/`5.0` (same bytes as `70`/`5`), `70.5`/`4.5`
+  and `70.25`/`0.75`; the Rust test-side canonicalizer formats JS numbers like the reference (`70.0` → `70`).
+- **gates** (`8`): heading/requirement/diff regex edge cases — U+FEFF vs U+0085 in heading/requirement whitespace,
+  four-hash/leading-space headings, multibyte headings, bold/list requirement IDs with numeric sort, old/new mode
+  deleted test diffs, and `test_x.py`/`x_test.go`/`.test.ts`/`.spec.jsx` deletion patterns.
+- **problems** (`6`): signature/classify with U+FEFF/U+0085, cut at **200 UTF-16 code units** for ASCII, BMP
+  multibyte (`é`×200 is 400 UTF-8 bytes) and astral pairs (`ab` + 99 complete emoji = 200 UTF-16 units), plus
+  classify prefixes with U+FEFF/U+0085.
+- **selection** (`1`): fractional threshold equality (`68.8`).
+
+### Signature cut 200 rule (documented JS×Rust deviation)
+
+The reference `signature` returns `text.slice(0, 200)`, which counts **UTF-16 code units**. A cut at unit 200 can
+land inside a surrogate pair, producing an isolated surrogate that a Rust `String` cannot represent. The agreed rule
+is: **supplement vectors are kept away from such midpoint cuts**; when a future Rust implementation meets a 200-unit
+boundary inside a surrogate pair, it cuts **before the pair** (199 units, still valid UTF-16/UTF-8). The astral vector
+`supplement/problems/signature-cut-200-astral-pair-boundary` ends at 2 ASCII units + 99 complete emoji pairs = 200
+units, and both the Rust harness and the proof reject any supplement signature vector containing a lone surrogate or
+a cut length other than 200 for cut vectors.
+
+### Final totals and supplement IDs (for R1.3.3/.4/.5 consumers)
+
+| Category | R1.2 old | R1.3.1 supplement | Final total |
+| --- | ---: | ---: | ---: |
+| `rubric-parse` | 7 | 2 | **9** |
+| `scoring` | 13 | 2 | **15** |
+| `canonical-json` | 11 | 3 | **14** |
+| `gates` | 11 | 8 | **19** |
+| `selection` | 19 | 1 | **20** |
+| `problems` | 4 | 6 | **10** |
+| `commands` | 11 | 10 | **21** |
+| `rounds` | 10 | 0 | **10** |
+| `scheduler` | 4 | 0 | **4** |
+| `workflow` | 24 | 0 | **24** |
+| `events` (JSONL) | 15 | 0 | **15** |
+| **All vectors** | **129** (103 kernel + 11 canonical + 15 events) | **32** (29 kernel + 3 canonical) | **161** (132 kernel + 14 canonical + 15 events) |
+
+Contracts: 4 schemas, 7 valid fixtures, 25 invalid fixtures, 7 rubric YAML files (6 distinct rubrics).
+
+Supplement IDs by consumer card:
+
+- **R1.3.3 (rubric-parse/scoring/canonical-json — 7 new):**
+  - `supplement/rubric-parse/threshold-70.0-and-tie-margin-5.0-format`
+  - `supplement/rubric-parse/threshold-70.5-and-tie-margin-4.5`
+  - `supplement/scoring/fractional-threshold-and-tie-margin`
+  - `supplement/scoring/threshold-70.0-and-tie-margin-5.0-format`
+  - `supplement/canonical/threshold-70.0-and-tie-margin-5.0-format`
+  - `supplement/canonical/threshold-70.5-and-tie-margin-4.5`
+  - `supplement/canonical/threshold-70.25-and-tie-margin-0.75`
+- **R1.3.4 (gates/selection/problems — 15 new; events remain 15 old):**
+  - `supplement/gates/heading-feFF-whitespace`
+  - `supplement/gates/heading-nel-not-whitespace`
+  - `supplement/gates/heading-depth-and-leading-space`
+  - `supplement/gates/heading-multibyte-case`
+  - `supplement/gates/requirement-ids-feFF-and-bold`
+  - `supplement/gates/requirement-ids-nel-not-whitespace`
+  - `supplement/gates/deleted-tests-old-new-mode`
+  - `supplement/gates/deleted-tests-path-patterns`
+  - `supplement/selection/fractional-threshold-equality`
+  - `supplement/problems/signature-feFF-and-nel-whitespace`
+  - `supplement/problems/signature-feFF-nel-internal-text`
+  - `supplement/problems/signature-cut-200-ascii`
+  - `supplement/problems/signature-cut-200-bmp-multibyte`
+  - `supplement/problems/signature-cut-200-astral-pair-boundary`
+  - `supplement/problems/classify-feFF-nel-boundaries`
+- **R1.3.5 (commands — 10 new; rounds/scheduler/workflow/events remain old):**
+  - `supplement/commands/parse-trim-feFF-trailing-space-and-tabs`
+  - `supplement/commands/parse-nel-not-trimmed`
+  - `supplement/commands/parse-nel-preserved-inside-argument`
+  - `supplement/commands/parse-trim-multibyte-and-crlf`
+  - `supplement/commands/validate-discard-utf8-500-ok`
+  - `supplement/commands/validate-discard-utf8-500-over`
+  - `supplement/commands/validate-feedback-16k-utf8-ok`
+  - `supplement/commands/validate-feedback-16k-utf8-over`
+  - `supplement/commands/parse-feedback-16k-utf8-ok`
+  - `supplement/commands/parse-feedback-16k-utf8-over`
+
+`manifest.json` publishes the same totals and `supplement_ids` list; the Rust harness and proof require the exact
+list and final counts.
 
 ## Harness
 
@@ -56,7 +151,11 @@ manifest and corpus and fails closed on:
 - missing required category, category count below the fixed minimum/required IDs, or a weakened manifest requirement;
 - `outcome` contradicting the vector result semantics;
 - `source.path` missing from the verified `reference_sources` inventory, or a referenced fixture file missing;
-- canonical JSON/digest mismatch (key order, whitespace, normalization or SHA-256 digest);
+- canonical JSON/digest mismatch (key order, whitespace, normalization or SHA-256 digest, including JS number
+  formatting `70.0`→`70` and fractional `threshold`/`tie_margin`);
+- final category counts, mandatory half-even IDs, exact supplement ID list or manifest totals drifting;
+- old R1.2 data files changing (pinned SHA-256 regression check for kernel/canonical/events vectors);
+- supplement signature cut rule violated (wrong cut length or split surrogate pair);
 - fixture/schema classification or shape drift.
 
 The corpus is deterministic and offline; no network or paid model calls run in CI.
@@ -74,16 +173,17 @@ git archive 58e56cc5 | tar -x -C "$PATROL_REFERENCE_DIR"
 PATROL_REFERENCE_DIR="$PATROL_REFERENCE_DIR" bun scripts/conformance/reference-proof.mjs
 ```
 
-Recorded result:
+Recorded result after the R1.3.1 supplement:
 
 ```text
-reference-proof: ok (1217 checks; 103 kernel vectors, 11 canonical vectors, 15 event lines; archive 58e56cc, bun 1.4.0)
+reference-proof: ok (1455 checks; 132 kernel vectors (103 old + 29 supplement), 14 canonical vectors (11 old + 3 supplement), 15 event lines; archive 58e56cc, bun 1.4.0)
 ```
 
 The proof script also confirms that copied fixtures, schemas and YAML rubric data are byte-identical to the frozen
 archive, that all valid fixtures are accepted and all invalid fixtures refused by the archived contract validators,
 that `schema` files match the archived `SCHEMAS` source of truth, that every `source.path` and manifest
 `reference_sources` entry exists in the archive (file sources also match their recorded SHA-256), and that each
-vector/event `outcome` is derived from the reference result and matches. The proof script is verification tooling
-only; it imports the archived reference from `PATROL_REFERENCE_DIR` and does not contain or activate old TypeScript
-code.
+vector/event `outcome` is derived from the reference result and matches. For R1.3.1 the proof also recomputes every
+supplement vector (including canonical fraction/format cases and the signature cut rule), verifies old data file
+hashes, exact final counts and the supplement ID list. The proof script is verification tooling only; it imports the
+archived reference from `PATROL_REFERENCE_DIR` and does not contain or activate old TypeScript code.

@@ -37,25 +37,83 @@ const eventLines = readFileSync(join(repoRoot, "conformance/events/vectors.jsonl
   .trim()
   .split("\n")
   .map((line) => JSON.parse(line));
+const supplementKernel = JSON.parse(
+  readFileSync(join(repoRoot, "conformance/supplement/kernel-vectors.json"), "utf8"),
+);
+const supplementCanonical = JSON.parse(
+  readFileSync(join(repoRoot, "conformance/supplement/canonical-vectors.json"), "utf8"),
+);
 
-// Fixed coverage contract: a tampered manifest cannot relax these requirements.
-const REQUIRED_CATEGORIES = {
-  "rubric-parse": 3,
-  scoring: 5,
-  "canonical-json": 6,
-  gates: 4,
-  rounds: 4,
-  commands: 5,
-  selection: 5,
-  workflow: 6,
-  problems: 4,
-  scheduler: 2,
-  events: 8,
+// Fixed final coverage contract and supplement ids: a tampered manifest cannot relax these.
+const FINAL_CATEGORY_COUNTS = {
+  "rubric-parse": 9,
+  "scoring": 15,
+  "canonical-json": 14,
+  "gates": 19,
+  "rounds": 10,
+  "commands": 21,
+  "selection": 20,
+  "workflow": 24,
+  "problems": 10,
+  "scheduler": 4,
+  "events": 15
 };
 const REQUIRED_HALF_EVEN = {
   "kernel/scoring/half-even-56.25-to-56.2": 56.2,
   "kernel/scoring/half-even-18.75-to-18.8": 18.8,
 };
+const REQUIRED_SUPPLEMENT_IDS = [
+  "supplement/commands/parse-trim-feFF-trailing-space-and-tabs",
+  "supplement/commands/parse-nel-not-trimmed",
+  "supplement/commands/parse-nel-preserved-inside-argument",
+  "supplement/commands/parse-trim-multibyte-and-crlf",
+  "supplement/commands/validate-discard-utf8-500-ok",
+  "supplement/commands/validate-discard-utf8-500-over",
+  "supplement/commands/validate-feedback-16k-utf8-ok",
+  "supplement/commands/validate-feedback-16k-utf8-over",
+  "supplement/commands/parse-feedback-16k-utf8-ok",
+  "supplement/commands/parse-feedback-16k-utf8-over",
+  "supplement/rubric-parse/threshold-70.0-and-tie-margin-5.0-format",
+  "supplement/rubric-parse/threshold-70.5-and-tie-margin-4.5",
+  "supplement/scoring/fractional-threshold-and-tie-margin",
+  "supplement/scoring/threshold-70.0-and-tie-margin-5.0-format",
+  "supplement/selection/fractional-threshold-equality",
+  "supplement/gates/heading-feFF-whitespace",
+  "supplement/gates/heading-nel-not-whitespace",
+  "supplement/gates/heading-depth-and-leading-space",
+  "supplement/gates/heading-multibyte-case",
+  "supplement/gates/requirement-ids-feFF-and-bold",
+  "supplement/gates/requirement-ids-nel-not-whitespace",
+  "supplement/gates/deleted-tests-old-new-mode",
+  "supplement/gates/deleted-tests-path-patterns",
+  "supplement/problems/signature-feFF-and-nel-whitespace",
+  "supplement/problems/signature-feFF-nel-internal-text",
+  "supplement/problems/signature-cut-200-ascii",
+  "supplement/problems/signature-cut-200-bmp-multibyte",
+  "supplement/problems/signature-cut-200-astral-pair-boundary",
+  "supplement/problems/classify-feFF-nel-boundaries",
+  "supplement/canonical/threshold-70.0-and-tie-margin-5.0-format",
+  "supplement/canonical/threshold-70.5-and-tie-margin-4.5",
+  "supplement/canonical/threshold-70.25-and-tie-margin-0.75"
+];
+const OLD_DATA_FILE_SHA256 = {
+  "kernel/vectors.json": "ed3e49ca749d8d275e18b1430049aadfefd409d15a41f81636078676b4a62b2f",
+  "canonical/vectors.json": "8292a783de9b73f870054bbd5d67cce65a248afa2da7ae9c9322bdbd91c3aa04",
+  "events/vectors.jsonl": "24bc2f99160065c3912a46a5042cd6f992231ccba7a88dd63461a2f66e46e0df"
+};
+function hasLoneSurrogate(text) {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
 
 let checked = 0;
 const failures = [];
@@ -103,24 +161,91 @@ const errorInfo = (fn) => {
   }
 };
 
-// 0. Fixed category coverage and mandatory half-even ids, independent of manifest edits.
+// 0. Fixed final category coverage, supplement ids and mandatory half-even ids, independent of manifest edits.
+const allKernel = [...kernel, ...supplementKernel];
+const allCanonical = [...canonical, ...supplementCanonical];
 const counts = {};
-for (const vector of [...kernel, ...canonical, ...eventLines]) {
+for (const vector of [...allKernel, ...allCanonical, ...eventLines]) {
   counts[vector.category] = (counts[vector.category] ?? 0) + 1;
 }
-for (const [category, minimum] of Object.entries(REQUIRED_CATEGORIES)) {
-  check(
-    (counts[category] ?? 0) >= minimum,
-    `coverage: category ${category} has ${counts[category] ?? 0} vectors, expected at least ${minimum}`,
+for (const [category, expected] of Object.entries(FINAL_CATEGORY_COUNTS)) {
+  expectEqual(counts[category] ?? 0, expected, `coverage: category ${category} count`);
+  expectEqual(
+    manifest.required_categories?.[category],
+    expected,
+    `coverage: manifest required_categories.${category}`,
   );
 }
+expectEqual(
+  Object.keys(counts).sort(),
+  Object.keys(FINAL_CATEGORY_COUNTS).sort(),
+  "coverage: unknown category",
+);
 for (const [id, expectedTotal] of Object.entries(REQUIRED_HALF_EVEN)) {
-  const found = kernel.find((vector) => vector.id === id);
+  const found = allKernel.find((vector) => vector.id === id);
   check(Boolean(found), `coverage: mandatory half-even vector missing: ${id}`);
   if (found) {
     check(found.category === "scoring", `coverage: ${id} must stay in category scoring`);
     expectEqual(found.expected?.total, expectedTotal, `coverage: ${id} total`);
   }
+}
+const supplementVectors = [...supplementKernel, ...supplementCanonical];
+expectEqual(
+  supplementVectors.map((vector) => vector.id).sort(),
+  [...REQUIRED_SUPPLEMENT_IDS].sort(),
+  "coverage: supplement ids",
+);
+expectEqual(
+  [...(manifest.supplement_ids ?? [])].sort(),
+  [...REQUIRED_SUPPLEMENT_IDS].sort(),
+  "coverage: manifest supplement_ids",
+);
+for (const [category, expected] of Object.entries(manifest.supplement?.counts_by_category ?? {})) {
+  expectEqual(
+    supplementVectors.filter((vector) => vector.category === category).length,
+    expected,
+    `coverage: supplement count ${category}`,
+  );
+}
+expectEqual(
+  Object.keys(manifest.supplement?.counts_by_category ?? {}).length,
+  new Set(supplementVectors.map((vector) => vector.category)).size,
+  "coverage: supplement category count",
+);
+expectEqual(manifest.totals?.kernel_vectors?.total, allKernel.length, "totals: kernel vectors");
+expectEqual(manifest.totals?.canonical_vectors, allCanonical.length, "totals: canonical vectors");
+expectEqual(manifest.totals?.event_vectors, eventLines.length, "totals: events");
+expectEqual(
+  manifest.totals?.all_vectors,
+  allKernel.length + allCanonical.length + eventLines.length,
+  "totals: all vectors",
+);
+expectEqual(
+  manifest.totals?.supplement_vectors,
+  supplementVectors.length,
+  "totals: supplement vectors",
+);
+const EXPECTED_FILE_COUNTS = {
+  "contracts-schemas": 4,
+  "contracts-fixtures-valid": 7,
+  "contracts-fixtures-invalid": 25,
+  "rubric-fixtures": 7,
+  "supplement-kernel-vectors": 1,
+  "supplement-canonical-vectors": 1,
+};
+for (const [category, expected] of Object.entries(EXPECTED_FILE_COUNTS)) {
+  expectEqual(
+    manifest.expected_file_counts?.[category],
+    expected,
+    `coverage: manifest expected_file_counts.${category}`,
+  );
+}
+for (const [rel, expectedHash] of Object.entries(OLD_DATA_FILE_SHA256)) {
+  expectEqual(
+    sha256(readFileSync(join(repoRoot, "conformance", rel))),
+    expectedHash,
+    `old data file byte-identical ${rel}`,
+  );
 }
 
 // 1. Archive provenance: manifest source inventory and copied data files are verified against the archive.
@@ -231,7 +356,7 @@ for (const file of readdirSync(join(repoRoot, "conformance/kernel/fixtures")).so
 
 // 4. Kernel vectors.
 const baseHead = "a".repeat(40);
-for (const vector of kernel) {
+for (const vector of allKernel) {
   const label = vector.id;
   const input = vector.input;
   const expected = vector.expected;
@@ -252,6 +377,7 @@ for (const vector of kernel) {
         totalWeight: totalWeight(rubric),
         categoryIds: rubric.categories.map((c) => c.id),
         scopeWeight: categoryById(rubric, "scope").weight,
+        threshold: rubric.threshold,
         digest: rubricSha256(rubric),
       };
       const compared = { ...expected };
@@ -315,6 +441,8 @@ for (const vector of kernel) {
       } else {
         const wire = scoreWire(parsed);
         const actual = { total: total(rubric, parsed), adjusted: parsed.adjusted };
+        if ("threshold" in expected) actual.threshold = rubric.threshold;
+        if ("tieMargin" in expected) actual.tieMargin = rubric.tieMargin;
         if ("clarityScore" in expected) actual.clarityScore = parsed.categories.clarity.score;
         if ("wireClarityScore" in expected) actual.wireClarityScore = wire.categories.clarity.score;
         if ("wireHasAdjusted" in expected) actual.wireHasAdjusted = Object.hasOwn(wire, "adjusted");
@@ -522,13 +650,26 @@ for (const vector of kernel) {
   } else if (vector.category === "problems") {
     let actual;
     switch (input.op) {
-      case "signature":
+      case "signature": {
+        const a = problems.signature(input.summaries[0]);
+        const b = problems.signature(input.summaries[1]);
+        if (label.startsWith("supplement/problems/signature-")) {
+          check(
+            !hasLoneSurrogate(a) && !hasLoneSurrogate(b),
+            `${label}: signature must not cut inside a surrogate pair`,
+          );
+        }
+        if (label.startsWith("supplement/problems/signature-cut-200")) {
+          expectEqual(a.length, 200, `${label}: signature cut a length`);
+          expectEqual(b.length, 200, `${label}: signature cut b length`);
+        }
         actual = {
-          a: problems.signature(input.summaries[0]),
-          b: problems.signature(input.summaries[1]),
-          equal: problems.signature(input.summaries[0]) === problems.signature(input.summaries[1]),
+          a,
+          b,
+          equal: a === b,
         };
         break;
+      }
       case "classify-many":
         actual = { kinds: input.reasons.map((reason) => problems.classify(reason)) };
         break;
@@ -567,7 +708,7 @@ for (const vector of kernel) {
 }
 
 // 5. Canonical JSON / digest vectors.
-for (const vector of canonical) {
+for (const vector of allCanonical) {
   checkSource(vector.source, vector.id);
   const rubric = parseRubric(vector.input);
   const normalized = {
@@ -653,8 +794,12 @@ for (const [index, event] of eventLines.entries()) {
 const versions = {
   bun: Bun.version,
   archive: archiveCommit,
-  vectors: kernel.length,
-  canonical: canonical.length,
+  vectors: allKernel.length,
+  old_vectors: kernel.length,
+  supplement_kernel: supplementKernel.length,
+  canonical: allCanonical.length,
+  old_canonical: canonical.length,
+  supplement_canonical: supplementCanonical.length,
   events: eventLines.length,
 };
 if (failures.length > 0) {
@@ -663,5 +808,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(
-  `reference-proof: ok (${checked} checks; ${kernel.length} kernel vectors, ${canonical.length} canonical vectors, ${eventLines.length} event lines; archive ${archiveCommit.slice(0, 7)}, bun ${Bun.version})`,
+  `reference-proof: ok (${checked} checks; ${allKernel.length} kernel vectors (${kernel.length} old + ${supplementKernel.length} supplement), ${allCanonical.length} canonical vectors (${canonical.length} old + ${supplementCanonical.length} supplement), ${eventLines.length} event lines; archive ${archiveCommit.slice(0, 7)}, bun ${Bun.version})`,
 );

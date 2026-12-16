@@ -9,23 +9,25 @@
     "note": "Golden vectors and digests reflect the frozen reference behavior and fixtures, not the new Rust implementation."
   },
   "required_categories": {
-    "rubric-parse": 3,
-    "scoring": 5,
-    "canonical-json": 6,
-    "gates": 4,
-    "rounds": 4,
-    "commands": 5,
-    "selection": 5,
-    "workflow": 6,
-    "problems": 4,
-    "scheduler": 2,
-    "events": 8
+    "canonical-json": 14,
+    "commands": 21,
+    "events": 15,
+    "gates": 19,
+    "problems": 10,
+    "rounds": 10,
+    "rubric-parse": 9,
+    "scheduler": 4,
+    "scoring": 15,
+    "selection": 20,
+    "workflow": 24
   },
   "expected_file_counts": {
     "contracts-schemas": 4,
     "contracts-fixtures-valid": 7,
     "contracts-fixtures-invalid": 25,
-    "rubric-fixtures": 7
+    "rubric-fixtures": 7,
+    "supplement-kernel-vectors": 1,
+    "supplement-canonical-vectors": 1
   },
   "proof": {
     "verified": true,
@@ -39,8 +41,8 @@
       "PATROL_REFERENCE_DIR=\"$PATROL_REFERENCE_DIR\" bun scripts/conformance/reference-proof.mjs"
     ],
     "results": [
-      "reference-proof: ok (1217 checks; 103 kernel vectors, 11 canonical vectors, 15 event lines; archive 58e56cc, bun 1.4.0)",
-      "all kernel (103), canonical JSON/digest (11) and JSONL event/parse (15) vectors recomputed from the archived reference and matched, including derived outcome for every vector/event; fixture content and source/reference path existence and hashes validated"
+      "reference-proof: ok (1455 checks; 132 kernel vectors (103 old + 29 supplement), 14 canonical vectors (11 old + 3 supplement), 15 event lines; archive 58e56cc, bun 1.4.0)",
+      "all old R1.2 data files remain byte-identical (pinned SHA-256) and all 103 old kernel, 11 old canonical and 15 event vectors were recomputed unchanged; all 29 supplement kernel vectors and 3 supplement canonical vectors recomputed from the archived reference and matched, including derived outcome, JS number format/fractions, UTF-16 signature cut rule, fixture content and source/reference path existence and hashes validated"
     ]
   },
   "files": [
@@ -641,6 +643,39 @@
         "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
         "path": "test/kernel"
       }
+    },
+    {
+      "path": "supplement/kernel-vectors.json",
+      "kind": "vectors",
+      "category": "supplement-kernel-vectors",
+      "count": 29,
+      "categories": {
+        "commands": 10,
+        "gates": 8,
+        "problems": 6,
+        "rubric-parse": 2,
+        "scoring": 2,
+        "selection": 1
+      },
+      "sha256": "c341ff78dfda25f23eb9700586e6e15be7d1efcdb7f034b0a4be678d8e4d727e",
+      "source": {
+        "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+        "path": "test/kernel"
+      }
+    },
+    {
+      "path": "supplement/canonical-vectors.json",
+      "kind": "vectors",
+      "category": "supplement-canonical-vectors",
+      "count": 3,
+      "categories": {
+        "canonical-json": 3
+      },
+      "sha256": "c5bce13c30d309ae2efae020c551d26a6400d898f49092c2ee227454e83f7386",
+      "source": {
+        "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+        "path": "packages/kernel/src/rubrics.ts"
+      }
     }
   ],
   "reference_sources": [
@@ -825,9 +860,34 @@
       "sha256": "6cd309b50bc89b4499a8731ce1a824d6f7fda6264a14f833a054cf1d91167a64"
     },
     {
+      "path": "packages/kernel/src/commands.ts",
+      "kind": "file",
+      "sha256": "d8d9fc2cfd2008a311390e7f62659c4aee8d0703000546f204bdfad96037c5b8"
+    },
+    {
+      "path": "packages/kernel/src/gates.ts",
+      "kind": "file",
+      "sha256": "a1ddba4e7e445af3f60be7eaa3b454c9c7b1044c449c9429873c715cd5136945"
+    },
+    {
+      "path": "packages/kernel/src/problems.ts",
+      "kind": "file",
+      "sha256": "010fa76c98e30703a9f7219a0bfca23fa6174de66541b2efee76d9d26e19c045"
+    },
+    {
       "path": "packages/kernel/src/rubrics.ts",
       "kind": "file",
       "sha256": "f7fc94923295e82682119e20a70f8ad6874581415048bb3a16275a3205703fdb"
+    },
+    {
+      "path": "packages/kernel/src/scoring.ts",
+      "kind": "file",
+      "sha256": "b9d6568199e531023dfd205e15080eb21e4e4ffa78b0310dd4a6834a12f3831e"
+    },
+    {
+      "path": "packages/kernel/src/selection.ts",
+      "kind": "file",
+      "sha256": "59c2cf6facbefd5489922df546b173a9cea2f9a6ecc3b77085b2fb08c2b97566"
     },
     {
       "path": "test/fixtures/r1.5/blocked.rubric.yaml",
@@ -911,6 +971,89 @@
   ],
   "notes": [
     "kernel/fixtures has 7 YAML files representing 6 distinct rubrics: r1.5-spec.rubric.yaml and r2.2-spec.rubric.yaml are byte-identical.",
-    "outcome: ok for a normal reference result (including Block/RecordViolation workflow decisions, gate failures and ineligible selections); error for a thrown RubricError/ScoreError/SelectionError, a null command parse, a non-null validate error string, a refused applyIntent (ok=false) or a blocked score total error."
+    "outcome: ok for a normal reference result (including Block/RecordViolation workflow decisions, gate failures and ineligible selections); error for a thrown RubricError/ScoreError/SelectionError, a null command parse, a non-null validate error string, a refused applyIntent (ok=false) or a blocked score total error.",
+    "R1.3.1 supplement: existing R1.2 data files (kernel/vectors.json, canonical/vectors.json, events/vectors.jsonl, 32 fixtures, 4 schemas, 7 YAML) are byte-identical to the frozen R1.2 corpus; new edge vectors live only in supplement/kernel-vectors.json and supplement/canonical-vectors.json.",
+    "signature cut 200 rule: reference JS slice(0,200) counts UTF-16 code units; vectors are kept away from cuts inside a surrogate pair. Rust cuts before the pair when a 200-unit boundary would split one (documented deviation; no supplement vector triggers it)."
+  ],
+  "totals": {
+    "contracts": {
+      "schemas": 4,
+      "valid_fixtures": 7,
+      "invalid_fixtures": 25
+    },
+    "rubric_fixtures": {
+      "files": 7,
+      "distinct_rubrics": 6
+    },
+    "kernel_vectors": {
+      "total": 132,
+      "by_category": {
+        "commands": 21,
+        "gates": 19,
+        "problems": 10,
+        "rounds": 10,
+        "rubric-parse": 9,
+        "scheduler": 4,
+        "scoring": 15,
+        "selection": 20,
+        "workflow": 24
+      }
+    },
+    "canonical_vectors": 14,
+    "event_vectors": 15,
+    "all_vectors": 161,
+    "supplement_vectors": 32
+  },
+  "supplement": {
+    "files": [
+      "supplement/kernel-vectors.json",
+      "supplement/canonical-vectors.json"
+    ],
+    "total": 32,
+    "counts_by_category": {
+      "canonical-json": 3,
+      "commands": 10,
+      "gates": 8,
+      "problems": 6,
+      "rubric-parse": 2,
+      "scoring": 2,
+      "selection": 1
+    },
+    "kernel_total": 29,
+    "canonical_total": 3
+  },
+  "supplement_ids": [
+    "supplement/commands/parse-trim-feFF-trailing-space-and-tabs",
+    "supplement/commands/parse-nel-not-trimmed",
+    "supplement/commands/parse-nel-preserved-inside-argument",
+    "supplement/commands/parse-trim-multibyte-and-crlf",
+    "supplement/commands/validate-discard-utf8-500-ok",
+    "supplement/commands/validate-discard-utf8-500-over",
+    "supplement/commands/validate-feedback-16k-utf8-ok",
+    "supplement/commands/validate-feedback-16k-utf8-over",
+    "supplement/commands/parse-feedback-16k-utf8-ok",
+    "supplement/commands/parse-feedback-16k-utf8-over",
+    "supplement/rubric-parse/threshold-70.0-and-tie-margin-5.0-format",
+    "supplement/rubric-parse/threshold-70.5-and-tie-margin-4.5",
+    "supplement/scoring/fractional-threshold-and-tie-margin",
+    "supplement/scoring/threshold-70.0-and-tie-margin-5.0-format",
+    "supplement/selection/fractional-threshold-equality",
+    "supplement/gates/heading-feFF-whitespace",
+    "supplement/gates/heading-nel-not-whitespace",
+    "supplement/gates/heading-depth-and-leading-space",
+    "supplement/gates/heading-multibyte-case",
+    "supplement/gates/requirement-ids-feFF-and-bold",
+    "supplement/gates/requirement-ids-nel-not-whitespace",
+    "supplement/gates/deleted-tests-old-new-mode",
+    "supplement/gates/deleted-tests-path-patterns",
+    "supplement/problems/signature-feFF-and-nel-whitespace",
+    "supplement/problems/signature-feFF-nel-internal-text",
+    "supplement/problems/signature-cut-200-ascii",
+    "supplement/problems/signature-cut-200-bmp-multibyte",
+    "supplement/problems/signature-cut-200-astral-pair-boundary",
+    "supplement/problems/classify-feFF-nel-boundaries",
+    "supplement/canonical/threshold-70.0-and-tie-margin-5.0-format",
+    "supplement/canonical/threshold-70.5-and-tie-margin-4.5",
+    "supplement/canonical/threshold-70.25-and-tie-margin-0.75"
   ]
 }
