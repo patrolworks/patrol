@@ -85,8 +85,14 @@ export function classify(reason: string): ProblemKind {
   }
   if (reason.startsWith("contract")) return "contract";
   if (reason.startsWith("checkout")) return "checkout";
-  // A blocked step is a decision the workflow waits on, never infrastructure that failed.
-  if (reason.startsWith("producer blocked") || /\bblocked\b/.test(reason.toLowerCase())) {
+  // A blocked step is a decision the workflow waits on, never infrastructure that failed. Only the explicit
+  // blocked prefixes count: an infra/other reason that happens to mention "blocked" stays in its own kind.
+  const lowered = reason.trimStart().toLowerCase();
+  if (
+    lowered.startsWith("producer blocked") ||
+    lowered.startsWith("blocked:") ||
+    lowered === "blocked"
+  ) {
     return "blocked";
   }
   if (reason.toLowerCase().includes("no eligible") || reason.toLowerCase().includes("ineligible"))

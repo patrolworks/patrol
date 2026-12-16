@@ -556,11 +556,24 @@ categories:
       expect(view?.executions.some((entry) => entry.status === "running")).toBe(false);
       const reviewerExec = view?.executions.find((entry) => entry.slot === "reviewer");
       expect(reviewerExec?.status).toBe("failed");
-      expect(reviewerExec?.reason).toContain("review transport exploded");
+      expect(reviewerExec?.reason).toBe("infra: reviewer failed");
+      expect(JSON.stringify(result)).not.toContain("review transport exploded");
       expect(view?.selections).toHaveLength(1);
       expect(view?.selections[0]?.winnerExecution).toBeNull();
-      expect(view?.selections[0]?.reason).toContain("review failed:");
+      expect(view?.selections[0]?.reason).toContain("review failed: infra: reviewer failed");
       expect(view?.scores).toEqual([]);
+      const store = openStore(join(state.dir, "patrol.db"));
+      try {
+        const problems = store.problemsForCard("C-REVIEW-THROW");
+        expect(problems).toHaveLength(1);
+        expect(problems[0]).toMatchObject({
+          executionId: reviewerExec?.id,
+          kind: "infra",
+          summary: "infra: reviewer failed",
+        });
+      } finally {
+        store.close();
+      }
     } finally {
       state.cleanup();
     }
@@ -607,10 +620,27 @@ categories:
       expect(result.card.stage).toBe("spec-review");
       expect(result.view.selections).toHaveLength(1);
       expect(result.view.selections[0]?.winnerExecution).toBeNull();
-      expect(result.view.selections[0]?.reason).toContain("candidate");
+      expect(result.view.selections[0]?.reason).toBe(
+        "blocked: review failed: contract: reviewer score is invalid",
+      );
+      expect(JSON.stringify(result)).not.toContain("candidate-b");
       const view = readCardView(stateDbPath(state.dir), "C-DIVERGE");
       expect(view?.executions.some((entry) => entry.status === "running")).toBe(false);
-      expect(view?.executions.find((entry) => entry.slot === "reviewer")?.status).toBe("failed");
+      const reviewerExec = view?.executions.find((entry) => entry.slot === "reviewer");
+      expect(reviewerExec?.status).toBe("failed");
+      expect(reviewerExec?.reason).toBe("contract: reviewer score is invalid");
+      const store = openStore(join(state.dir, "patrol.db"));
+      try {
+        const problems = store.problemsForCard("C-DIVERGE");
+        expect(problems).toHaveLength(1);
+        expect(problems[0]).toMatchObject({
+          executionId: reviewerExec?.id,
+          kind: "contract",
+          summary: "contract: reviewer score is invalid",
+        });
+      } finally {
+        store.close();
+      }
     } finally {
       state.cleanup();
     }
@@ -1317,6 +1347,313 @@ categories:
     }
   });
 
+  describe("failure reasons, canaries and blocked validation (R2.4a1)", () => {
+    const secret = ["ghp", "PROBE", "0123456789abcdef"].join("_");
+    const secretPath = `${LEAK_HOME}/private/spec.md`;
+
+    test("a producer dependency EngineError is infra with fixed reason/problem and never leaks text", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "C-PROD-ERR",
+          repo: "acme/web",
+          title: "Producer dep error",
+        });
+        const raw = `provider failed ${secret} at ${secretPath}`;
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "C-PROD-ERR",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            produce: () => {
+              throw new EngineError("harness", raw);
+            },
+          },
+        });
+        expect(result.card.state).toBe("blocked");
+        expect(result.card.stage).toBe("spec");
+        const execution = result.view.executions.find((entry) => entry.slot === "A");
+        expect(execution?.status).toBe("failed");
+        expect(execution?.reason).toBe("infra: A failed");
+        expect(result.view.executions.some((entry) => entry.status === "running")).toBe(false);
+        expect(result.view.artifacts).toEqual([]);
+        expect(result.view.receipts).toEqual([]);
+        expect(result.view.selections).toEqual([]);
+        const serialized = JSON.stringify(result);
+        expect(serialized).not.toContain(raw);
+        expect(serialized).not.toContain(secret);
+        expect(serialized).not.toContain(LEAK_HOME);
+        const store = openStore(join(state.dir, "patrol.db"));
+        try {
+          const problems = store.problemsForCard("C-PROD-ERR");
+          expect(problems).toHaveLength(1);
+          expect(problems[0]).toMatchObject({
+            executionId: execution?.id,
+            kind: "infra",
+            signature: "dispatch/infra/A",
+            summary: "infra: A failed",
+          });
+          expect(JSON.stringify(problems)).not.toContain(secret);
+          expect(JSON.stringify(problems)).not.toContain(LEAK_HOME);
+        } finally {
+          store.close();
+        }
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a reviewer quota Error is fixed quota/problem without exposing token/path in any result", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "C-REV-QUOTA",
+          repo: "acme/web",
+          title: "Reviewer quota",
+        });
+        const raw = `quota: 429 provider token ${secret} at ${secretPath}`;
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "C-REV-QUOTA",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            review: () => {
+              throw new Error(raw);
+            },
+          },
+        });
+        expect(result.card.state).toBe("blocked");
+        expect(result.card.stage).toBe("spec-review");
+        const reviewerExec = result.view.executions.find((entry) => entry.slot === "reviewer");
+        expect(reviewerExec?.status).toBe("failed");
+        expect(reviewerExec?.reason).toBe("quota: harness http held");
+        expect(result.view.executions.some((entry) => entry.status === "running")).toBe(false);
+        expect(result.view.scores).toEqual([]);
+        expect(result.view.selections).toHaveLength(1);
+        expect(result.view.selections[0]?.winnerExecution).toBeNull();
+        expect(result.view.selections[0]?.reason).toBe(
+          "blocked: review failed: quota: harness http held",
+        );
+        const serialized = JSON.stringify(result);
+        expect(serialized).not.toContain(raw);
+        expect(serialized).not.toContain(secret);
+        expect(serialized).not.toContain(LEAK_HOME);
+        expect(serialized).not.toContain("429 provider");
+        const store = openStore(join(state.dir, "patrol.db"));
+        try {
+          const problems = store.problemsForCard("C-REV-QUOTA");
+          expect(problems).toHaveLength(1);
+          expect(problems[0]).toMatchObject({
+            executionId: reviewerExec?.id,
+            kind: "quota",
+            summary: "quota: harness http held",
+          });
+          expect(JSON.stringify(problems)).not.toContain(secret);
+          expect(JSON.stringify(problems)).not.toContain(LEAK_HOME);
+          expect(JSON.stringify(problems)).not.toContain("429 provider");
+        } finally {
+          store.close();
+        }
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a reviewer dependency EngineError is infra with fixed reason/problem and never leaks text", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "C-REV-ERR",
+          repo: "acme/web",
+          title: "Reviewer dep error",
+        });
+        const raw = `review transport exploded ${secret} at ${secretPath}`;
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "C-REV-ERR",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            review: () => {
+              throw new EngineError("score", raw);
+            },
+          },
+        });
+        expect(result.card.state).toBe("blocked");
+        expect(result.card.stage).toBe("spec-review");
+        const reviewerExec = result.view.executions.find((entry) => entry.slot === "reviewer");
+        expect(reviewerExec?.status).toBe("failed");
+        expect(reviewerExec?.reason).toBe("infra: reviewer failed");
+        expect(result.view.selections[0]?.reason).toBe(
+          "blocked: review failed: infra: reviewer failed",
+        );
+        expect(JSON.stringify(result)).not.toContain(secret);
+        expect(JSON.stringify(result)).not.toContain(LEAK_HOME);
+        expect(JSON.stringify(result)).not.toContain("review transport exploded");
+        const store = openStore(join(state.dir, "patrol.db"));
+        try {
+          const problems = store.problemsForCard("C-REV-ERR");
+          expect(problems).toHaveLength(1);
+          expect(problems[0]).toMatchObject({
+            executionId: reviewerExec?.id,
+            kind: "infra",
+            summary: "infra: reviewer failed",
+          });
+          expect(JSON.stringify(problems)).not.toContain(secret);
+          expect(JSON.stringify(problems)).not.toContain(LEAK_HOME);
+        } finally {
+          store.close();
+        }
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("blocked results are validated first: schema and identity failures are contract problems without prerequisite text", () => {
+      const cases: Array<{
+        key: string;
+        mutation: "schema" | "identity";
+        reason: string;
+      }> = [
+        {
+          key: "C-BLOCKED-SCHEMA",
+          mutation: "schema",
+          reason: "contract: ProducerResult is invalid",
+        },
+        {
+          key: "C-BLOCKED-IDENTITY",
+          mutation: "identity",
+          reason: "contract: ProducerResult does not belong to this execution",
+        },
+      ];
+      for (const item of cases) {
+        const state = tempState();
+        try {
+          addCard({ stateDir: state.dir, key: item.key, repo: "acme/web", title: item.key });
+          const prerequisite = `needs input ${secret} at ${secretPath}`;
+          const result = runSpec({
+            stateDir: state.dir,
+            cardKey: item.key,
+            configPath: fixture("patrol.yaml"),
+            pluginDirs: [PLUGINS],
+            deps: {
+              produce: (input) => {
+                const base = produceFakeSpec(input);
+                if (item.mutation === "schema") {
+                  return {
+                    ...base,
+                    result: {
+                      ...base.result,
+                      schema_version: 2,
+                      status: "blocked" as const,
+                      prerequisite,
+                    } as unknown as typeof base.result,
+                  };
+                }
+                return {
+                  ...base,
+                  result: {
+                    ...base.result,
+                    execution_id: "someone-else",
+                    status: "blocked" as const,
+                    prerequisite,
+                  },
+                };
+              },
+            },
+          });
+          expect(result.card.state).toBe("blocked");
+          expect(result.card.stage).toBe("spec");
+          const execution = result.view.executions.find((entry) => entry.slot === "A");
+          expect(execution?.status).toBe("failed");
+          expect(execution?.reason).toBe(item.reason);
+          expect(result.view.executions.some((entry) => entry.status === "running")).toBe(false);
+          expect(result.view.artifacts).toEqual([]);
+          expect(result.view.receipts).toEqual([]);
+          expect(result.view.selections).toEqual([]);
+          const serialized = JSON.stringify(result);
+          expect(serialized).not.toContain("needs input");
+          expect(serialized).not.toContain(secret);
+          expect(serialized).not.toContain(LEAK_HOME);
+          const store = openStore(join(state.dir, "patrol.db"));
+          try {
+            const problems = store.problemsForCard(item.key);
+            expect(problems).toHaveLength(1);
+            expect(problems[0]).toMatchObject({
+              executionId: execution?.id,
+              kind: "contract",
+              summary: item.reason,
+            });
+            expect(JSON.stringify(problems)).not.toContain(secret);
+            expect(JSON.stringify(problems)).not.toContain(LEAK_HOME);
+          } finally {
+            store.close();
+          }
+        } finally {
+          state.cleanup();
+        }
+      }
+    });
+
+    test("a dependency EngineError code store propagates instead of becoming a fixed failure", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "C-STORE-ERR",
+          repo: "acme/web",
+          title: "Store error",
+        });
+        const error = engineErrorOf(() =>
+          runSpec({
+            stateDir: state.dir,
+            cardKey: "C-STORE-ERR",
+            configPath: fixture("patrol.yaml"),
+            pluginDirs: [PLUGINS],
+            deps: {
+              produce: () => {
+                throw new EngineError("store", "store unavailable");
+              },
+            },
+          }),
+        );
+        expect(error.code).toBe("store");
+        expect(error.message).toBe("store unavailable");
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("runSpec forwards an injected clock to the store", () => {
+      const state = tempState();
+      try {
+        addCard({ stateDir: state.dir, key: "C-NOW", repo: "acme/web", title: "Clock" });
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "C-NOW",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          now: () => 4_242,
+        });
+        expect(result.card.state).toBe("done");
+        expect(result.card.updatedAt).toBe(4_242);
+        expect(result.view.executions.every((entry) => entry.startedAt === 4_242)).toBe(true);
+        expect(result.view.executions.every((entry) => entry.finishedAt === 4_242)).toBe(true);
+        expect(result.view.artifacts.every((entry) => entry.createdAt === 4_242)).toBe(true);
+        expect(result.view.receipts.every((entry) => entry.createdAt === 4_242)).toBe(true);
+        expect(result.view.scores.every((entry) => entry.createdAt === 4_242)).toBe(true);
+        expect(result.view.selections.every((entry) => entry.createdAt === 4_242)).toBe(true);
+      } finally {
+        state.cleanup();
+      }
+    });
+  });
+
   describe("Spec blind multi-candidate", () => {
     const R22 = join(ROOT, "test/fixtures/r2.2");
     const r22 = (name: string): string => join(R22, name);
@@ -1522,14 +1859,20 @@ categories:
         });
         const failed = result.view.executions.find((entry) => entry.slot === "B");
         expect(failed?.status).toBe("failed");
-        expect(failed?.reason).toBe("quota: harness B held");
+        expect(failed?.reason).toBe("quota: harness fake held");
         expect(JSON.stringify(result)).not.toContain("429 from provider");
         expect(JSON.stringify(result)).not.toContain(LEAK_HOME);
         const store = openStore(join(state.dir, "patrol.db"));
         try {
           const problems = store.problemsForCard("MULTI-3");
-          expect(problems.some((problem) => problem.kind === "quota")).toBe(true);
+          expect(problems).toHaveLength(1);
+          expect(problems[0]).toMatchObject({
+            executionId: failed?.id,
+            kind: "quota",
+            summary: "quota: harness fake held",
+          });
           expect(JSON.stringify(problems)).not.toContain("429 from provider");
+          expect(JSON.stringify(problems)).not.toContain(LEAK_HOME);
         } finally {
           store.close();
         }
@@ -1575,9 +1918,21 @@ categories:
         expect(JSON.stringify(result)).not.toContain("needs input");
         expect(JSON.stringify(result)).not.toContain("ghp_");
         expect(JSON.stringify(result)).not.toContain(LEAK_HOME);
+        expect(result.view.receipts.filter((entry) => entry.executionId === failed?.id)).toEqual(
+          [],
+        );
+        expect(result.view.artifacts.filter((entry) => entry.executionId === failed?.id)).toEqual(
+          [],
+        );
         const store = openStore(join(state.dir, "patrol.db"));
         try {
-          const problems = store.problemsForCard("MULTI-2");
+          const problems = store.problemsForCard("MULTI-3");
+          expect(problems).toHaveLength(1);
+          expect(problems[0]).toMatchObject({
+            executionId: failed?.id,
+            kind: "blocked",
+            summary: "producer blocked: prerequisite reported",
+          });
           expect(JSON.stringify(problems)).not.toContain("ghp_");
           expect(JSON.stringify(problems)).not.toContain(LEAK_HOME);
         } finally {

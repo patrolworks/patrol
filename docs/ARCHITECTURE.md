@@ -144,16 +144,20 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   another row and a replay adds nothing; `problemsForCard` returns the raw rows in insertion order. The engine
   classifies a dependency failure by its **origin**, never by its text: an exception whose message starts with
   `quota:` is `quota`, any other dependency exception is `infra`, and a validation failure is `contract`; the message
-  written to the store is a
-  fixed template (`quota: harness <h> held`, `infra: <role> failed`, `contract: <validation>`,
-  `producer blocked: prerequisite reported`), so a provider message, a secret or a path never reaches
-  `execution.reason`, `quota.reason`, `problem.summary`, the selection feedback or the CLI. A producer `blocked`
-  result is validated before it is treated as blocked, its prerequisite is deliberately **not persisted or
-  displayed** (it is free text from an untrusted turn; exposing it safely is deferred), and it creates no receipt or
-  artifact. Fields the contract already validated keep their content: a reviewer `blocked` keeps
-  `review blocked: <prerequisite>` in the selection and the raw/normalised score in the reviewer receipt. A failure
-  finishes the execution `failed` and records its problem in one transaction, and `runSpec` accepts an injected
-  `now` so tests pin the clock.
+  written to the store is a fixed template (`quota: harness <h> held`, `infra: <role> failed`, `contract: <validation>`,
+  `producer blocked: prerequisite reported`), where `<h>` is the harness label (for example `fake` or `http`), never
+  the slot, so a provider message, a secret or a path never reaches `execution.reason`, `quota.reason`,
+  `problem.summary`, the selection feedback, JSON or the CLI. A producer `blocked` result is validated for schema and
+  identity before it is treated as blocked: valid blocked records a `blocked` problem, finishes the execution failed
+  without a receipt or artifact and deliberately **does not persist or display** its prerequisite (it is free text
+  from an untrusted turn), while an invalid blocked result is a `contract` problem without prerequisite text. Fields
+  the contract already validated keep their content: a reviewer `blocked` keeps `review blocked: <prerequisite>` in
+  the selection and the raw/normalised score in the reviewer receipt. Every dependency/validation/blocked failure
+  finishes the execution `failed` and records its problem once in one transaction; the kernel `classify` helper
+  recognizes only explicit `blocked`/`producer blocked` prefixes as `blocked` (an `infra:` reason that mentions the
+  word stays `infra`). `runSpec`, `executeSpecRound`, `executeCommand`/`drainCommandRequests`/enqueue accept an
+  injected `now` clock and the store-opening paths forward it to `openStore` (default `Date.now`, no CLI flag), so
+  tests pin the clock.
 - `packages/engine`: the vertical runner. It opens the store at `<state>/patrol.db`, loads strict config, plugins
   and the rubric YAML, validates the rubric once through the kernel `parseRubric` path, resolves the one to three
   candidate/reviewer personas, runs the fake Spec candidates sequentially, stores the immutable spec artifacts and

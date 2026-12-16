@@ -42,6 +42,7 @@ export interface EnqueueCommandRequestOptions {
   configPath?: string | undefined;
   pluginDirs?: readonly string[] | undefined;
   workflowName?: string | null | undefined;
+  now?: (() => number) | undefined;
 }
 
 export interface ExecuteCommandOptions {
@@ -53,6 +54,7 @@ export interface ExecuteCommandOptions {
   workflowName?: string | null | undefined;
   deps?: Partial<SpecHarnessDeps> | undefined;
   checkpoint?: SpecCheckpointHook | undefined;
+  now?: (() => number) | undefined;
 }
 
 export interface CommandResult {
@@ -65,6 +67,7 @@ export interface DrainCommandOptions {
   stateDir: string;
   deps?: Partial<SpecHarnessDeps> | undefined;
   checkpoint?: SpecCheckpointHook | undefined;
+  now?: (() => number) | undefined;
 }
 
 export interface CommandDrainResult {
@@ -114,7 +117,10 @@ export function enqueueCommandRequest(options: EnqueueCommandRequestOptions): nu
       throw new EngineError("input", "workflowName must be a non-empty string or null");
     }
   }
-  const store = openStore(stateDbPath(options.stateDir));
+  const store = openStore(
+    stateDbPath(options.stateDir),
+    options.now === undefined ? {} : { now: options.now },
+  );
   try {
     if (store.getCard(options.cardKey) === null) {
       throw new EngineError("card", `card ${options.cardKey} is not on the board`);
@@ -357,6 +363,7 @@ function executeSpecCommand(
       review: options.deps?.review ?? reviewBlindSpec,
     },
     checkpoint: options.checkpoint,
+    now: options.now,
   });
   return { card: result.card, view: result.view, cancelledExecutions: [] };
 }
@@ -392,7 +399,7 @@ function executeCommandWithStore(
 /** Execute one command against the store; callers that need requests go through drainCommandRequests. */
 export function executeCommand(options: ExecuteCommandOptions): CommandResult {
   const dbPath = stateDbPath(options.stateDir);
-  const store = openStore(dbPath);
+  const store = openStore(dbPath, options.now === undefined ? {} : { now: options.now });
   try {
     return executeCommandWithStore(store, dbPath, options);
   } finally {
@@ -403,7 +410,7 @@ export function executeCommand(options: ExecuteCommandOptions): CommandResult {
 /** Consume every pending `command` request exactly once, completing each with ok or an error outcome. */
 export function drainCommandRequests(options: DrainCommandOptions): CommandDrainResult[] {
   const dbPath = stateDbPath(options.stateDir);
-  const store = openStore(dbPath);
+  const store = openStore(dbPath, options.now === undefined ? {} : { now: options.now });
   try {
     const results: CommandDrainResult[] = [];
     // A claimed row without an outcome came from a consumer that died mid-request. Never reapply it:
@@ -440,6 +447,7 @@ export function drainCommandRequests(options: DrainCommandOptions): CommandDrain
           workflowName: payload.workflowName,
           deps: options.deps,
           checkpoint: options.checkpoint,
+          now: options.now,
         });
         result = {
           requestId: request.id,

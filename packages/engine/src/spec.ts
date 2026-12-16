@@ -546,22 +546,24 @@ export function wrapStore<T>(action: () => T): T {
 /**
  * How a failure from a dependency is classified. The origin decides the kind, never the text of the message, and
  * the reason written to the store is a fixed template: the exception's own message may hold a path, a secret or a
- * provider's wording, so it is never persisted.
+ * provider's wording, so it is never persisted. Quota names the harness (`fake`, `http`, ...), never the slot.
  */
 export type FailureKind = "quota" | "infra" | "contract" | "blocked";
 
 export function classifyDependencyFailure(
+  harness: string,
   role: string,
   error: unknown,
-): { kind: FailureKind; reason: string } {
-  const message = error instanceof Error ? error.message : "";
+): { kind: "quota" | "infra"; reason: string } {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   if (message.startsWith("quota: ")) {
-    return { kind: "quota", reason: `quota: harness ${role} held` };
+    return { kind: "quota", reason: `quota: harness ${harness} held` };
   }
   return { kind: "infra", reason: `infra: ${role} failed` };
 }
 
-function failOnce(
+/** Finish one failed execution and record its problem once in one transaction; the reason is already a template. */
+function failExecutionOnce(
   store: ReturnType<typeof openStore>,
   input: {
     cardKey: string;
@@ -569,7 +571,6 @@ function failOnce(
     kind: FailureKind;
     reason: string;
     signature: string;
-    summaryKind?: string;
   },
 ): void {
   wrapStore(() =>
@@ -578,7 +579,7 @@ function failOnce(
       store.recordProblemOnce({
         cardKey: input.cardKey,
         executionId: input.executionId,
-        kind: input.summaryKind ?? input.kind,
+        kind: input.kind,
         signature: input.signature,
         summary: input.reason,
       });
@@ -702,6 +703,7 @@ function runSpecWithStore(input: {
     feedback: [],
     deps,
     checkpoint,
+    now: options.now,
   });
 }
 
@@ -716,6 +718,8 @@ export interface ExecuteSpecRoundInput {
   feedback: readonly string[];
   deps: SpecHarnessDeps;
   checkpoint?: SpecCheckpointHook | undefined;
+  /** Clock accepted by engine callers that reach this round; the store itself is opened with the same clock. */
+  now?: (() => number) | undefined;
 }
 
 export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
@@ -753,11 +757,11 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
   // One producer execution per candidate, sequentially. A producer that fails or comes back
   // blocked only excludes its own slot; the remaining candidates still run.
   const produced: ProducedCandidate[] = [];
-  const failedProducers: Array<{ executionId: string; reason: string }> = [];
   const producerExecutions = new Map<string, ExecutionRow>();
   try {
     for (const resolved of setup.candidates) {
       const slot = resolved.slot;
+      const harness = resolved.spec.harness;
       const candidateExec = startExecution(store, {
         cardKey: currentCard.key,
         dispatchKey: specDispatchKey(currentCard, "spec", slot, round),
@@ -767,6 +771,15 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
         round,
       });
       producerExecutions.set(slot, candidateExec);
+      const failProducer = (kind: FailureKind, reason: string): void => {
+        failExecutionOnce(store, {
+          cardKey: currentCard.key,
+          executionId: candidateExec.id,
+          kind,
+          reason,
+          signature: `dispatch/${kind}/${slot}`,
+        });
+      };
       try {
         call("producer-start");
         const envelope: TaskEnvelope = {
@@ -790,12 +803,17 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
           feedback: [...feedback],
           limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
         };
-        const envelopeErrors = validateTaskEnvelope(envelope);
+        let envelopeErrors: string[];
+        try {
+          envelopeErrors = validateTaskEnvelope(envelope);
+        } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
+          if (error instanceof EngineError && error.code === "store") throw error;
+          envelopeErrors = ["invalid"];
+        }
         if (envelopeErrors.length > 0) {
-          throw new EngineError(
-            "contract",
-            `TaskEnvelope is invalid: ${envelopeErrors.join("; ")}`,
-          );
+          failProducer("contract", "contract: TaskEnvelope is invalid");
+          continue;
         }
         call("producer-before-dispatch");
         let output: FakeProducerOutput;
@@ -810,48 +828,31 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
           });
         } catch (error) {
           if (error instanceof SimulatedCrash) throw error;
-          if (error instanceof EngineError) throw error;
-          const failure = classifyDependencyFailure(slot, error);
-          failOnce(store, {
-            cardKey: currentCard.key,
-            executionId: candidateExec.id,
-            kind: failure.kind,
-            reason: failure.reason,
-            signature: `dispatch/${failure.kind}/${slot}`,
-          });
-          failedProducers.push({ executionId: candidateExec.id, reason: failure.reason });
+          if (error instanceof EngineError && error.code === "store") throw error;
+          const failure = classifyDependencyFailure(harness, slot, error);
+          failProducer(failure.kind, failure.reason);
           continue;
         }
-        // Validate first: a malformed blocked result is a contract failure, and its text is never shown.
-        const resultErrors = validateProducerResult(output.result);
+        // Validate first: a malformed/blocked result is a contract failure whose free text is never shown.
+        let resultErrors: string[];
+        try {
+          resultErrors = validateProducerResult(output.result);
+        } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
+          if (error instanceof EngineError && error.code === "store") throw error;
+          resultErrors = ["invalid"];
+        }
         if (resultErrors.length > 0) {
-          const reason = "contract: ProducerResult is invalid";
-          failOnce(store, {
-            cardKey: currentCard.key,
-            executionId: candidateExec.id,
-            kind: "contract",
-            reason,
-            signature: `dispatch/contract/${slot}`,
-          });
-          failedProducers.push({ executionId: candidateExec.id, reason });
+          failProducer("contract", "contract: ProducerResult is invalid");
           continue;
         }
         if (output.result.execution_id !== candidateExec.id || output.result.stage !== "spec") {
-          const reason = "contract: ProducerResult does not belong to this execution";
-          failOnce(store, {
-            cardKey: currentCard.key,
-            executionId: candidateExec.id,
-            kind: "contract",
-            reason,
-            signature: `dispatch/contract/${slot}`,
-          });
-          failedProducers.push({ executionId: candidateExec.id, reason });
+          failProducer("contract", "contract: ProducerResult does not belong to this execution");
           continue;
         }
         if (output.result.status === "blocked") {
-          // The prerequisite is not persisted or displayed anywhere: it is free text from an untrusted turn.
-          const reason = "producer blocked: prerequisite reported";
-          failedProducers.push({ executionId: candidateExec.id, reason });
+          // The prerequisite is free text from an untrusted result and is never persisted or displayed.
+          failProducer("blocked", "producer blocked: prerequisite reported");
           continue;
         }
         call("producer-before-artifact");
@@ -914,28 +915,17 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
         call("producer-accepted");
       } catch (error) {
         if (error instanceof SimulatedCrash) throw error;
-        const reason = messageOf(error);
-        if (error instanceof EngineError && error.code === "store") {
-          try {
-            finishExecution(store, candidateExec.id, "failed", reason);
-          } catch {
-            // Preserve the original store failure.
-          }
-          throw error;
-        }
-        failedProducers.push({ executionId: candidateExec.id, reason });
+        if (error instanceof EngineError && error.code === "store") throw error;
+        failProducer("infra", `infra: ${slot} failed`);
       }
     }
 
-    // No producer reached the review: finish every failed producer execution and block the card in one
-    // transaction, still at stage spec. There is no reviewer execution, no score and no selection.
+    // No producer reached the review: each failed producer execution already finished with its problem in one
+    // transaction; this only transitions the card to blocked/spec without review, score or selection.
     if (produced.length === 0) {
       const blocked = advanceCursor(startCursor, { kind: "finish-stage", outcome: "blocked" });
       wrapStore(() =>
         store.transaction(() => {
-          for (const failed of failedProducers) {
-            store.finishExecution(failed.executionId, "failed", failed.reason);
-          }
           store.transitionCard(currentCard.key, blocked);
         }),
       );
@@ -945,16 +935,6 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
         throw new EngineError("state", `card ${currentCard.key} disappeared without review`);
       }
       return { card: finalCard, view, idempotent: false };
-    }
-
-    if (failedProducers.length > 0) {
-      wrapStore(() =>
-        store.transaction(() => {
-          for (const failed of failedProducers) {
-            store.finishExecution(failed.executionId, "failed", failed.reason);
-          }
-        }),
-      );
     }
 
     const reviewCursor = advanceCursor(startCursor, {
@@ -978,11 +958,35 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
         attempt: 1,
         round,
       });
+      const failReviewer = (kind: FailureKind, reason: string): void => {
+        failExecutionOnce(store, {
+          cardKey: currentCard.key,
+          executionId: reviewerExec.id,
+          kind,
+          reason,
+          signature: `review/${kind}/${item.slot}`,
+        });
+        reviewed.push({
+          ...item,
+          reviewerExec,
+          score: null,
+          reviewFailed: reason,
+          gates: [],
+        });
+      };
       try {
         call("reviewer-start");
         // The digest used to validate the reviewer's score is read back from the persisted
         // producer receipt, never recomputed.
-        const rubricDigest = storedRubricDigest(dbPath, item.exec.id);
+        let rubricDigest: string;
+        try {
+          rubricDigest = storedRubricDigest(dbPath, item.exec.id);
+        } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
+          if (error instanceof EngineError && error.code === "store") throw error;
+          failReviewer("contract", "contract: reviewer receipt is invalid");
+          continue;
+        }
         const reviewerEnvelope: TaskEnvelope = {
           schema_version: 1,
           execution_id: reviewerExec.id,
@@ -1001,32 +1005,47 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
           feedback: [...feedback],
           limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
         };
-        const reviewerEnvelopeErrors = validateTaskEnvelope(reviewerEnvelope);
-        if (reviewerEnvelopeErrors.length > 0) {
-          throw new EngineError(
-            "contract",
-            `reviewer TaskEnvelope is invalid: ${reviewerEnvelopeErrors.join("; ")}`,
-          );
+        let reviewerEnvelopeErrors: string[];
+        try {
+          reviewerEnvelopeErrors = validateTaskEnvelope(reviewerEnvelope);
+        } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
+          if (error instanceof EngineError && error.code === "store") throw error;
+          reviewerEnvelopeErrors = ["invalid"];
         }
-        const blind = buildBlindReviewRequest({
-          candidateId: item.opaqueId,
-          artifact: {
-            kind: "spec",
-            digest: item.artifact.sha256,
-            text: item.artifactText,
-          },
-          rubric: setup.rubric,
-          rubricSha256: rubricDigest,
-          envelope: reviewerEnvelope,
-        });
+        if (reviewerEnvelopeErrors.length > 0) {
+          failReviewer("contract", "contract: reviewer TaskEnvelope is invalid");
+          continue;
+        }
+        let blind: BlindReviewRequest;
+        try {
+          blind = buildBlindReviewRequest({
+            candidateId: item.opaqueId,
+            artifact: {
+              kind: "spec",
+              digest: item.artifact.sha256,
+              text: item.artifactText,
+            },
+            rubric: setup.rubric,
+            rubricSha256: rubricDigest,
+            envelope: reviewerEnvelope,
+          });
+        } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
+          if (error instanceof EngineError && error.code === "store") throw error;
+          failReviewer("contract", "contract: BlindReviewRequest is invalid");
+          continue;
+        }
         call("before-review");
         let rawScore: unknown;
         try {
           rawScore = deps.review(blind);
         } catch (error) {
           if (error instanceof SimulatedCrash) throw error;
-          if (error instanceof EngineError) throw error;
-          throw new EngineError("score", messageOf(error));
+          if (error instanceof EngineError && error.code === "store") throw error;
+          const failure = classifyDependencyFailure(setup.reviewer.spec.harness, "reviewer", error);
+          failReviewer(failure.kind, failure.reason);
+          continue;
         }
         call("after-review");
         const expected: ScoreExpectation = {
@@ -1036,12 +1055,40 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
           expectedInputs: reviewerEnvelope.inputs,
           expectedHeadSha: reviewerEnvelope.repository.expected_head_sha,
         };
-        const score = validateSpecScore({
-          rubric: setup.rubric,
-          rubricDigest,
-          rawScore,
-          expected,
-        });
+        let score: ScoreResult;
+        try {
+          score = validateSpecScore({
+            rubric: setup.rubric,
+            rubricDigest,
+            rawScore,
+            expected,
+          });
+        } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
+          if (error instanceof EngineError && error.code === "store") throw error;
+          failReviewer("contract", "contract: reviewer score is invalid");
+          continue;
+        }
+        const categoryScores: Array<{ category: string; score: number; evidence: string }> = [];
+        if (score.status === "scored") {
+          let missingCategory = false;
+          for (const category of setup.rubric.categories) {
+            const categoryScore = score.categories[category.id];
+            if (categoryScore === undefined) {
+              missingCategory = true;
+              break;
+            }
+            categoryScores.push({
+              category: category.id,
+              score: categoryScore.score,
+              evidence: categoryScore.evidence,
+            });
+          }
+          if (missingCategory) {
+            failReviewer("contract", "contract: reviewer score is invalid");
+            continue;
+          }
+        }
         // Gates run after the review, so gate feedback survives in the persisted selection.
         const gates = runGates(setup.rubric, { text: item.artifactText, contractValid: true });
         const reviewerPayload = {
@@ -1081,17 +1128,13 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
         );
         call("reviewer-receipt");
         if (score.status === "scored") {
-          for (const category of setup.rubric.categories) {
-            const categoryScore = score.categories[category.id];
-            if (categoryScore === undefined) {
-              throw new EngineError("score", `score has no entry for category ${category.id}`);
-            }
+          for (const category of categoryScores) {
             wrapStore(() =>
               store.putScore({
                 executionId: reviewerExec.id,
-                category: category.id,
-                score: categoryScore.score,
-                evidence: categoryScore.evidence,
+                category: category.category,
+                score: category.score,
+                evidence: category.evidence,
               }),
             );
           }
@@ -1112,39 +1155,8 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
         call("reviewer-accepted");
       } catch (error) {
         if (error instanceof SimulatedCrash) throw error;
-        const reason =
-          error instanceof EngineError
-            ? messageOf(error)
-            : classifyDependencyFailure("reviewer", error).reason;
         if (error instanceof EngineError && error.code === "store") throw error;
-        if (!(error instanceof EngineError)) {
-          const failure = classifyDependencyFailure("reviewer", error);
-          try {
-            failOnce(store, {
-              cardKey: currentCard.key,
-              executionId: reviewerExec.id,
-              kind: failure.kind,
-              reason: failure.reason,
-              signature: `review/${failure.kind}/${item.slot}`,
-            });
-          } catch {
-            // Preserve the original failure.
-          }
-          reviewed.push({
-            ...item,
-            reviewerExec,
-            score: null,
-            reviewFailed: failure.reason,
-            gates: [],
-          });
-          continue;
-        }
-        try {
-          finishExecution(store, reviewerExec.id, "failed", reason);
-        } catch {
-          // Preserve the original failure.
-        }
-        reviewed.push({ ...item, reviewerExec, score: null, reviewFailed: reason, gates: [] });
+        failReviewer("infra", "infra: reviewer failed");
       }
     }
 
@@ -1230,6 +1242,8 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
     return { card: finalCard, view, idempotent: false };
   } catch (error) {
     if (error instanceof SimulatedCrash) throw error;
+    const storeFailure =
+      error instanceof StoreError || (error instanceof EngineError && error.code === "store");
     try {
       const current = store.getCard(currentCard.key);
       if (current !== null && current.state === "running") {
@@ -1242,8 +1256,18 @@ export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
             store.transaction(() => {
               const view = store.cardView(currentCard.key);
               const running = view?.executions.filter((entry) => entry.status === "running") ?? [];
+              const reason = "infra: run failed";
               for (const execution of running) {
-                store.finishExecution(execution.id, "failed", `run failed: ${messageOf(error)}`);
+                store.finishExecution(execution.id, "failed", reason);
+                if (!storeFailure) {
+                  store.recordProblemOnce({
+                    cardKey: currentCard.key,
+                    executionId: execution.id,
+                    kind: "infra",
+                    signature: `run/infra/${execution.slot}`,
+                    summary: reason,
+                  });
+                }
               }
               store.transitionCard(currentCard.key, finished.to);
             }),

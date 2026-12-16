@@ -10,6 +10,9 @@ describe("problem classification", () => {
     expect(classify("contract: ProducerResult is invalid")).toBe("contract");
     expect(classify("checkout: expected head not observed")).toBe("checkout");
     expect(classify("infra: A failed")).toBe("infra");
+    expect(classify("blocked")).toBe("blocked");
+    expect(classify("infra: blocked")).toBe("infra");
+    expect(classify("infra: producer blocked")).toBe("infra");
     for (const kind of PROBLEM_KINDS) {
       expect(PROBLEM_KINDS).toContain(classify(`infra: ${kind}`));
     }

@@ -711,7 +711,7 @@ describe("atomic command cleanup (N1/N2)", () => {
     }
   });
 
-  test("pre-accept producer cleanup finishes the execution and blocks the card in one transaction", () => {
+  test("pre-accept producer failure finishes the execution with a problem before the blocked transition", () => {
     const state = tempState();
     try {
       addCard({ stateDir: state.dir, key: "ATOM-PRE", repo: "acme/web", title: "Atomic pre" });
@@ -744,8 +744,23 @@ describe("atomic command cleanup (N1/N2)", () => {
       expect(after.card.state).toBe("running");
       expect(after.card.stage).toBe("spec");
       expect(after.executions).toHaveLength(1);
-      expect(after.executions[0]?.status).toBe("running");
+      const execution = after.executions[0];
+      expect(execution?.status).toBe("failed");
+      expect(execution?.reason).toBe("infra: A failed");
       expect(after.selections).toEqual([]);
+      const store = openStore(stateDbPath(state.dir));
+      try {
+        const problems = store.problemsForCard("ATOM-PRE");
+        expect(problems).toHaveLength(1);
+        expect(problems[0]).toMatchObject({
+          executionId: execution?.id,
+          kind: "infra",
+          signature: "dispatch/infra/A",
+          summary: "infra: A failed",
+        });
+      } finally {
+        store.close();
+      }
     } finally {
       state.cleanup();
     }
@@ -1010,6 +1025,80 @@ describe("atomic command cleanup (N1/N2)", () => {
       }
     } finally {
       Store.prototype.startExecution = originalStart;
+      state.cleanup();
+    }
+  });
+
+  test("commands and drain forward an injected clock to the store", () => {
+    const state = tempState();
+    try {
+      addCard({ stateDir: state.dir, key: "NOW-CMD", repo: "acme/web", title: "Clock command" });
+      stopCard({ stateDir: state.dir, cardKey: "NOW-CMD" });
+      const direct = executeCommand({
+        stateDir: state.dir,
+        cardKey: "NOW-CMD",
+        command: { kind: "retry", arg: null },
+        configPath: join(R15, "patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        now: () => 5_555,
+      });
+      expect(direct.card.state).toBe("done");
+      expect(direct.card.updatedAt).toBe(5_555);
+      expect(direct.view.executions.every((entry) => entry.startedAt === 5_555)).toBe(true);
+      expect(direct.view.executions.every((entry) => entry.finishedAt === 5_555)).toBe(true);
+      expect(direct.view.artifacts.every((entry) => entry.createdAt === 5_555)).toBe(true);
+      expect(direct.view.receipts.every((entry) => entry.createdAt === 5_555)).toBe(true);
+      expect(direct.view.selections.every((entry) => entry.createdAt === 5_555)).toBe(true);
+
+      addCard({ stateDir: state.dir, key: "NOW-DRAIN", repo: "acme/web", title: "Clock drain" });
+      stopCard({ stateDir: state.dir, cardKey: "NOW-DRAIN" });
+      const requestId = enqueueCommandRequest({
+        stateDir: state.dir,
+        cardKey: "NOW-DRAIN",
+        command: { kind: "retry", arg: null },
+        configPath: join(R15, "patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        now: () => 6_666,
+      });
+      const results = drainCommandRequests({
+        stateDir: state.dir,
+        now: () => 7_777,
+        deps: {
+          produce: () => {
+            throw new EngineError("harness", "boom");
+          },
+        },
+      });
+      const drained = results.find((entry) => entry.requestId === requestId);
+      expect(drained?.ok).toBe(true);
+      const after = drained?.view;
+      if (after === undefined) throw new Error("missing drained view");
+      expect(after.card.state).toBe("blocked");
+      expect(after.card.stage).toBe("spec");
+      expect(after.card.updatedAt).toBe(7_777);
+      expect(after.executions[0]?.status).toBe("failed");
+      expect(after.executions[0]?.reason).toBe("infra: A failed");
+      expect(after.executions[0]?.startedAt).toBe(7_777);
+      expect(after.executions[0]?.finishedAt).toBe(7_777);
+      const request = after.requests.at(-1);
+      expect(request?.requestedAt).toBe(6_666);
+      expect(request?.claimedAt).toBe(7_777);
+      expect(request?.handledAt).toBe(7_777);
+      expect(request?.outcome).toBe("ok");
+      const store = openStore(stateDbPath(state.dir));
+      try {
+        const problems = store.problemsForCard("NOW-DRAIN");
+        expect(problems).toHaveLength(1);
+        expect(problems[0]).toMatchObject({
+          executionId: after.executions[0]?.id,
+          kind: "infra",
+          summary: "infra: A failed",
+          happenedAt: 7_777,
+        });
+      } finally {
+        store.close();
+      }
+    } finally {
       state.cleanup();
     }
   });
