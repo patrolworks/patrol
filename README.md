@@ -87,3 +87,7 @@ crates.
 - Do not import or copy the old TypeScript implementation as active code; archived behavior and fixtures are reference
   or golden inputs only.
 - Supported platforms are macOS and Linux.
+
+### Store restore hardening debt
+
+`patrol-store` restores only autonomous backups produced by the backup API (adjacent SQLite sidecars are rejected), checks migration history/integrity/FKs and revokes sessions/tokens before publishing. Comparing `sqlite_master` audit triggers against the frozen migration content during restore remains documented hardening debt for a future migration/reinforcement card.

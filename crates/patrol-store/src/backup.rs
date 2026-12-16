@@ -363,6 +363,11 @@ where
             .map_err(StoreError::Io)?;
 
         hook(RestorePhase::BeforeRename, &target_dir, &staging)?;
+        if any_sidecar_exists(&staging) {
+            return Err(StoreError::RestoreFailed(
+                "staging sidecar remained before publish".to_string(),
+            ));
+        }
         if fs::symlink_metadata(&db_path).is_ok()
             || fs::symlink_metadata(security::wal_path(&target_dir)).is_ok()
             || fs::symlink_metadata(security::shm_path(&target_dir)).is_ok()
@@ -405,7 +410,9 @@ where
 /// active sessions/tokens in a committed transaction (`WHERE revoked_at IS NULL`), checkpoints WAL
 /// with busy=0, converts to journal_mode=DELETE, closes with error handling, rejects leftover
 /// sidecars, calls `sync_all` on the published database and fsyncs the directory only after
-/// atomically renaming staging.
+/// atomically renaming staging. Restore validates the file checksum history but does not yet
+/// compare `sqlite_master` audit triggers against the frozen migration content; that hardening is
+/// tracked as future debt for a later migration/reinforcement card.
 pub fn restore_backup(
     backup_file: &Path,
     target_state_dir: &Path,
