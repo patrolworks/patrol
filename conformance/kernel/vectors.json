@@ -1675,7 +1675,7 @@
     "expected": {
       "id": "max_size",
       "passed": false,
-      "detailContains": "bytes > 40"
+      "detail": "107 bytes > 40"
     },
     "source": {
       "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
@@ -1770,11 +1770,13 @@
         "text": "diff --git a/test/kernel/decision.test.ts b/test/kernel/decision.test.ts\ndeleted file mode 100644\nindex 111..000"
       }
     },
-    "expected": {
-      "id": "no_tests_deleted",
-      "passed": false,
-      "detailContains": "test/kernel/decision.test.ts"
-    },
+    "expected": [
+      {
+        "id": "no_tests_deleted",
+        "passed": false,
+        "detail": "deletes test/kernel/decision.test.ts"
+      }
+    ],
     "source": {
       "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
       "path": "test/kernel/decision-selection.test.ts",
@@ -3455,7 +3457,7 @@
   {
     "id": "kernel/commands/apply-intent-stage-intents",
     "category": "commands",
-    "outcome": "ok",
+    "outcome": "error",
     "input": {
       "op": "applyIntent-many",
       "cases": [

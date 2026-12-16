@@ -16,17 +16,33 @@ part of this core corpus.
 | `contracts/schemas/` | JSON Schema data | `rubric`, `score-result`, `task` and `producer-result` schemas (4 files) |
 | `contracts/fixtures/valid/` | Contract fixtures | 7 valid fixtures (rubric, rubric defaults, score-result variants, task envelope, producer result) |
 | `contracts/fixtures/invalid/` | Contract fixtures | 25 invalid fixtures preserving the archived valid/invalid classification |
-| `kernel/fixtures/` | YAML rubric fixtures | 7 rubric YAML fixtures copied from archived `r1.5`, `r2.0a1` and `r2.2` fixture sets |
+| `kernel/fixtures/` | YAML rubric fixtures | 7 rubric YAML files copied from archived `r1.5`, `r2.0a1` and `r2.2` fixture sets; they represent **6 distinct rubrics** (`r1.5-spec.rubric.yaml` and `r2.2-spec.rubric.yaml` are byte-identical) |
 | `kernel/vectors.json` | Golden vectors | 103 kernel vectors: rubric parse/normalize, scoring half-even, gates, rounds, commands/applyIntent, selection, workflow, problems, scheduler |
-| `canonical/vectors.json` | Canonical JSON/digest vectors | 10 vectors with the normalized rubric object's canonical JSON string and SHA-256 digest (key order, category order, sections case/whitespace, defaults, unicode, archived YAML rubrics) |
+| `canonical/vectors.json` | Canonical JSON/digest vectors | 11 vectors with the normalized rubric object's canonical JSON string and SHA-256 digest (key order, category order, sections case/whitespace/non-ASCII ordering, defaults, unicode, archived YAML rubrics) |
 | `events/vectors.jsonl` | JSONL event/parse vectors | 15 neutral event/parse lines with contiguous `seq`, event types and core error outcomes (no ANSI control data or secrets) |
 | `manifest.json` | Manifest | Source archive commit, required coverage/categories, reference proof record, per-file SHA-256 hashes, counts and provenance |
 
 Every vector carries `id`, `category`, `input`, `expected`, `outcome` (`ok` or `error`) and a neutral `source`
 (`archive_commit` + relative repository path + optional case detail). IDs are globally unique across all files.
 
-Coverage categories required by the manifest: `rubric-parse`, `scoring` (including half-even rounding vectors),
-`canonical-json`, `gates`, `rounds`, `commands`, `selection`, `workflow`, `problems`, `scheduler`, `events`.
+### `outcome` semantics
+
+`outcome` is derived from the reference operation's result and is checked by both `reference-proof.mjs` and the Rust
+harness:
+
+- `ok` — the archived reference operation returns a normal result. This includes gate failures, ineligible or
+  winner-null selections, blocked-score parsing (when the total is not requested), and workflow decisions such as
+  `Block`, `RecordViolation`, `AwaitCi` or `AwaitApproval`.
+- `error` — the archived reference operation fails or rejects: it throws `RubricError`, `ScoreError` or
+  `SelectionError`; `commands.parse` returns `null`; `commands.validate` returns a non-null error string;
+  `applyIntent` returns `{ok: false}` (aggregate vectors are `error` if any case is refused); or a blocked score has
+  no total (`total()` throws).
+
+Coverage categories and minimums are fixed in both `crates/patrol-contracts/tests/conformance.rs` and
+`scripts/conformance/reference-proof.mjs` (not only in `manifest.json`), and the mandatory half-even IDs
+(`kernel/scoring/half-even-56.25-to-56.2` → 56.2 and `kernel/scoring/half-even-18.75-to-18.8` → 18.8) are required:
+`rubric-parse`, `scoring`, `canonical-json`, `gates`, `rounds`, `commands`, `selection`, `workflow`, `problems`,
+`scheduler`, `events`.
 
 ## Harness
 
@@ -37,7 +53,9 @@ manifest and corpus and fails closed on:
 - content hash mismatch for any listed file;
 - missing proof record, archive commit mismatch, missing provenance/source or non-neutral source path;
 - duplicate vector ID, malformed JSON/JSONL, non-contiguous event `seq`, unknown event type or ANSI control data;
-- missing required category or category count below the manifest minimum;
+- missing required category, category count below the fixed minimum/required IDs, or a weakened manifest requirement;
+- `outcome` contradicting the vector result semantics;
+- `source.path` missing from the verified `reference_sources` inventory, or a referenced fixture file missing;
 - canonical JSON/digest mismatch (key order, whitespace, normalization or SHA-256 digest);
 - fixture/schema classification or shape drift.
 
@@ -59,10 +77,13 @@ PATROL_REFERENCE_DIR="$PATROL_REFERENCE_DIR" bun scripts/conformance/reference-p
 Recorded result:
 
 ```text
-reference-proof: ok (278 checks; 103 kernel vectors, 10 canonical vectors, 15 event lines; archive 58e56cc, bun 1.4.0)
+reference-proof: ok (1217 checks; 103 kernel vectors, 11 canonical vectors, 15 event lines; archive 58e56cc, bun 1.4.0)
 ```
 
 The proof script also confirms that copied fixtures, schemas and YAML rubric data are byte-identical to the frozen
 archive, that all valid fixtures are accepted and all invalid fixtures refused by the archived contract validators,
-and that `schema` files match the archived `SCHEMAS` source of truth. The proof script is verification tooling only;
-it imports the archived reference from `PATROL_REFERENCE_DIR` and does not contain or activate old TypeScript code.
+that `schema` files match the archived `SCHEMAS` source of truth, that every `source.path` and manifest
+`reference_sources` entry exists in the archive (file sources also match their recorded SHA-256), and that each
+vector/event `outcome` is derived from the reference result and matches. The proof script is verification tooling
+only; it imports the archived reference from `PATROL_REFERENCE_DIR` and does not contain or activate old TypeScript
+code.

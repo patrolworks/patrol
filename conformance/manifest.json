@@ -39,9 +39,8 @@
       "PATROL_REFERENCE_DIR=\"$PATROL_REFERENCE_DIR\" bun scripts/conformance/reference-proof.mjs"
     ],
     "results": [
-      "fixtures and schemas copied byte-identically from the archived reference and validated by the archived contract validators",
-      "reference-proof: ok (278 checks; 103 kernel vectors, 10 canonical vectors, 15 event lines; archive 58e56cc, bun 1.4.0)",
-      "all kernel, canonical JSON/digest and JSONL event vectors recomputed from the archived reference and matched"
+      "reference-proof: ok (1217 checks; 103 kernel vectors, 11 canonical vectors, 15 event lines; archive 58e56cc, bun 1.4.0)",
+      "all kernel (103), canonical JSON/digest (11) and JSONL event/parse (15) vectors recomputed from the archived reference and matched, including derived outcome for every vector/event; fixture content and source/reference path existence and hashes validated"
     ]
   },
   "files": [
@@ -609,7 +608,7 @@
         "selection": 19,
         "workflow": 24
       },
-      "sha256": "eb845840cd6aba3b94494efe15cc3e1aa429bd094a5026035d2c85d032ad5a79",
+      "sha256": "ed3e49ca749d8d275e18b1430049aadfefd409d15a41f81636078676b4a62b2f",
       "source": {
         "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
         "path": "test/kernel"
@@ -619,11 +618,11 @@
       "path": "canonical/vectors.json",
       "kind": "vectors",
       "category": "canonical-json",
-      "count": 10,
+      "count": 11,
       "categories": {
-        "canonical-json": 10
+        "canonical-json": 11
       },
-      "sha256": "0d36868870b12bec7e8ae78ee85163026182daab88686cb0e6838a6192fa904c",
+      "sha256": "8292a783de9b73f870054bbd5d67cce65a248afa2da7ae9c9322bdbd91c3aa04",
       "source": {
         "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
         "path": "packages/kernel/src/rubrics.ts"
@@ -637,11 +636,281 @@
       "categories": {
         "events": 15
       },
-      "sha256": "b1c70ad3e5852b5311525b4c6f62d4ed9b890dbc8c50b6671cdabfd80dafe5e6",
+      "sha256": "24bc2f99160065c3912a46a5042cd6f992231ccba7a88dd63461a2f66e46e0df",
       "source": {
         "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
         "path": "test/kernel"
       }
     }
+  ],
+  "reference_sources": [
+    {
+      "path": "packages/contracts/fixtures/invalid/producer-result-bad-output.json",
+      "kind": "file",
+      "sha256": "6570b95757f5bf45711e5fb788ba13887910a01fd259cec8e1b2b04ce75bdbc7"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/producer-result-blocked-no-prerequisite.json",
+      "kind": "file",
+      "sha256": "7473256e0eb02eae5855c756b1792281f08035d6b365dd61470ef5b02ca835f1"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/producer-result-review-stage.json",
+      "kind": "file",
+      "sha256": "9abbf48ce46ebe9e9f844bcb7fe4805e69a70081a96d7f464c518f89e6f5ca5d"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/rubric-anchors.json",
+      "kind": "file",
+      "sha256": "4ebe379d8ac4efa6312e68bc55560b5c8625c1fe71994a2ddbf179b3675847d2"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/rubric-duplicate-category.json",
+      "kind": "file",
+      "sha256": "106095b90dd384f6537e0e56bc5cff7a502ae6f727fb5cc5156ef8820280c996"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/rubric-single-category.json",
+      "kind": "file",
+      "sha256": "c7fecb05cf99bddc5c162243e317c1fbf5382203912dfe872f50d7c01bfad1a5"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/rubric-unknown-key.json",
+      "kind": "file",
+      "sha256": "441019e09c665e8c70ae3f4ab8d4bb007819d632e1f6a92d290b2ef4401c7f2d"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-adjusted.json",
+      "kind": "file",
+      "sha256": "e48f5207779a13dcfbd01349f4711bd457d2bb68f7cf9eae852c8f66105e6bd4"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-bad-candidate.json",
+      "kind": "file",
+      "sha256": "342d141c1349c5d3e0cc47df245f94bfd272b92e6cf1743798cecc2d343af9dd"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-blocked-categories-empty.json",
+      "kind": "file",
+      "sha256": "7f3ac039908dd2f066a87b166b5a6b3fd64523ae7d9fa6eb86a0cd99c84f4ddc"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-blocked-categories-nonempty.json",
+      "kind": "file",
+      "sha256": "c4ac1455ffe9788e994bcaafcdb45aad713a748642e95e9cc996c2ef7f3ded04"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-blocked-empty-prerequisite.json",
+      "kind": "file",
+      "sha256": "83110f12a97288bef0786afc5496f0f87ae17155134904d2373200f192694368"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-blocked-findings-empty.json",
+      "kind": "file",
+      "sha256": "7c3e43036ec354c938b80c072589fe13613237f528cdbdd1f0087b4ff095e096"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-blocked-findings-nonempty.json",
+      "kind": "file",
+      "sha256": "7f35e51415da3c2017fc8810fe8a684cd0b90d020b0673b9cbe4ccc37b6fbb06"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-blocked-missing-prerequisite.json",
+      "kind": "file",
+      "sha256": "d02438574c595bf67a2d600b3c67003877c0f79791ac842d193d88c955fbdba2"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-blocking-location.json",
+      "kind": "file",
+      "sha256": "f3b830d2c5a7e9db32c3b55c24db9ff2eb6d02cb6dd4843dcdca4b64df818bd0"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-range.json",
+      "kind": "file",
+      "sha256": "6bea9073159d6ee9305bd493f17a72d3f6b618a69e7866963768e3f77ef0f65c"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-scored-missing-categories.json",
+      "kind": "file",
+      "sha256": "5850bbc371f3b6c70812eb4e588de37ca333b6fc1d26662432027fb320593473"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-scored-missing-findings.json",
+      "kind": "file",
+      "sha256": "ffea3245122e42e8502fee68bbb7c18604c4b26441e4adecf9e6c59bab5dcf39"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-scored-missing-prerequisite.json",
+      "kind": "file",
+      "sha256": "20e84736d9fc1d7ea6459b0cdd69f4bc150d7379d8019b692a6e1a816184facc"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-scored-prerequisite-nonnull.json",
+      "kind": "file",
+      "sha256": "873e509cd36adb9ecfbdedbcd405c55485b13aee30ad0349dcdd76dcd444d8ea"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/score-result-unknown-key.json",
+      "kind": "file",
+      "sha256": "247009a1f6308bef275375c3243d7f2e209533fdeafa14ab15c7a793a7ed4512"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/task-envelope-bad-candidate.json",
+      "kind": "file",
+      "sha256": "cc5d6194bec7be9bf31295eece8f7fc7f7e20d2579c172790cefaf12ac5a1499"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/task-envelope-bad-sha.json",
+      "kind": "file",
+      "sha256": "5a100be0b4c8b1052923ffe1c6138fa9798be989408304526e53c6ff6c8ff374"
+    },
+    {
+      "path": "packages/contracts/fixtures/invalid/task-envelope-unknown-key.json",
+      "kind": "file",
+      "sha256": "921c4ba25b90608b85aeee567b830e826221361c3f49374ece4b9d0136ab76c8"
+    },
+    {
+      "path": "packages/contracts/fixtures/valid/producer-result.json",
+      "kind": "file",
+      "sha256": "6611b90d41418952919c6c9a515b627d4d225527557203a47aa32ac32cf4b3f2"
+    },
+    {
+      "path": "packages/contracts/fixtures/valid/rubric-defaults.json",
+      "kind": "file",
+      "sha256": "b809893116a7ac341ee57cc8d8e8bbce52d8ba2c48f844818daac5a02e130968"
+    },
+    {
+      "path": "packages/contracts/fixtures/valid/rubric.json",
+      "kind": "file",
+      "sha256": "6c1ab3b5546706c6cbe953f5abeab6ee6a5aee75c14f1165d9d07a29cbe9c019"
+    },
+    {
+      "path": "packages/contracts/fixtures/valid/score-result-blocked.json",
+      "kind": "file",
+      "sha256": "8f043f80a53a6bc588853c0fd93e1dae01dbdc7fb2300528ac15afda460e6a6a"
+    },
+    {
+      "path": "packages/contracts/fixtures/valid/score-result-four-with-finding.json",
+      "kind": "file",
+      "sha256": "8cd50015c4fb5ea3865835674c371793ab94652f4b6b412351fdcad4994139bc"
+    },
+    {
+      "path": "packages/contracts/fixtures/valid/score-result.json",
+      "kind": "file",
+      "sha256": "115b7fdc8a634fb83a5df4c813897e85ea0fc4e9b31ee95a28635293eeb5fcfc"
+    },
+    {
+      "path": "packages/contracts/fixtures/valid/task-envelope.json",
+      "kind": "file",
+      "sha256": "73092a178d6cb474616f83e243a9617bcc998528106cd021f047f74b96962a51"
+    },
+    {
+      "path": "packages/contracts/schemas/producer-result.schema.json",
+      "kind": "file",
+      "sha256": "e057d671abc5b2d4f9d29ebcde81b20ea1b1593fb2cc12035c178967741bb627"
+    },
+    {
+      "path": "packages/contracts/schemas/rubric.schema.json",
+      "kind": "file",
+      "sha256": "551b3764410e4244ca519e54817ee31a1c48e83a5d0cf3d21b0fe15165d65c35"
+    },
+    {
+      "path": "packages/contracts/schemas/score-result.schema.json",
+      "kind": "file",
+      "sha256": "7ddd0b700cce027a78e62a8f4f4e3917a0b3fc76486947b9db31205dd3202bb4"
+    },
+    {
+      "path": "packages/contracts/schemas/task.schema.json",
+      "kind": "file",
+      "sha256": "6cd309b50bc89b4499a8731ce1a824d6f7fda6264a14f833a054cf1d91167a64"
+    },
+    {
+      "path": "packages/kernel/src/rubrics.ts",
+      "kind": "file",
+      "sha256": "f7fc94923295e82682119e20a70f8ad6874581415048bb3a16275a3205703fdb"
+    },
+    {
+      "path": "test/fixtures/r1.5/blocked.rubric.yaml",
+      "kind": "file",
+      "sha256": "49e8b5a9b228596366bb01e0aab51d2f3b139b99d1df1f457e95c0fb378d2f6f"
+    },
+    {
+      "path": "test/fixtures/r1.5/invalid.rubric.yaml",
+      "kind": "file",
+      "sha256": "d7445a9dc05441f1e673aecb3dbd570765a57f4cfabf4626ec0fe5872f288865"
+    },
+    {
+      "path": "test/fixtures/r1.5/spec.rubric.yaml",
+      "kind": "file",
+      "sha256": "abdc8cc1b04e90aae474753c5cf22f330f1249a9392f3758a3f6995636b98a8e"
+    },
+    {
+      "path": "test/fixtures/r2.0a1/rubrics/build.yaml",
+      "kind": "file",
+      "sha256": "76249d62723306a00b98f4faa143fd75279fc132d6240fbb3c7d2f57beac8310"
+    },
+    {
+      "path": "test/fixtures/r2.0a1/rubrics/plan.yaml",
+      "kind": "file",
+      "sha256": "d3b22c049831c7e129dd40d106ccd3dfda22b3e00cf4640bc8cf4d7f78626a2f"
+    },
+    {
+      "path": "test/fixtures/r2.0a1/rubrics/spec.yaml",
+      "kind": "file",
+      "sha256": "b6e1ad4d322052720b8dcee6b69fc0e6ef75cc4da7410d0ce7dec1267cdb6562"
+    },
+    {
+      "path": "test/fixtures/r2.2/spec.rubric.yaml",
+      "kind": "file",
+      "sha256": "abdc8cc1b04e90aae474753c5cf22f330f1249a9392f3758a3f6995636b98a8e"
+    },
+    {
+      "path": "test/kernel",
+      "kind": "directory"
+    },
+    {
+      "path": "test/kernel/decision-rubrics.test.ts",
+      "kind": "file",
+      "sha256": "5f8c307fed8e23b9c7deb365aafeecabffdb91ebac5ec9f9e5fad24ba3a0b914"
+    },
+    {
+      "path": "test/kernel/decision-scoring.test.ts",
+      "kind": "file",
+      "sha256": "c45dc7af8e4f0af80958740479af6fb839ad12a67ad0dcbf5bbc63d568fe1d72"
+    },
+    {
+      "path": "test/kernel/decision-selection.test.ts",
+      "kind": "file",
+      "sha256": "f871f38ef45cfb877c055fd396fbca4f8ec63e4ba4225a3f7153903ac5e464e7"
+    },
+    {
+      "path": "test/kernel/foundation-commands.test.ts",
+      "kind": "file",
+      "sha256": "08a3140d54b0430e4f514a38a4382a02eeb2103ff0d967afa36c6fcf2814c837"
+    },
+    {
+      "path": "test/kernel/foundation-problems.test.ts",
+      "kind": "file",
+      "sha256": "d2f7911c638e0438a61accf5fa9530c0a184da958f445090d96ab57a64c6b46c"
+    },
+    {
+      "path": "test/kernel/foundation-rounds.test.ts",
+      "kind": "file",
+      "sha256": "5cd73eb5256580386c5d0cdd31b17c5d1d131731c63bdb031483fa9d52769229"
+    },
+    {
+      "path": "test/kernel/foundation-scheduler.test.ts",
+      "kind": "file",
+      "sha256": "db4d5552791d2d98b6c15a22f1c9a62103d4908215273f207ae22956e5592562"
+    },
+    {
+      "path": "test/kernel/foundation-workflow.test.ts",
+      "kind": "file",
+      "sha256": "4d2a4c39e04985572d1a0957f3c1af63618fb67f2107456e48c9c34c16c2c931"
+    }
+  ],
+  "notes": [
+    "kernel/fixtures has 7 YAML files representing 6 distinct rubrics: r1.5-spec.rubric.yaml and r2.2-spec.rubric.yaml are byte-identical.",
+    "outcome: ok for a normal reference result (including Block/RecordViolation workflow decisions, gate failures and ineligible selections); error for a thrown RubricError/ScoreError/SelectionError, a null command parse, a non-null validate error string, a refused applyIntent (ok=false) or a blocked score total error."
   ]
 }

@@ -21,6 +21,23 @@ const EVENT_TYPES: &[&str] = &[
     "problem-classify",
     "problem-signature",
 ];
+const REQUIRED_CATEGORIES: &[(&str, usize)] = &[
+    ("rubric-parse", 3),
+    ("scoring", 5),
+    ("canonical-json", 6),
+    ("gates", 4),
+    ("rounds", 4),
+    ("commands", 5),
+    ("selection", 5),
+    ("workflow", 6),
+    ("problems", 4),
+    ("scheduler", 2),
+    ("events", 8),
+];
+const REQUIRED_HALF_EVEN: &[(&str, f64)] = &[
+    ("kernel/scoring/half-even-56.25-to-56.2", 56.2),
+    ("kernel/scoring/half-even-18.75-to-18.8", 18.8),
+];
 
 fn conformance_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -58,7 +75,12 @@ fn is_neutral_relative_path(value: &str) -> bool {
         && !value.contains('\0')
 }
 
-fn source_ok(source: &Value, manifest_commit: &str, label: &str) {
+fn source_ok(
+    source: &Value,
+    manifest_commit: &str,
+    inventory: &BTreeMap<String, String>,
+    label: &str,
+) {
     let object = source
         .as_object()
         .unwrap_or_else(|| panic!("{label}: source must be an object"));
@@ -75,6 +97,89 @@ fn source_ok(source: &Value, manifest_commit: &str, label: &str) {
         is_neutral_relative_path(path),
         "{label}: source.path must be a neutral relative path, got {path:?}"
     );
+    let kind = inventory.get(path).unwrap_or_else(|| {
+        panic!("{label}: source.path is not in manifest reference_sources: {path}")
+    });
+    assert!(
+        matches!(kind.as_str(), "file" | "directory"),
+        "{label}: reference source has unknown kind {kind}"
+    );
+}
+
+fn derived_outcome(vector: &Value, label: &str) -> &'static str {
+    let category = vector
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{label}: missing category"));
+    let expected = vector
+        .get("expected")
+        .unwrap_or_else(|| panic!("{label}: missing expected"));
+    let has_error = |key: &str| {
+        expected
+            .get(key)
+            .map(|value| !value.is_null())
+            .unwrap_or(false)
+    };
+    match category {
+        "rubric-parse" | "scoring" | "selection"
+            if has_error("error") || has_error("totalError") =>
+        {
+            "error"
+        }
+        "rubric-parse" | "scoring" | "selection" => "ok",
+        "commands" => {
+            if has_error("error") {
+                return "error";
+            }
+            if let Some(errors) = expected.get("errors").and_then(Value::as_array) {
+                if errors.iter().any(|value| !value.is_null()) {
+                    return "error";
+                }
+            }
+            if let Some(commands) = expected.get("commands").and_then(Value::as_array) {
+                if commands.iter().any(Value::is_null) {
+                    return "error";
+                }
+            }
+            if expected.get("ok").and_then(Value::as_bool) == Some(false) {
+                return "error";
+            }
+            if let Some(results) = expected.get("results").and_then(Value::as_array) {
+                if results
+                    .iter()
+                    .any(|result| result.get("ok").and_then(Value::as_bool) == Some(false))
+                {
+                    return "error";
+                }
+            }
+            "ok"
+        }
+        "gates" | "rounds" | "workflow" | "problems" | "scheduler" | "canonical-json" => "ok",
+        "events" => {
+            let event_type = vector.get("type").and_then(Value::as_str).unwrap_or("");
+            match event_type {
+                "command-parse" if expected.get("command").map(Value::is_null).unwrap_or(false) => {
+                    "error"
+                }
+                "command-parse" => "ok",
+                "command-validate" if has_error("error") => "error",
+                "command-validate" => "ok",
+                "card-intent"
+                    if expected
+                        .get("result")
+                        .and_then(|result| result.get("ok"))
+                        .and_then(Value::as_bool)
+                        == Some(false) =>
+                {
+                    "error"
+                }
+                "card-intent" => "ok",
+                "workflow-decision" | "problem-classify" | "problem-signature" => "ok",
+                _ => "ok",
+            }
+        }
+        _ => "ok",
+    }
 }
 
 fn collect_files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) {
@@ -105,6 +210,7 @@ fn vector_categories(vectors: &[Value], label: &str) -> BTreeMap<String, usize> 
 fn validate_vector(
     vector: &Value,
     manifest_commit: &str,
+    inventory: &BTreeMap<String, String>,
     label: &str,
     seen_ids: &mut BTreeSet<String>,
 ) {
@@ -139,9 +245,33 @@ fn validate_vector(
         matches!(outcome, "ok" | "error"),
         "{label} ({id}): outcome must be ok or error"
     );
+    let expected_outcome = derived_outcome(vector, &format!("{label} ({id})"));
+    assert_eq!(
+        outcome, expected_outcome,
+        "{label} ({id}): outcome contradicts the vector result semantics"
+    );
+    if category == "rubric-parse" {
+        if let Some(fixture) = object
+            .get("expected")
+            .and_then(|expected| expected.get("fixture"))
+        {
+            let fixture = fixture
+                .as_str()
+                .unwrap_or_else(|| panic!("{label} ({id}): fixture path must be a string"));
+            assert!(
+                fixture.starts_with("kernel/fixtures/") && is_neutral_relative_path(fixture),
+                "{label} ({id}): fixture path must be under kernel/fixtures/"
+            );
+            assert!(
+                conformance_root().join(fixture).is_file(),
+                "{label} ({id}): fixture file does not exist: {fixture}"
+            );
+        }
+    }
     source_ok(
         object.get("source").expect("source"),
         manifest_commit,
+        inventory,
         &format!("{label} ({id})"),
     );
 }
@@ -283,6 +413,50 @@ fn manifest_hashes_cover_the_whole_corpus() {
         Some("archive/ts-pre-rust")
     );
 
+    let mut inventory: BTreeMap<String, String> = BTreeMap::new();
+    let reference_sources = manifest
+        .get("reference_sources")
+        .and_then(Value::as_array)
+        .expect("manifest reference_sources");
+    assert!(
+        !reference_sources.is_empty(),
+        "manifest must list the archived reference sources"
+    );
+    for entry in reference_sources {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .expect("reference_sources path");
+        assert!(
+            is_neutral_relative_path(path),
+            "reference_sources path must be neutral and relative: {path:?}"
+        );
+        let kind = entry
+            .get("kind")
+            .and_then(Value::as_str)
+            .expect("reference_sources kind");
+        assert!(
+            matches!(kind, "file" | "directory"),
+            "{path}: reference source kind must be file or directory"
+        );
+        if kind == "file" {
+            let hash = entry
+                .get("sha256")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{path}: reference file source needs sha256"));
+            assert!(
+                is_sha256_hex(hash),
+                "{path}: reference source sha256 invalid"
+            );
+        }
+        assert!(
+            inventory
+                .insert(path.to_string(), kind.to_string())
+                .is_none(),
+            "duplicate reference_sources entry {path}"
+        );
+    }
+
     let files = manifest
         .get("files")
         .and_then(Value::as_array)
@@ -333,6 +507,7 @@ fn manifest_hashes_cover_the_whole_corpus() {
         source_ok(
             entry.get("source").expect("manifest file source"),
             schema_commit,
+            &inventory,
             path,
         );
     }
@@ -416,6 +591,22 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
         .get("required_categories")
         .and_then(Value::as_object)
         .expect("manifest required_categories");
+    let mut inventory: BTreeMap<String, String> = BTreeMap::new();
+    for entry in manifest
+        .get("reference_sources")
+        .and_then(Value::as_array)
+        .expect("manifest reference_sources")
+    {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .expect("reference_sources path");
+        let kind = entry
+            .get("kind")
+            .and_then(Value::as_str)
+            .expect("reference_sources kind");
+        inventory.insert(path.to_string(), kind.to_string());
+    }
 
     let kernel = read_json(&root.join("kernel/vectors.json"));
     let kernel_vectors = kernel.as_array().expect("kernel vectors array");
@@ -439,13 +630,25 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
 
     let mut seen_ids = BTreeSet::new();
     for vector in kernel_vectors {
-        validate_vector(vector, &manifest_commit, "kernel", &mut seen_ids);
+        validate_vector(
+            vector,
+            &manifest_commit,
+            &inventory,
+            "kernel",
+            &mut seen_ids,
+        );
     }
     for vector in canonical_vectors {
-        validate_vector(vector, &manifest_commit, "canonical", &mut seen_ids);
+        validate_vector(
+            vector,
+            &manifest_commit,
+            &inventory,
+            "canonical",
+            &mut seen_ids,
+        );
     }
     for (index, event) in event_vectors.iter().enumerate() {
-        validate_vector(event, &manifest_commit, "events", &mut seen_ids);
+        validate_vector(event, &manifest_commit, &inventory, "events", &mut seen_ids);
         let object = event.as_object().expect("event object");
         assert_eq!(
             object.get("category").and_then(Value::as_str),
@@ -484,12 +687,40 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
     for (category, count) in vector_categories(&event_vectors, "events") {
         *counts.entry(category).or_insert(0) += count;
     }
-    for (category, minimum) in required {
-        let minimum = minimum.as_u64().expect("minimum count") as usize;
-        let actual = counts.get(category).copied().unwrap_or(0);
+    for (category, minimum) in REQUIRED_CATEGORIES {
+        let actual = counts.get(*category).copied().unwrap_or(0);
         assert!(
-            actual >= minimum,
+            actual >= *minimum,
             "coverage: category {category} has {actual} vectors, expected at least {minimum}"
+        );
+        let manifest_minimum = required
+            .get(*category)
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                panic!("coverage: manifest required_categories is missing {category}")
+            }) as usize;
+        assert!(
+            manifest_minimum >= *minimum,
+            "coverage: manifest minimum for {category} ({manifest_minimum}) weakens the fixed minimum ({minimum})"
+        );
+    }
+    for (id, expected_total) in REQUIRED_HALF_EVEN {
+        let found = kernel_vectors
+            .iter()
+            .find(|vector| vector.get("id").and_then(Value::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("coverage: mandatory half-even vector missing: {id}"));
+        assert_eq!(
+            found.get("category").and_then(Value::as_str),
+            Some("scoring"),
+            "coverage: {id} must remain in category scoring"
+        );
+        assert_eq!(
+            found
+                .get("expected")
+                .and_then(|expected| expected.get("total"))
+                .and_then(Value::as_f64),
+            Some(*expected_total),
+            "coverage: {id} expected total"
         );
     }
 

@@ -471,5 +471,50 @@
       "path": "test/fixtures/r2.0a1/rubrics/spec.yaml",
       "detail": "canonical object uses stable key order independent of input JSON key order"
     }
+  },
+  {
+    "id": "canonical/sections-non-ascii-normalized",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70,
+      "tie_margin": 5,
+      "required_sections": [
+        "  ÉTICA  ",
+        "AÇÃO",
+        "requisitos"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":5,\"required_sections\":[\"ação\",\"requisitos\",\"ética\"],\"max_bytes\":4096}",
+      "digest": "606c28130051be28c078c7800cb14bf78d12e30902e6363449f0f0d5e3399991"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "non-ASCII sections trimmed, lowercased and sorted in canonical JSON"
+    }
   }
 ]

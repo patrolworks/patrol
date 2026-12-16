@@ -1,6 +1,7 @@
 // Recompute the neutral conformance corpus against the frozen TypeScript reference.
 // The reference checkout lives outside the public repository; set PATROL_REFERENCE_DIR to its root.
-import { readFileSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -37,6 +38,25 @@ const eventLines = readFileSync(join(repoRoot, "conformance/events/vectors.jsonl
   .split("\n")
   .map((line) => JSON.parse(line));
 
+// Fixed coverage contract: a tampered manifest cannot relax these requirements.
+const REQUIRED_CATEGORIES = {
+  "rubric-parse": 3,
+  scoring: 5,
+  "canonical-json": 6,
+  gates: 4,
+  rounds: 4,
+  commands: 5,
+  selection: 5,
+  workflow: 6,
+  problems: 4,
+  scheduler: 2,
+  events: 8,
+};
+const REQUIRED_HALF_EVEN = {
+  "kernel/scoring/half-even-56.25-to-56.2": 56.2,
+  "kernel/scoring/half-even-18.75-to-18.8": 18.8,
+};
+
 let checked = 0;
 const failures = [];
 function check(condition, message) {
@@ -65,15 +85,93 @@ function expectEqual(actual, expected, label) {
   checked += 1;
   return true;
 }
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const outcomeFrom = (failed) => (failed ? "error" : "ok");
+const errorInfo = (fn) => {
+  try {
+    return { value: fn() };
+  } catch (error) {
+    const code =
+      error.name === "RubricError"
+        ? "rubric"
+        : error.name === "ScoreError"
+          ? "score"
+          : error.name === "SelectionError"
+            ? "selection"
+            : "other";
+    return { error: code, message: error.message };
+  }
+};
 
-// 1. Archive provenance: copied data files are byte-identical to the frozen reference.
+// 0. Fixed category coverage and mandatory half-even ids, independent of manifest edits.
+const counts = {};
+for (const vector of [...kernel, ...canonical, ...eventLines]) {
+  counts[vector.category] = (counts[vector.category] ?? 0) + 1;
+}
+for (const [category, minimum] of Object.entries(REQUIRED_CATEGORIES)) {
+  check(
+    (counts[category] ?? 0) >= minimum,
+    `coverage: category ${category} has ${counts[category] ?? 0} vectors, expected at least ${minimum}`,
+  );
+}
+for (const [id, expectedTotal] of Object.entries(REQUIRED_HALF_EVEN)) {
+  const found = kernel.find((vector) => vector.id === id);
+  check(Boolean(found), `coverage: mandatory half-even vector missing: ${id}`);
+  if (found) {
+    check(found.category === "scoring", `coverage: ${id} must stay in category scoring`);
+    expectEqual(found.expected?.total, expectedTotal, `coverage: ${id} total`);
+  }
+}
+
+// 1. Archive provenance: manifest source inventory and copied data files are verified against the archive.
 const archiveCommit = manifest.source.archive_commit;
 check(archiveCommit === "58e56cc504e5e082cbf4a0606185dfda731a1f7e", "archive commit pin");
+const inventory = new Map();
+for (const entry of manifest.reference_sources ?? []) {
+  check(typeof entry.path === "string" && entry.path.length > 0, "reference_sources path");
+  check(!inventory.has(entry.path), `duplicate reference_sources path ${entry.path}`);
+  inventory.set(entry.path, entry);
+  const target = join(ref, entry.path);
+  const present = existsSync(target);
+  check(present, `reference source missing in archive: ${entry.path}`);
+  if (!present) continue;
+  if (entry.kind === "file") {
+    check(statSync(target).isFile(), `reference source is not a file: ${entry.path}`);
+    if (statSync(target).isFile()) {
+      expectEqual(sha256(readFileSync(target)), entry.sha256, `reference source hash ${entry.path}`);
+    }
+  } else if (entry.kind === "directory") {
+    check(statSync(target).isDirectory(), `reference source is not a directory: ${entry.path}`);
+  } else {
+    check(false, `reference source has unknown kind ${entry.kind}: ${entry.path}`);
+  }
+}
+function checkSource(source, label) {
+  const path = source?.path;
+  check(typeof path === "string" && path.length > 0, `${label}: source.path missing`);
+  check(path !== undefined && inventory.has(path), `${label}: source.path not in reference_sources: ${path}`);
+  if (path !== undefined && existsSync(join(ref, path))) checked += 1;
+  else failures.push(`${label}: source.path does not exist in reference: ${path}`);
+}
 for (const entry of manifest.files) {
+  checkSource(entry.source, `manifest file ${entry.path}`);
   if (!entry.archive_path) continue;
   const archived = readFileSync(join(ref, entry.archive_path), "utf8");
   const copied = readFileSync(join(repoRoot, "conformance", entry.path), "utf8");
   expectEqual(copied, archived, `byte-identical provenance ${entry.path}`);
+}
+// Note: 7 rubric fixture files represent 6 distinct rubrics.
+{
+  const dir = join(repoRoot, "conformance/kernel/fixtures");
+  const names = readdirSync(dir).sort();
+  const contents = new Set(names.map((name) => readFileSync(join(dir, name), "utf8")));
+  check(names.length === 7, "rubric fixtures: expected 7 files");
+  check(contents.size === 6, "rubric fixtures: expected 6 distinct rubrics");
+  expectEqual(
+    readFileSync(join(dir, "r1.5-spec.rubric.yaml"), "utf8"),
+    readFileSync(join(dir, "r2.2-spec.rubric.yaml"), "utf8"),
+    "rubric fixtures: r1.5-spec and r2.2-spec are byte-identical",
+  );
 }
 
 // 2. Contract fixtures: valid accepted, invalid refused, schemas match the reference source of truth.
@@ -133,43 +231,16 @@ for (const file of readdirSync(join(repoRoot, "conformance/kernel/fixtures")).so
 
 // 4. Kernel vectors.
 const baseHead = "a".repeat(40);
-const sourceRubric = (raw) => parseRubric(raw);
-const scoreContext = (vector, raw, digest) => {
-  if (vector.input.context) return vector.input.context;
-  const rubric = sourceRubric(vector.input.rubric);
-  return {
-    expectedCandidate: raw?.candidate ?? "candidate-a",
-    expectedExecutionId: "exec-1",
-    expectedStage: raw?.stage ?? "spec-review",
-    expectedInputs: raw?.inputs ?? [{ kind: "spec", id: "spec-1", sha256: "e".repeat(64) }],
-    expectedHeadSha: raw?.observed_head_sha ?? baseHead,
-    rubric: rubric.stage,
-    digest,
-  };
-};
-const errorInfo = (fn) => {
-  try {
-    return { value: fn() };
-  } catch (error) {
-    const code =
-      error.name === "RubricError"
-        ? "rubric"
-        : error.name === "ScoreError"
-          ? "score"
-          : error.name === "SelectionError"
-            ? "selection"
-            : "other";
-    return { error: code, message: error.message };
-  }
-};
-
 for (const vector of kernel) {
   const label = vector.id;
   const input = vector.input;
   const expected = vector.expected;
+  checkSource(vector.source, label);
+  let derivedOutcome = "ok";
   if (vector.category === "rubric-parse") {
     const outcome = errorInfo(() => parseRubric(input));
-    if (vector.outcome === "error") {
+    derivedOutcome = outcomeFrom(Boolean(outcome.error));
+    if (outcome.error) {
       expectEqual({ error: outcome.error, message: outcome.message }, expected, label);
     } else {
       const rubric = outcome.value;
@@ -182,12 +253,31 @@ for (const vector of kernel) {
         categoryIds: rubric.categories.map((c) => c.id),
         scopeWeight: categoryById(rubric, "scope").weight,
         digest: rubricSha256(rubric),
-        fixture: expected.fixture,
       };
+      const compared = { ...expected };
+      if ("fixture" in compared) {
+        const fixture = compared.fixture;
+        delete compared.fixture;
+        check(
+          typeof fixture === "string" && fixture.startsWith("kernel/fixtures/"),
+          `${label}: fixture path must be under kernel/fixtures/`,
+        );
+        if (typeof fixture === "string") {
+          const fixturePath = join(repoRoot, "conformance", fixture);
+          check(existsSync(fixturePath), `${label}: fixture file missing: ${fixture}`);
+          if (existsSync(fixturePath)) {
+            expectEqual(
+              Bun.YAML.parse(readFileSync(fixturePath, "utf8")),
+              input,
+              `${label}: fixture contents`,
+            );
+          }
+        }
+      }
       const projected = Object.fromEntries(
-        Object.keys(expected).map((key) => [key, actual[key]]),
+        Object.keys(compared).map((key) => [key, actual[key]]),
       );
-      expectEqual(projected, expected, label);
+      expectEqual(projected, compared, label);
     }
   } else if (vector.category === "scoring") {
     const rubric = parseRubric(input.rubric);
@@ -195,36 +285,42 @@ for (const vector of kernel) {
     const outcome = errorInfo(() => parseScoreResult(rubric, digest, input.score, input.context));
     if (expected.status === "blocked" && expected.totalError) {
       const parsed = outcome.value;
-      expectEqual(
-        { status: parsed.status, totalError: errorInfo(() => total(rubric, parsed)) },
-        expected,
-        label,
-      );
-      continue;
-    }
-    if (vector.outcome === "error") {
-      expectEqual({ error: outcome.error, message: outcome.message }, expected, label);
-      continue;
-    }
-    const parsed = outcome.value;
-    if (expected.belowFloor) {
+      const totalOutcome = errorInfo(() => total(rubric, parsed));
+      derivedOutcome = outcomeFrom(Boolean(totalOutcome.error));
       expectEqual(
         {
-          belowFloor: belowFloor(rubric, parsed),
-          blocking: blockingFindings(parsed).length,
-          major: majorFindings(parsed).length,
+          status: parsed.status,
+          totalError: totalOutcome.error
+            ? { error: totalOutcome.error, message: totalOutcome.message }
+            : totalOutcome.value,
         },
         expected,
         label,
       );
-      continue;
+    } else if (outcome.error) {
+      derivedOutcome = "error";
+      expectEqual({ error: outcome.error, message: outcome.message }, expected, label);
+    } else {
+      const parsed = outcome.value;
+      if (expected.belowFloor) {
+        expectEqual(
+          {
+            belowFloor: belowFloor(rubric, parsed),
+            blocking: blockingFindings(parsed).length,
+            major: majorFindings(parsed).length,
+          },
+          expected,
+          label,
+        );
+      } else {
+        const wire = scoreWire(parsed);
+        const actual = { total: total(rubric, parsed), adjusted: parsed.adjusted };
+        if ("clarityScore" in expected) actual.clarityScore = parsed.categories.clarity.score;
+        if ("wireClarityScore" in expected) actual.wireClarityScore = wire.categories.clarity.score;
+        if ("wireHasAdjusted" in expected) actual.wireHasAdjusted = Object.hasOwn(wire, "adjusted");
+        expectEqual(actual, expected, label);
+      }
     }
-    const wire = scoreWire(parsed);
-    const actual = { total: total(rubric, parsed), adjusted: parsed.adjusted };
-    if ("clarityScore" in expected) actual.clarityScore = parsed.categories.clarity.score;
-    if ("wireClarityScore" in expected) actual.wireClarityScore = wire.categories.clarity.score;
-    if ("wireHasAdjusted" in expected) actual.wireHasAdjusted = Object.hasOwn(wire, "adjusted");
-    expectEqual(actual, expected, label);
   } else if (vector.category === "gates") {
     let actual;
     switch (input.op) {
@@ -240,32 +336,12 @@ for (const vector of kernel) {
       case "requirementsGate":
         actual = gates.requirementsGate(input.text);
         break;
-      case "maxSizeGate": {
-        const result = gates.maxSizeGate(input.text, input.maxBytes);
-        actual = expected.detailContains
-          ? { id: result.id, passed: result.passed, detailContains: expected.detailContains }
-          : result;
-        if (expected.detailContains) {
-          check(result.detail.includes(expected.detailContains), `${label}: detail`);
-        }
+      case "maxSizeGate":
+        actual = gates.maxSizeGate(input.text, input.maxBytes);
         break;
-      }
-      case "runGates": {
-        const rubric = parseRubric(input.rubric);
-        const facts = { ...input.facts };
-        const results = gates.runGates(rubric, facts);
-        if (expected.detailContains) {
-          check(results[0].passed === expected.passed, `${label}: passed`);
-          check(
-            results[0].detail.includes(expected.detailContains),
-            `${label}: detail ${results[0].detail}`,
-          );
-          actual = { ...expected };
-        } else {
-          actual = results;
-        }
+      case "runGates":
+        actual = gates.runGates(parseRubric(input.rubric), { ...input.facts });
         break;
-      }
       default:
         actual = { unsupported: input.op };
     }
@@ -303,14 +379,20 @@ for (const vector of kernel) {
   } else if (vector.category === "commands") {
     let actual;
     switch (input.op) {
-      case "parse-many":
+      case "parse-many": {
+        const parsed = input.bodies.map((body) => commands.parse(body));
+        derivedOutcome = outcomeFrom(parsed.some((entry) => entry === null));
         actual = vector.outcome === "error"
-          ? { commands: input.bodies.map((body) => commands.parse(body)), error: "not-a-command" }
-          : { commands: input.bodies.map((body) => commands.parse(body)) };
+          ? { commands: parsed, error: "not-a-command" }
+          : { commands: parsed };
         break;
-      case "validate-many":
-        actual = { errors: input.commands.map((command) => commands.validate(command)) };
+      }
+      case "validate-many": {
+        const errors = input.commands.map((command) => commands.validate(command));
+        derivedOutcome = outcomeFrom(errors.some((entry) => entry !== null));
+        actual = { errors };
         break;
+      }
       case "authorize-many": {
         const operators = new Set(input.operators);
         actual = {
@@ -324,14 +406,20 @@ for (const vector of kernel) {
         };
         break;
       }
-      case "applyIntent":
-        actual = commands.applyIntent(input.intent, input.card);
+      case "applyIntent": {
+        const result = commands.applyIntent(input.intent, input.card);
+        derivedOutcome = outcomeFrom(result.ok === false);
+        actual = result;
         break;
-      case "applyIntent-many":
-        actual = {
-          results: input.cases.map((entry) => commands.applyIntent(entry.intent, entry.card)),
-        };
+      }
+      case "applyIntent-many": {
+        const results = input.cases.map((entry) =>
+          commands.applyIntent(entry.intent, entry.card),
+        );
+        derivedOutcome = outcomeFrom(results.some((entry) => entry.ok === false));
+        actual = { results };
         break;
+      }
       case "state-columns":
         actual = {
           columns: input.states.map((state) => commands.columnOf(state)),
@@ -368,19 +456,19 @@ for (const vector of kernel) {
       });
       return select(rubric, evidence);
     });
-    if (vector.outcome === "error") {
+    derivedOutcome = outcomeFrom(Boolean(outcome.error));
+    if (outcome.error) {
       expectEqual({ error: outcome.error, message: outcome.message }, expected, label);
     } else {
       const actual = { ...outcome.value };
       if ("total" in expected) {
-        const rubricTotal = parseRubric(input.rubric);
         const parsed = parseScoreResult(
-          rubricTotal,
+          rubric,
           digest,
           input.candidates[0].score,
           { ...input.expectation, expectedCandidate: input.candidates[0].score.candidate },
         );
-        actual.total = total(rubricTotal, parsed);
+        actual.total = total(rubric, parsed);
       }
       expectEqual(actual, expected, label);
     }
@@ -475,10 +563,12 @@ for (const vector of kernel) {
   } else {
     failures.push(`unknown kernel vector category ${vector.category}`);
   }
+  expectEqual(vector.outcome, derivedOutcome, `${label}: derived outcome`);
 }
 
 // 5. Canonical JSON / digest vectors.
 for (const vector of canonical) {
+  checkSource(vector.source, vector.id);
   const rubric = parseRubric(vector.input);
   const normalized = {
     schema: rubric.schema,
@@ -501,6 +591,7 @@ for (const vector of canonical) {
   };
   const actual = { canonical: JSON.stringify(normalized), digest: rubricSha256(rubric) };
   expectEqual(actual, vector.expected, vector.id);
+  expectEqual(vector.outcome, "ok", `${vector.id}: derived outcome`);
 }
 
 // 6. JSONL event vectors.
@@ -519,17 +610,28 @@ for (const [index, event] of eventLines.entries()) {
   check(eventTypes.has(event.type), `${label}: unknown event type ${event.type}`);
   check(event.category === "events", `${label}: category`);
   check(Boolean(event.source?.archive_commit && event.source?.path), `${label}: source`);
+  checkSource(event.source, label);
   let actual;
+  let derivedOutcome = "ok";
   switch (event.type) {
-    case "command-parse":
-      actual = { command: commands.parse(event.input.body) };
+    case "command-parse": {
+      const command = commands.parse(event.input.body);
+      actual = { command };
+      derivedOutcome = outcomeFrom(command === null);
       break;
-    case "command-validate":
-      actual = { error: commands.validate(event.input.command) };
+    }
+    case "command-validate": {
+      const error = commands.validate(event.input.command);
+      actual = { error };
+      derivedOutcome = outcomeFrom(error !== null);
       break;
-    case "card-intent":
-      actual = { result: commands.applyIntent(event.input.intent, event.input.card) };
+    }
+    case "card-intent": {
+      const result = commands.applyIntent(event.input.intent, event.input.card);
+      actual = { result };
+      derivedOutcome = outcomeFrom(result.ok === false);
       break;
+    }
     case "workflow-decision":
       actual = {
         decision: workflow.decide(event.input.cursor, event.input.outcome, event.input.rules),
@@ -545,6 +647,7 @@ for (const [index, event] of eventLines.entries()) {
       actual = null;
   }
   expectEqual(actual, event.expected, label);
+  expectEqual(event.outcome, derivedOutcome, `${label}: derived outcome`);
 }
 
 const versions = {
