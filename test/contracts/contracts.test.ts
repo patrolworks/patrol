@@ -109,6 +109,17 @@ describe("valid fixtures", () => {
     expect(assertTaskEnvelope(value).candidate).toBe("A");
   });
 
+  test("TaskEnvelope accepts an opaque reviewer candidateId", () => {
+    const value = json<Record<string, unknown>>("fixtures/valid/task-envelope.json");
+    const opaque = { ...value, candidate: "c-0123456789abcdef" };
+    expect(validateTaskEnvelope(opaque)).toEqual([]);
+    expect(assertTaskEnvelope(opaque).candidate).toBe("c-0123456789abcdef");
+    const empty = { ...value, candidate: "" };
+    expect(validateTaskEnvelope(empty).length).toBeGreaterThan(0);
+    const long = { ...value, candidate: `${"c-0123456789abcdef"}${"x".repeat(64)}` };
+    expect(validateTaskEnvelope(long).length).toBeGreaterThan(0);
+  });
+
   test("ProducerResult", () => {
     const value = json("fixtures/valid/producer-result.json");
     expect(validateProducerResult(value)).toEqual([]);
@@ -193,6 +204,12 @@ describe("invalid fixtures are refused with the offending key", () => {
       validate: validateTaskEnvelope,
       assert: assertTaskEnvelope,
       mention: "issue.snapshot_sha256",
+    },
+    {
+      file: "task-envelope-bad-candidate.json",
+      validate: validateTaskEnvelope,
+      assert: assertTaskEnvelope,
+      mention: "candidate",
     },
     {
       file: "producer-result-review-stage.json",

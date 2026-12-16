@@ -160,17 +160,16 @@ export function fakeBlockedScore(
 
 /**
  * Score the artifact against the rubric deterministically. Every category gets 3 or 4 with concrete evidence,
- * derived from the artifact digest, candidate id and category id. An empty artifact produces a canonical blocked
- * result with a prerequisite. The rubric digest and reviewer identity come from the request (receipt/envelope),
- * never recomputed or taken from the producer.
+ * derived from the artifact digest and category id only — never from the candidate id, so the same artifact
+ * always earns the same score no matter which opaque label the round gave it. An empty artifact produces a
+ * canonical blocked result with a prerequisite. The rubric digest and reviewer identity come from the request
+ * (receipt/envelope), never recomputed or taken from the producer.
  */
 export function reviewBlindSpec(request: BlindReviewRequest): ScoreResult {
   if (request.artifact.text.trim().length === 0) return fakeBlockedScore(request);
   const categories: Record<string, { score: number; evidence: string }> = {};
   for (const category of request.rubric.categories) {
-    const hash = fakeSha256(
-      `patrol-fake-review:${request.artifact.digest}:${request.candidateId}:${category.id}`,
-    );
+    const hash = fakeSha256(`patrol-fake-review:${request.artifact.digest}:${category.id}`);
     const score = 3 + (Number.parseInt(hash.slice(0, 2), 16) % 2);
     const evidence = `Fake blind reviewer checked ${request.artifact.kind} ${request.artifact.digest.slice(0, 12)} for candidate ${request.candidateId} on ${category.id}.`;
     categories[category.id] = { score, evidence };

@@ -1,4 +1,8 @@
-/** The R1.5 fake vertical: one card -> one fake Spec candidate -> blind fake review -> persisted decision. */
+/**
+ * The fake Spec vertical: one card -> one to three fake Spec candidates -> blind fake reviews
+ * in opaque order -> one persisted decision. Producer slots (A/B/C) never reach the reviewer:
+ * reviews see only opaque candidate ids derived from the installation-local blind key.
+ */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -28,7 +32,7 @@ import {
   type ScoreResult,
   scoreWire,
 } from "../../kernel/src/scoring.ts";
-import { type Decision, select } from "../../kernel/src/selection.ts";
+import { type CandidateEvidence, type Decision, select } from "../../kernel/src/selection.ts";
 import {
   digestPersona,
   loadPlugins,
@@ -37,12 +41,14 @@ import {
   skillsUsed,
 } from "../../plugins/src/index.ts";
 import {
+  type ArtifactRow,
   type CardRow,
   type ExecutionRow,
   openStore,
   type SelectionRow,
   StoreError,
 } from "../../store/src/index.ts";
+import { ensureBlindKey, loadBlindKey, opaqueIdsFor } from "./blind.ts";
 import { EngineError } from "./errors.ts";
 import { type CardView, readCardView, readReceiptForExecution, stateDbPath } from "./read.ts";
 
@@ -65,7 +71,7 @@ export interface SpecSetup {
   configPath: string;
   config: Config;
   workflow: WorkflowSpec;
-  candidate: ResolvedCandidate;
+  candidates: ResolvedCandidate[];
   reviewer: ResolvedAgent;
   rubricPath: string;
   rubric: Rubric;
@@ -262,18 +268,33 @@ export function loadSpecSetup(options: LoadSpecSetupOptions): SpecSetup {
     );
   }
   const stage = workflow.stages.Spec;
-  if (stage.candidates.length !== 1) {
+  if (stage.candidates.length < 1 || stage.candidates.length > 3) {
     throw new EngineError(
       "workflow",
-      `workflow ${JSON.stringify(workflow.name)} stage Spec must define exactly one candidate; found ${stage.candidates.length}`,
+      `workflow ${JSON.stringify(workflow.name)} stage Spec must define one to three candidates; found ${stage.candidates.length}`,
     );
   }
-  const candidateSpec = stage.candidates[0];
-  if (candidateSpec === undefined) {
-    throw new EngineError(
-      "workflow",
-      `workflow ${JSON.stringify(workflow.name)} has no Spec candidate`,
-    );
+  const seenSlots = new Set<string>();
+  for (const candidateSpec of stage.candidates) {
+    if (!/^[ABC]$/.test(candidateSpec.slot)) {
+      throw new EngineError(
+        "workflow",
+        `workflow ${JSON.stringify(workflow.name)} has a Spec candidate outside slots A/B/C: ${JSON.stringify(candidateSpec.slot)}`,
+      );
+    }
+    if (seenSlots.has(candidateSpec.slot)) {
+      throw new EngineError(
+        "workflow",
+        `workflow ${JSON.stringify(workflow.name)} repeats Spec slot ${JSON.stringify(candidateSpec.slot)}`,
+      );
+    }
+    seenSlots.add(candidateSpec.slot);
+    if (candidateSpec.harness !== "fake") {
+      throw new EngineError(
+        "harness",
+        `candidate harness ${JSON.stringify(candidateSpec.harness)} is not available; this phase runs the deterministic fake harness "fake"`,
+      );
+    }
   }
 
   let plugins: Plugin[];
@@ -283,14 +304,11 @@ export function loadSpecSetup(options: LoadSpecSetupOptions): SpecSetup {
     if (error instanceof EngineError) throw error;
     throw new EngineError("plugin", messageOf(error));
   }
-  const candidate = resolveAgent(candidateSpec, plugins, "candidate");
+  const candidates = stage.candidates.map((candidateSpec) => ({
+    ...resolveAgent(candidateSpec, plugins, "candidate"),
+    slot: candidateSpec.slot,
+  }));
   const reviewer = resolveAgent(stage.reviewer, plugins, "reviewer");
-  if (candidateSpec.harness !== "fake") {
-    throw new EngineError(
-      "harness",
-      `candidate harness ${JSON.stringify(candidateSpec.harness)} is not available; this phase runs the deterministic fake harness "fake"`,
-    );
-  }
   if (stage.reviewer.harness !== "http") {
     throw new EngineError(
       "harness",
@@ -303,7 +321,7 @@ export function loadSpecSetup(options: LoadSpecSetupOptions): SpecSetup {
     configPath: options.configPath,
     config,
     workflow,
-    candidate: { ...candidate, slot: candidateSpec.slot },
+    candidates,
     reviewer,
     rubricPath: loadedRubric.rubricPath,
     rubric: loadedRubric.rubric,
@@ -398,14 +416,48 @@ function specDispatchKey(
   return `${card.key}/${card.generation}/${stage}/${candidateId}/1`;
 }
 
-function decisionReason(decision: Decision, candidateId: string): string {
+/**
+ * Blind review order: by opaque candidate id, never by slot. The ids are keyed hashes, so this
+ * order is uncorrelated with A/B/C; tests pin it with fixed ids.
+ */
+export function sortReviewOrder<T extends { opaqueId: string }>(items: readonly T[]): T[] {
+  return [...items].sort((left, right) =>
+    left.opaqueId < right.opaqueId ? -1 : left.opaqueId > right.opaqueId ? 1 : 0,
+  );
+}
+
+function decisionReason(decision: Decision, slots: readonly string[]): string {
   if (decision.winner !== null) {
     const total = decision.totals[decision.winner] ?? 0;
     const tiebreak = decision.tiebreak === null ? "" : `; tiebreak ${decision.tiebreak}`;
     return `winner ${decision.winner}: eligible; total ${total}${tiebreak}`;
   }
-  const why = decision.reasons[candidateId] ?? "no eligible candidate";
-  return why.startsWith("review blocked:") ? why : `blocked: ${why}`;
+  if (slots.length === 1) {
+    const only = slots[0] ?? "";
+    const why = decision.reasons[only] ?? "no eligible candidate";
+    return why.startsWith("review blocked:") ? why : `blocked: ${why}`;
+  }
+  return `blocked: ${slots.map((slot) => `${slot}=${decision.reasons[slot] ?? "no reason"}`).join("; ")}`;
+}
+
+/** One candidate whose producer finished, with everything the review needs. */
+interface ProducedCandidate {
+  candidate: ResolvedCandidate;
+  slot: string;
+  opaqueId: string;
+  exec: ExecutionRow;
+  artifact: ArtifactRow;
+  artifactText: string;
+  tokens: number;
+  latencySeconds: number;
+}
+
+/** One candidate after its blind review, with the score (if any) it earned. */
+interface ReviewedCandidate extends ProducedCandidate {
+  reviewerExec: ExecutionRow;
+  score: ScoreResult | null;
+  reviewFailed: string | null;
+  gates: GateResult[];
 }
 
 function cursorOf(card: CardRow): CardCursor {
@@ -495,6 +547,17 @@ function runSpecWithStore(input: {
     }
     return { card: current, view: existingView, idempotent: true };
   }
+  // The blind key loads before anything else runs: a fresh card installs it race-safely,
+  // while a card with persisted executions uses the strict loader, so a removed or replaced
+  // key fails closed instead of issuing fresh identities for old rows.
+  const hasExecutions = (existingView?.executions.length ?? 0) > 0;
+  let blindKey: Buffer;
+  try {
+    blindKey = hasExecutions ? loadBlindKey(options.stateDir) : ensureBlindKey(options.stateDir);
+  } catch (error) {
+    if (error instanceof EngineError) throw error;
+    throw new EngineError("blind", messageOf(error));
+  }
   if (card.state !== "backlog" || card.columnName !== "backlog") {
     throw new EngineError(
       "card",
@@ -525,273 +588,394 @@ function runSpecWithStore(input: {
     );
   }
 
-  const slot = setup.candidate.slot;
+  transitionCard(store, currentCard.key, startCursor);
   const headSha = fakeRepositorySha(currentCard.repo, currentCard.key);
-  const candidateExec = startExecution(store, {
-    cardKey: currentCard.key,
-    dispatchKey: specDispatchKey(currentCard, "spec", slot),
-    slot,
-    candidate: setup.candidate.personaName,
-    attempt: 1,
-    round: 1,
-  });
-  let producerAccepted = false;
-  try {
-    transitionCard(store, currentCard.key, startCursor);
-
-    const envelope: TaskEnvelope = {
-      schema_version: 1,
-      execution_id: candidateExec.id,
-      card_id: currentCard.key,
+  const opaqueIds = opaqueIdsFor(
+    blindKey,
+    {
+      cardKey: currentCard.key,
       generation: currentCard.generation,
-      stage: "spec",
-      attempt: 1,
-      candidate: slot as TaskEnvelope["candidate"],
-      issue: {
-        number: fakeIssueNumber(currentCard.key),
-        snapshot_sha256: fakeIssueDigest(currentCard.key),
-      },
-      repository: {
-        base_sha: headSha,
-        expected_head_sha: headSha,
-      },
-      profile: { name: setup.candidate.spec.agent, sha256: setup.candidate.digest },
-      inputs: [],
-      feedback: [],
-      limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
-    };
-    const envelopeErrors = validateTaskEnvelope(envelope);
-    if (envelopeErrors.length > 0) {
-      throw new EngineError("contract", `TaskEnvelope is invalid: ${envelopeErrors.join("; ")}`);
+      round: 1,
+      rubricDigest: setup.rubricDigest,
+    },
+    setup.candidates.map((entry) => entry.slot),
+  );
+  const opaqueOf = (slot: string): string => {
+    const id = opaqueIds.get(slot);
+    if (id === undefined) throw new EngineError("blind", `no opaque id for slot ${slot}`);
+    return id;
+  };
+
+  // One producer execution per candidate, sequentially. A producer that fails or comes back
+  // blocked only excludes its own slot; the remaining candidates still run.
+  const produced: ProducedCandidate[] = [];
+  const producerExecutions = new Map<string, ExecutionRow>();
+  try {
+    for (const resolved of setup.candidates) {
+      const slot = resolved.slot;
+      const candidateExec = startExecution(store, {
+        cardKey: currentCard.key,
+        dispatchKey: specDispatchKey(currentCard, "spec", slot),
+        slot,
+        candidate: resolved.personaName,
+        attempt: 1,
+        round: 1,
+      });
+      producerExecutions.set(slot, candidateExec);
+      try {
+        const envelope: TaskEnvelope = {
+          schema_version: 1,
+          execution_id: candidateExec.id,
+          card_id: currentCard.key,
+          generation: currentCard.generation,
+          stage: "spec",
+          attempt: 1,
+          candidate: slot,
+          issue: {
+            number: fakeIssueNumber(currentCard.key),
+            snapshot_sha256: fakeIssueDigest(currentCard.key),
+          },
+          repository: {
+            base_sha: headSha,
+            expected_head_sha: headSha,
+          },
+          profile: { name: resolved.spec.agent, sha256: resolved.digest },
+          inputs: [],
+          feedback: [],
+          limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
+        };
+        const envelopeErrors = validateTaskEnvelope(envelope);
+        if (envelopeErrors.length > 0) {
+          throw new EngineError(
+            "contract",
+            `TaskEnvelope is invalid: ${envelopeErrors.join("; ")}`,
+          );
+        }
+        let output: FakeProducerOutput;
+        try {
+          output = deps.produce({
+            key: currentCard.key,
+            repo: currentCard.repo,
+            title: currentCard.title,
+            slot,
+            executionId: candidateExec.id,
+            skillsUsed: resolved.skillsUsed,
+          });
+        } catch (error) {
+          if (error instanceof EngineError) throw error;
+          throw new EngineError("harness", messageOf(error));
+        }
+        if (output.result.status === "blocked") {
+          const prerequisite =
+            output.result.prerequisite === null || output.result.prerequisite === undefined
+              ? "no reason"
+              : output.result.prerequisite;
+          finishExecution(store, candidateExec.id, "failed", `producer blocked: ${prerequisite}`);
+          continue;
+        }
+        const resultErrors = validateProducerResult(output.result);
+        if (resultErrors.length > 0) {
+          throw new EngineError(
+            "contract",
+            `ProducerResult is invalid: ${resultErrors.join("; ")}`,
+          );
+        }
+        if (output.result.execution_id !== candidateExec.id || output.result.stage !== "spec") {
+          throw new EngineError(
+            "contract",
+            "ProducerResult does not belong to this spec execution",
+          );
+        }
+        const artifact = wrapStore(() =>
+          store.putArtifact({
+            cardKey: currentCard.key,
+            executionId: candidateExec.id,
+            kind: output.artifactKind,
+            data: new TextEncoder().encode(output.artifact),
+          }),
+        );
+        const producerPayload = {
+          kind: "producer",
+          artifact: {
+            id: artifact.id,
+            kind: artifact.kind,
+            sha256: artifact.sha256,
+            size: artifact.size,
+          },
+          producer_result: output.result,
+          task_envelope: envelope,
+          rubric: { path: setup.workflow.stages.Spec.rubric, sha256: setup.rubricDigest },
+          rubric_sha256: setup.rubricDigest,
+          persona: {
+            agent: resolved.spec.agent,
+            digest: resolved.digest,
+            skills_used: resolved.skillsUsed,
+          },
+          persona_digest: resolved.digest,
+          skills_used: resolved.skillsUsed,
+          harness: resolved.spec.harness,
+          tokens: output.tokens,
+          latency_seconds: output.latencySeconds,
+        };
+        wrapStore(() =>
+          store.putReceipt({
+            executionId: candidateExec.id,
+            cardKey: currentCard.key,
+            status: "succeeded",
+            payload: producerPayload,
+          }),
+        );
+        finishExecution(store, candidateExec.id, "accepted", "succeeded");
+        produced.push({
+          candidate: resolved,
+          slot,
+          opaqueId: opaqueOf(slot),
+          exec: candidateExec,
+          artifact,
+          artifactText: output.artifact,
+          tokens: output.tokens,
+          latencySeconds: output.latencySeconds,
+        });
+      } catch (error) {
+        if (error instanceof EngineError && error.code === "store") throw error;
+        try {
+          finishExecution(store, candidateExec.id, "failed", messageOf(error));
+        } catch {
+          // Preserve the original failure.
+        }
+      }
     }
 
-    const produced = deps.produce({
-      key: currentCard.key,
-      repo: currentCard.repo,
-      title: currentCard.title,
-      slot,
-      executionId: candidateExec.id,
-      skillsUsed: setup.candidate.skillsUsed,
-    });
-    const resultErrors = validateProducerResult(produced.result);
-    if (resultErrors.length > 0) {
-      throw new EngineError("contract", `ProducerResult is invalid: ${resultErrors.join("; ")}`);
+    // No producer reached the review: the card is blocked while still in spec. There is no
+    // spec-review stage, no reviewer execution, no score and no selection; the motives live
+    // in the failed producer executions.
+    if (produced.length === 0) {
+      const blocked = applyIntent({ kind: "finish-stage", outcome: "blocked" }, startCursor);
+      if (blocked.ok) transitionCard(store, currentCard.key, blocked.to);
+      const view = readCardView(dbPath, currentCard.key);
+      const finalCard = store.getCard(currentCard.key);
+      if (view === null || finalCard === null) {
+        throw new EngineError("state", `card ${currentCard.key} disappeared without review`);
+      }
+      return { card: finalCard, view, idempotent: false };
     }
-    if (produced.result.execution_id !== candidateExec.id || produced.result.stage !== "spec") {
-      throw new EngineError("contract", "ProducerResult does not belong to this spec execution");
-    }
-    const contractValid =
-      envelopeErrors.length === 0 &&
-      resultErrors.length === 0 &&
-      produced.result.execution_id === candidateExec.id &&
-      produced.result.stage === "spec";
-
-    const artifactData = new TextEncoder().encode(produced.artifact);
-    const artifact = wrapStore(() =>
-      store.putArtifact({
-        cardKey: currentCard.key,
-        executionId: candidateExec.id,
-        kind: produced.artifactKind,
-        data: artifactData,
-      }),
-    );
-    const producerPayload = {
-      kind: "producer",
-      artifact: {
-        id: artifact.id,
-        kind: artifact.kind,
-        sha256: artifact.sha256,
-        size: artifact.size,
-      },
-      producer_result: produced.result,
-      task_envelope: envelope,
-      rubric: { path: setup.workflow.stages.Spec.rubric, sha256: setup.rubricDigest },
-      rubric_sha256: setup.rubricDigest,
-      persona: {
-        agent: setup.candidate.spec.agent,
-        digest: setup.candidate.digest,
-        skills_used: setup.candidate.skillsUsed,
-      },
-      persona_digest: setup.candidate.digest,
-      skills_used: setup.candidate.skillsUsed,
-      harness: setup.candidate.spec.harness,
-      tokens: produced.tokens,
-      latency_seconds: produced.latencySeconds,
-    };
-    wrapStore(() =>
-      store.putReceipt({
-        executionId: candidateExec.id,
-        cardKey: currentCard.key,
-        status: "succeeded",
-        payload: producerPayload,
-      }),
-    );
-    finishExecution(store, candidateExec.id, "accepted", "succeeded");
-    producerAccepted = true;
 
     const reviewCursor = advanceCursor(startCursor, {
       kind: "enter-stage",
       stage: "spec-review",
     });
-    // The digest used to validate the reviewer's score is read back from the persisted producer receipt.
-    const rubricDigest = storedRubricDigest(dbPath, candidateExec.id);
-    const reviewerExec = startExecution(store, {
-      cardKey: currentCard.key,
-      dispatchKey: specDispatchKey(currentCard, "spec-review", slot),
-      slot: "reviewer",
-      candidate: setup.reviewer.personaName,
-      attempt: 1,
-      round: 1,
-    });
-    try {
-      transitionCard(store, currentCard.key, reviewCursor);
-      const reviewerEnvelope: TaskEnvelope = {
-        schema_version: 1,
-        execution_id: reviewerExec.id,
-        card_id: currentCard.key,
-        generation: currentCard.generation,
-        stage: "spec-review",
+    transitionCard(store, currentCard.key, reviewCursor);
+
+    // Reviews run in opaque order (sorted by candidateId, not by slot), one reviewer execution
+    // per eligible candidate. A review that fails only excludes its own slot.
+    const reviewOrder = sortReviewOrder(produced);
+    const reviewed: ReviewedCandidate[] = [];
+    for (const item of reviewOrder) {
+      const reviewerExec = startExecution(store, {
+        cardKey: currentCard.key,
+        dispatchKey: specDispatchKey(currentCard, "spec-review", item.opaqueId),
+        slot: "reviewer",
+        candidate: item.opaqueId,
         attempt: 1,
-        candidate: slot as TaskEnvelope["candidate"],
-        issue: {
-          number: fakeIssueNumber(currentCard.key),
-          snapshot_sha256: fakeIssueDigest(currentCard.key),
-        },
-        repository: { base_sha: headSha, expected_head_sha: headSha },
-        profile: { name: setup.reviewer.spec.agent, sha256: setup.reviewer.digest },
-        inputs: [{ kind: "spec", id: artifact.id, sha256: artifact.sha256 }],
-        feedback: [],
-        limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
-      };
-      const reviewerEnvelopeErrors = validateTaskEnvelope(reviewerEnvelope);
-      if (reviewerEnvelopeErrors.length > 0) {
-        throw new EngineError(
-          "contract",
-          `reviewer TaskEnvelope is invalid: ${reviewerEnvelopeErrors.join("; ")}`,
-        );
-      }
-      const blind = buildBlindReviewRequest({
-        candidateId: slot,
-        artifact: { kind: produced.artifactKind, digest: artifact.sha256, text: produced.artifact },
-        rubric: setup.rubric,
-        rubricSha256: rubricDigest,
-        envelope: reviewerEnvelope,
+        round: 1,
       });
-      let rawScore: unknown;
       try {
-        rawScore = deps.review(blind);
-      } catch (error) {
-        if (error instanceof EngineError) throw error;
-        throw new EngineError("score", messageOf(error));
-      }
-      const expected: ScoreExpectation = {
-        expectedCandidate: slot,
-        expectedExecutionId: reviewerEnvelope.execution_id,
-        expectedStage: "spec-review",
-        expectedInputs: reviewerEnvelope.inputs,
-        expectedHeadSha: reviewerEnvelope.repository.expected_head_sha,
-      };
-      const score = validateSpecScore({
-        rubric: setup.rubric,
-        rubricDigest,
-        rawScore,
-        expected,
-      });
-      const gates = runGates(setup.rubric, { text: produced.artifact, contractValid });
-      const decision = decideSpec({
-        rubric: setup.rubric,
-        candidateId: slot,
-        artifact: { digest: artifact.sha256, size: artifact.size },
-        gates,
-        score,
-        tokens: produced.tokens,
-        latencySeconds: produced.latencySeconds,
-      });
-      const reviewerPayload = {
-        kind: "reviewer",
-        blind: {
-          candidate_id: slot,
-          artifact_sha256: artifact.sha256,
-          rubric_sha256: rubricDigest,
-        },
-        rubric_sha256: rubricDigest,
-        reviewer_envelope: reviewerEnvelope,
-        score: {
-          raw: rawScore,
-          normalized: scoreWire(score),
-        },
-        gates,
-        decision,
-        persona: {
-          agent: setup.reviewer.spec.agent,
-          digest: setup.reviewer.digest,
-          skills_used: setup.reviewer.skillsUsed,
-        },
-        persona_digest: setup.reviewer.digest,
-        skills_used: setup.reviewer.skillsUsed,
-        harness: setup.reviewer.spec.harness,
-      };
-      wrapStore(() =>
-        store.putReceipt({
-          executionId: reviewerExec.id,
-          cardKey: currentCard.key,
-          status: score.status,
-          payload: reviewerPayload,
-        }),
-      );
-      if (score.status === "scored") {
-        for (const category of setup.rubric.categories) {
-          const categoryScore = score.categories[category.id];
-          if (categoryScore === undefined) {
-            throw new EngineError("score", `score has no entry for category ${category.id}`);
-          }
-          wrapStore(() =>
-            store.putScore({
-              executionId: reviewerExec.id,
-              category: category.id,
-              score: categoryScore.score,
-              evidence: categoryScore.evidence,
-            }),
+        // The digest used to validate the reviewer's score is read back from the persisted
+        // producer receipt, never recomputed.
+        const rubricDigest = storedRubricDigest(dbPath, item.exec.id);
+        const reviewerEnvelope: TaskEnvelope = {
+          schema_version: 1,
+          execution_id: reviewerExec.id,
+          card_id: currentCard.key,
+          generation: currentCard.generation,
+          stage: "spec-review",
+          attempt: 1,
+          candidate: item.opaqueId,
+          issue: {
+            number: fakeIssueNumber(currentCard.key),
+            snapshot_sha256: fakeIssueDigest(currentCard.key),
+          },
+          repository: { base_sha: headSha, expected_head_sha: headSha },
+          profile: { name: setup.reviewer.spec.agent, sha256: setup.reviewer.digest },
+          inputs: [{ kind: "spec", id: item.artifact.id, sha256: item.artifact.sha256 }],
+          feedback: [],
+          limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
+        };
+        const reviewerEnvelopeErrors = validateTaskEnvelope(reviewerEnvelope);
+        if (reviewerEnvelopeErrors.length > 0) {
+          throw new EngineError(
+            "contract",
+            `reviewer TaskEnvelope is invalid: ${reviewerEnvelopeErrors.join("; ")}`,
           );
         }
-      }
-      const winnerExecution = decision.winner === null ? null : candidateExec.id;
-      const selection: Pick<SelectionRow, "cardKey" | "round" | "winnerExecution" | "reason"> = {
-        cardKey: currentCard.key,
-        round: 1,
-        winnerExecution,
-        reason: decisionReason(decision, slot),
-      };
-      wrapStore(() =>
-        store.recordSelection({
-          ...selection,
-          digests: {
-            artifact: artifact.sha256,
-            rubric: rubricDigest,
-            candidates: decision.digests,
+        const blind = buildBlindReviewRequest({
+          candidateId: item.opaqueId,
+          artifact: {
+            kind: "spec",
+            digest: item.artifact.sha256,
+            text: item.artifactText,
           },
-        }),
-      );
-      const reviewerReason =
-        decision.winner !== null
-          ? "winner"
-          : score.status === "blocked"
-            ? `review blocked: ${score.prerequisite}`
-            : "blocked";
-      finishExecution(store, reviewerExec.id, "accepted", reviewerReason);
-      const finalCursor = advanceCursor(reviewCursor, {
-        kind: "finish-stage",
-        outcome: decision.winner === null ? "blocked" : "done",
-      });
-      transitionCard(store, currentCard.key, finalCursor);
-    } catch (error) {
-      try {
-        finishExecution(store, reviewerExec.id, "failed", "review failed");
-      } catch {
-        // Preserve the original failure.
+          rubric: setup.rubric,
+          rubricSha256: rubricDigest,
+          envelope: reviewerEnvelope,
+        });
+        let rawScore: unknown;
+        try {
+          rawScore = deps.review(blind);
+        } catch (error) {
+          if (error instanceof EngineError) throw error;
+          throw new EngineError("score", messageOf(error));
+        }
+        const expected: ScoreExpectation = {
+          expectedCandidate: item.opaqueId,
+          expectedExecutionId: reviewerEnvelope.execution_id,
+          expectedStage: "spec-review",
+          expectedInputs: reviewerEnvelope.inputs,
+          expectedHeadSha: reviewerEnvelope.repository.expected_head_sha,
+        };
+        const score = validateSpecScore({
+          rubric: setup.rubric,
+          rubricDigest,
+          rawScore,
+          expected,
+        });
+        // Gates run after the review, so gate feedback survives in the persisted selection.
+        const gates = runGates(setup.rubric, { text: item.artifactText, contractValid: true });
+        const reviewerPayload = {
+          kind: "reviewer",
+          blind: {
+            candidate_id: item.opaqueId,
+            artifact_sha256: item.artifact.sha256,
+            rubric_sha256: rubricDigest,
+          },
+          rubric_sha256: rubricDigest,
+          reviewer_envelope: reviewerEnvelope,
+          score: {
+            raw: rawScore,
+            normalized: scoreWire(score),
+          },
+          gates,
+          decision: null,
+          persona: {
+            agent: setup.reviewer.spec.agent,
+            digest: setup.reviewer.digest,
+            skills_used: setup.reviewer.skillsUsed,
+          },
+          persona_digest: setup.reviewer.digest,
+          skills_used: setup.reviewer.skillsUsed,
+          harness: setup.reviewer.spec.harness,
+        };
+        wrapStore(() =>
+          store.putReceipt({
+            executionId: reviewerExec.id,
+            cardKey: currentCard.key,
+            status: score.status,
+            payload: reviewerPayload,
+          }),
+        );
+        if (score.status === "scored") {
+          for (const category of setup.rubric.categories) {
+            const categoryScore = score.categories[category.id];
+            if (categoryScore === undefined) {
+              throw new EngineError("score", `score has no entry for category ${category.id}`);
+            }
+            wrapStore(() =>
+              store.putScore({
+                executionId: reviewerExec.id,
+                category: category.id,
+                score: categoryScore.score,
+                evidence: categoryScore.evidence,
+              }),
+            );
+          }
+          finishExecution(store, reviewerExec.id, "accepted", "reviewed");
+        } else {
+          finishExecution(
+            store,
+            reviewerExec.id,
+            "accepted",
+            `review blocked: ${score.prerequisite}`,
+          );
+        }
+        reviewed.push({ ...item, reviewerExec, score, reviewFailed: null, gates });
+      } catch (error) {
+        if (error instanceof EngineError && error.code === "store") throw error;
+        const reason = messageOf(error);
+        try {
+          finishExecution(store, reviewerExec.id, "failed", reason);
+        } catch {
+          // Preserve the original failure.
+        }
+        reviewed.push({ ...item, reviewerExec, score: null, reviewFailed: reason, gates: [] });
       }
-      throw error;
     }
+
+    // One selection for the whole round. Persisted receipts and scores keep the opaque id;
+    // the kernel receives an internal copy of each score with candidate set back to the slot.
+    const slots = setup.candidates.map((entry) => entry.slot);
+    const reviewedBySlot = new Map(reviewed.map((entry) => [entry.slot, entry]));
+    const evidences: CandidateEvidence[] = slots.map((slot) => {
+      const entry = reviewedBySlot.get(slot);
+      if (entry === undefined) {
+        return {
+          slot,
+          digest: "",
+          gates: [],
+          score: null,
+          reviewFailed: null,
+          tokens: 0,
+          latencySeconds: 0,
+          size: 0,
+        };
+      }
+      return {
+        slot,
+        digest: entry.artifact.sha256,
+        gates: entry.gates,
+        score: entry.score === null ? null : { ...entry.score, candidate: slot },
+        reviewFailed: entry.reviewFailed,
+        tokens: entry.tokens,
+        latencySeconds: entry.latencySeconds,
+        size: entry.artifact.size,
+      };
+    });
+    let decision: Decision;
+    try {
+      decision = select(setup.rubric, evidences);
+    } catch (error) {
+      throw new EngineError("selection", messageOf(error));
+    }
+    const winnerExecution =
+      decision.winner === null ? null : (producerExecutions.get(decision.winner)?.id ?? null);
+    const primaryArtifact =
+      decision.winner === null
+        ? reviewed[0]?.artifact
+        : (reviewedBySlot.get(decision.winner)?.artifact ?? reviewed[0]?.artifact);
+    const selection: Pick<SelectionRow, "cardKey" | "round" | "winnerExecution" | "reason"> = {
+      cardKey: currentCard.key,
+      round: 1,
+      winnerExecution,
+      reason: decisionReason(decision, slots),
+    };
+    wrapStore(() =>
+      store.recordSelection({
+        ...selection,
+        digests: {
+          artifact: primaryArtifact?.sha256 ?? "",
+          rubric: setup.rubricDigest,
+          candidates: decision.digests,
+          eligible: decision.eligible,
+          totals: decision.totals,
+          tiebreak: decision.tiebreak,
+          feedback: decision.feedback,
+        },
+      }),
+    );
+    const finalCursor = advanceCursor(reviewCursor, {
+      kind: "finish-stage",
+      outcome: decision.winner === null ? "blocked" : "done",
+    });
+    transitionCard(store, currentCard.key, finalCursor);
 
     const view = readCardView(dbPath, currentCard.key);
     const finalCard = store.getCard(currentCard.key);
@@ -800,13 +984,6 @@ function runSpecWithStore(input: {
     }
     return { card: finalCard, view, idempotent: false };
   } catch (error) {
-    if (!producerAccepted) {
-      try {
-        finishExecution(store, candidateExec.id, "failed", messageOf(error));
-      } catch {
-        // Preserve the original failure.
-      }
-    }
     try {
       const current = store.getCard(currentCard.key);
       if (current !== null && current.state === "running") {

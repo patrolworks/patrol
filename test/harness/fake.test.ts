@@ -137,6 +137,25 @@ describe("fake blind reviewer", () => {
     expect(moved.execution_id).toBe("exec-review-2");
   });
 
+  test("the same artifact earns the same score under any candidate label", () => {
+    const labeled = reviewBlindSpec(request);
+    const relabeled = reviewBlindSpec({ ...request, candidateId: "c-0123456789abcdef" });
+    expect(labeled.status).toBe("scored");
+    expect(relabeled.status).toBe("scored");
+    if (labeled.status !== "scored" || relabeled.status !== "scored") {
+      throw new Error("expected scored");
+    }
+    const labeledScores = Object.fromEntries(
+      Object.entries(labeled.categories).map(([id, entry]) => [id, entry.score]),
+    );
+    const relabeledScores = Object.fromEntries(
+      Object.entries(relabeled.categories).map(([id, entry]) => [id, entry.score]),
+    );
+    expect(relabeledScores).toEqual(labeledScores);
+    expect(relabeled.candidate).toBe("c-0123456789abcdef");
+    expect(labeled.candidate).toBe("A");
+  });
+
   test("emits a canonical blocked result with prerequisite and no categories/findings", () => {
     const blocked = reviewBlindSpec({
       ...request,

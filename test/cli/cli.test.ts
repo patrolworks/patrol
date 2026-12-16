@@ -219,7 +219,7 @@ describe("CLI fake Spec vertical", () => {
       expect(started.code).toBe(0);
       expect(started.stdout).toContain("C-1: done/done");
       expect(started.stdout).toContain("winner=A");
-      expect(started.stdout).toContain("total 93.8");
+      expect(started.stdout).toContain("total 100");
       expect(started.stdout).toContain("selection:");
       expect(started.stdout).toContain("digests:");
       expect(started.stdout).toContain("artifact: spec");
@@ -230,7 +230,7 @@ describe("CLI fake Spec vertical", () => {
       expect(status.stdout).toContain("execution:");
       expect(status.stdout).toContain("selection:");
       expect(status.stdout).toContain("winner=A");
-      expect(status.stdout).toContain("total 93.8");
+      expect(status.stdout).toContain("total 100");
       expect(status.stdout).toContain("artifact: spec");
 
       const boardAfter = await run(["board", "--state", state.dir]);
@@ -279,7 +279,7 @@ describe("CLI fake Spec vertical", () => {
       expect(normalizedScore.rubric_sha256).toBe(digest);
       expect(Object.hasOwn(rawScore, "adjusted")).toBe(false);
       expect(Object.hasOwn(normalizedScore, "adjusted")).toBe(false);
-      expect(asRecord(reviewerPayload.decision).winner).toBe("A");
+      expect(reviewerPayload.decision).toBeNull();
       const persona = asRecord(producerPayload.persona);
       expect(persona.agent).toBe("patrol-analyst:analyst");
       expect(String(persona.digest)).toMatch(/^[0-9a-f]{64}$/);
@@ -291,7 +291,8 @@ describe("CLI fake Spec vertical", () => {
       expect(selections).toHaveLength(1);
       const selection = asRecord(selections[0]);
       expect(selection.reason).toContain("winner A");
-      expect(selection.winnerExecution).toBe(asRecord(executions[0]).id);
+      const producer = executions.find((entry) => asRecord(entry).slot === "A");
+      expect(selection.winnerExecution).toBe(asRecord(producer).id);
       const digests = asRecord(selection.digests);
       expect(digests.artifact).toBe(artifact.sha256);
       expect(digests.rubric).toBe(digest);
@@ -557,6 +558,76 @@ describe("CLI fail-closed validation", () => {
       const persona = asRecord(payload.persona);
       expect(persona.agent).toBe("plugin-fixture:worker");
       expect(persona.skills_used).toEqual(["plugin-fixture:analysis"]);
+    } finally {
+      state.cleanup();
+    }
+  });
+});
+
+describe("CLI blind multi-candidate Spec vertical (R2.2)", () => {
+  const CONFIG22 = "test/fixtures/r2.2/patrol.yaml";
+
+  test("default runs two blind candidates to one persisted decision", async () => {
+    const state = tempState("patrol-r22-cli-");
+    try {
+      expect((await addCard(state.dir, "MULTI-CLI", "Multi cli")).code).toBe(0);
+      const started = await run([
+        "start",
+        "MULTI-CLI",
+        "--state",
+        state.dir,
+        "--config",
+        CONFIG22,
+        "--plugins",
+        PLUGINS,
+      ]);
+      expect(started.code).toBe(0);
+      expect(started.stdout).toContain("MULTI-CLI: done/done");
+      const view = asRecord(
+        JSON.parse((await run(["show", "MULTI-CLI", "--state", state.dir, "--json"])).stdout),
+      );
+      const executions = asArray(view.executions).map(asRecord);
+      expect(executions.filter((entry) => entry.slot !== "reviewer")).toHaveLength(2);
+      const reviewers = executions.filter((entry) => entry.slot === "reviewer");
+      expect(reviewers).toHaveLength(2);
+      for (const entry of reviewers) {
+        expect(String(entry.candidate)).toMatch(/^c-[0-9a-f]{16}$/);
+        expect(String(entry.dispatchKey)).toContain(`/spec-review/${String(entry.candidate)}/`);
+      }
+      const selections = asArray(view.selections).map(asRecord);
+      expect(selections).toHaveLength(1);
+      expect(String(asRecord(selections[0]).reason)).toMatch(/^winner [AB]: eligible; total /);
+      expect(asArray(view.scores)).toHaveLength(4);
+    } finally {
+      state.cleanup();
+    }
+  });
+
+  test("fast runs one candidate to one persisted decision", async () => {
+    const state = tempState("patrol-r22-cli-");
+    try {
+      expect((await addCard(state.dir, "FAST-CLI", "Fast cli")).code).toBe(0);
+      const started = await run([
+        "start",
+        "FAST-CLI",
+        "--state",
+        state.dir,
+        "--config",
+        CONFIG22,
+        "--workflow",
+        "fast",
+        "--plugins",
+        PLUGINS,
+      ]);
+      expect(started.code).toBe(0);
+      expect(started.stdout).toContain("FAST-CLI: done/done");
+      const view = asRecord(
+        JSON.parse((await run(["show", "FAST-CLI", "--state", state.dir, "--json"])).stdout),
+      );
+      const executions = asArray(view.executions).map(asRecord);
+      expect(executions.filter((entry) => entry.slot !== "reviewer")).toHaveLength(1);
+      expect(executions.filter((entry) => entry.slot === "reviewer")).toHaveLength(1);
+      expect(asArray(view.selections)).toHaveLength(1);
     } finally {
       state.cleanup();
     }

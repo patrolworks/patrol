@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -11,11 +11,16 @@ import {
 } from "../../packages/contracts/src/index.ts";
 import {
   addCard,
+  blindKeyPath,
   decideSpec,
   EngineError,
+  ensureBlindKey,
+  loadBlindKey,
   loadSpecSetup,
+  opaqueIdsFor,
   readCardView,
   runSpec,
+  sortReviewOrder,
   stateDbPath,
   stopCard,
   validateSpecScore,
@@ -23,6 +28,7 @@ import {
 import {
   type BlindReviewRequest,
   fakeRepositorySha,
+  produceFakeSpec,
   reviewBlindSpec,
 } from "../../packages/harness/src/index.ts";
 import type { CardCursor } from "../../packages/kernel/src/commands.ts";
@@ -158,9 +164,22 @@ describe("Spec fake vertical", () => {
       if (candidate === undefined || reviewer === undefined) {
         throw new Error("missing execution");
       }
-      expect(reviewer?.dispatchKey).toBe("C-1/1/spec-review/A/1");
+      const opaqueA = opaqueIdsFor(
+        loadBlindKey(state.dir),
+        {
+          cardKey: "C-1",
+          generation: 1,
+          round: 1,
+          rubricDigest: rubricSha256(fixtureRubric()),
+        },
+        ["A"],
+      ).get("A");
+      if (opaqueA === undefined) throw new Error("missing opaque id");
+      expect(opaqueA).toMatch(/^c-[0-9a-f]{16}$/);
+      expect(reviewer?.dispatchKey).toBe(`C-1/1/spec-review/${opaqueA}/1`);
+      expect(reviewer?.candidate).toBe(opaqueA);
       expect(reviewer?.status).toBe("accepted");
-      expect(reviewer?.reason).toBe("winner");
+      expect(reviewer?.reason).toBe("reviewed");
 
       expect(view.artifacts).toHaveLength(1);
       const artifact = view.artifacts[0];
@@ -194,7 +213,8 @@ describe("Spec fake vertical", () => {
 
       const reviewerPayload = asRecord(reviewerReceipt.payload);
       const blind = asRecord(reviewerPayload.blind);
-      expect(blind.candidate_id).toBe("A");
+      expect(blind.candidate_id).toBe(opaqueA);
+      expect(blind.candidate_id).not.toBe("A");
       expect(blind.artifact_sha256).toBe(artifact.sha256);
       expect(blind.rubric_sha256).toBe(rubricDigest);
       const reviewerEnvelope = asRecord(reviewerPayload.reviewer_envelope);
@@ -219,7 +239,8 @@ describe("Spec fake vertical", () => {
       expect(validateScoreResult(normalizedScore)).toEqual([]);
       expect(rawScore.schema_version).toBe(1);
       expect(rawScore.status).toBe("scored");
-      expect(rawScore.candidate).toBe("A");
+      // Persisted receipts keep the opaque id; the kernel decision below proves select got the slot.
+      expect(rawScore.candidate).toBe(opaqueA);
       expect(rawScore.rubric_sha256).toBe(rubricDigest);
       expect(rawScore.execution_id).toBe(reviewer.id);
       expect(rawScore.stage).toBe("spec-review");
@@ -227,9 +248,7 @@ describe("Spec fake vertical", () => {
       expect(rawScore.inputs).toEqual(reviewerEnvelope.inputs);
       expect(Object.hasOwn(rawScore, "adjusted")).toBe(false);
       expect(Object.hasOwn(normalizedScore, "adjusted")).toBe(false);
-      const decision = asRecord(reviewerPayload.decision);
-      expect(decision.winner).toBe("A");
-      expect(asRecord(decision.digests).A).toBe(artifact.sha256);
+      expect(reviewerPayload.decision).toBeNull();
       const reviewerPersona = asRecord(reviewerPayload.persona);
       expect(reviewerPersona.agent).toBe("patrol-spec-reviewer:spec-reviewer");
       expect(reviewerPersona.skills_used).toEqual([
@@ -248,11 +267,15 @@ describe("Spec fake vertical", () => {
       const selection = view.selections[0];
       if (selection === undefined) throw new Error("missing selection");
       expect(selection.winnerExecution).toBe(candidate?.id ?? "");
-      expect(selection.reason).toContain("winner A");
+      expect(selection.reason).toBe("winner A: eligible; total 100");
       const digests = asRecord(selection.digests);
       expect(digests.artifact).toBe(artifact.sha256);
       expect(digests.rubric).toBe(rubricDigest);
       expect(asRecord(digests.candidates).A).toBe(artifact.sha256);
+      expect(asRecord(digests.eligible)).toEqual({ A: true });
+      expect(asRecord(digests.totals)).toEqual({ A: 100 });
+      expect(digests.tiebreak).toBeNull();
+      expect(asRecord(digests.feedback)).toEqual({});
 
       // A fresh read of the database observes the persisted decision and state.
       expect(readCardView(stateDbPath(state.dir), "C-1")).toEqual(result.view);
@@ -321,6 +344,45 @@ describe("Spec fake vertical", () => {
     }
   });
 
+  test("a non-fake candidate harness and a non-http reviewer are refused", () => {
+    const state = tempState();
+    try {
+      const base = readFileSync(fixture("patrol.yaml"), "utf8");
+      const httpCandidate = join(state.dir, "http-candidate.yaml");
+      writeFileSync(
+        httpCandidate,
+        base.replace(
+          "          - agent: patrol-analyst:analyst\n            harness: fake",
+          "          - agent: patrol-analyst:analyst\n            harness: pi",
+        ),
+      );
+      writeFileSync(
+        join(state.dir, "spec.rubric.yaml"),
+        readFileSync(fixture("spec.rubric.yaml"), "utf8"),
+      );
+      const candidate = engineErrorOf(() =>
+        loadSpecSetup({ configPath: httpCandidate, pluginDirs: [PLUGINS] }),
+      );
+      expect(candidate.code).toBe("harness");
+      expect(candidate.message).toContain("fake");
+      const fakeReviewer = join(state.dir, "fake-reviewer.yaml");
+      writeFileSync(
+        fakeReviewer,
+        base.replace(
+          "          agent: patrol-spec-reviewer:spec-reviewer\n          harness: http",
+          "          agent: patrol-spec-reviewer:spec-reviewer\n          harness: pi",
+        ),
+      );
+      const reviewer = engineErrorOf(() =>
+        loadSpecSetup({ configPath: fakeReviewer, pluginDirs: [PLUGINS] }),
+      );
+      expect(reviewer.code).toBe("harness");
+      expect(reviewer.message).toContain("http");
+    } finally {
+      state.cleanup();
+    }
+  });
+
   test("the engine accepts rubric defaults and passes the contract_valid fact to the gates", () => {
     const state = tempState();
     try {
@@ -380,7 +442,11 @@ categories:
       const reviewerPayload = asRecord(reviewerReceipt.payload);
       const gates = reviewerPayload.gates as Array<Record<string, unknown>>;
       expect(gates).toEqual([{ id: "contract_valid", passed: true, detail: "" }]);
-      expect(asRecord(reviewerPayload.decision).winner).toBe("A");
+      expect(reviewerPayload.decision).toBeNull();
+      const contractSelection = result.view.selections[0];
+      if (contractSelection === undefined) throw new Error("missing selection");
+      expect(contractSelection.winnerExecution).not.toBeNull();
+      expect(contractSelection.reason).toContain("winner A");
     } finally {
       state.cleanup();
     }
@@ -403,7 +469,7 @@ categories:
     expect(parseScoreResult(rubric, storedDigest, raw, expected).rubricSha256).toBe(storedDigest);
   });
 
-  test("invalid ScoreResult is refused and leaves zero running executions", () => {
+  test("invalid ScoreResult excludes only its slot and leaves zero running executions", () => {
     const state = tempState();
     try {
       addCard({
@@ -412,59 +478,56 @@ categories:
         repo: "acme/web",
         title: "Bad score test",
       });
-      const error = engineErrorOf(() => {
-        runSpec({
-          stateDir: state.dir,
-          cardKey: "C-BAD-SCORE",
-          configPath: fixture("patrol.yaml"),
-          pluginDirs: [PLUGINS],
-          deps: {
-            review: (request) => {
-              const categories: Record<string, { score: number; evidence: string }> = {};
-              for (const category of request.rubric.categories) {
-                categories[category.id] = { score: 4, evidence: "claimed evidence" };
-              }
-              const first = request.rubric.categories[0];
-              if (first !== undefined) {
-                categories[first.id] = { score: 5, evidence: "out of range score" };
-              }
-              return {
-                schema_version: 1,
-                execution_id: request.envelope.execution_id,
-                stage: request.envelope.stage,
-                summary: "Invalid score.",
-                observed_head_sha: request.envelope.repository.expected_head_sha,
-                inputs: request.envelope.inputs,
-                prerequisite: null,
-                status: "scored",
-                candidate: request.candidateId,
-                rubric_sha256: request.rubricSha256,
-                categories,
-                findings: [],
-              };
-            },
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-BAD-SCORE",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        deps: {
+          review: (request) => {
+            const categories: Record<string, { score: number; evidence: string }> = {};
+            for (const category of request.rubric.categories) {
+              categories[category.id] = { score: 4, evidence: "claimed evidence" };
+            }
+            const first = request.rubric.categories[0];
+            if (first !== undefined) {
+              categories[first.id] = { score: 5, evidence: "out of range score" };
+            }
+            return {
+              schema_version: 1,
+              execution_id: request.envelope.execution_id,
+              stage: request.envelope.stage,
+              summary: "Invalid score.",
+              observed_head_sha: request.envelope.repository.expected_head_sha,
+              inputs: request.envelope.inputs,
+              prerequisite: null,
+              status: "scored",
+              candidate: request.candidateId,
+              rubric_sha256: request.rubricSha256,
+              categories,
+              findings: [],
+            };
           },
-        });
+        },
       });
-      expect(error.code).toBe("score");
-      const view = readCardView(stateDbPath(state.dir), "C-BAD-SCORE");
-      expect(view).not.toBeNull();
-      expect(view?.selections).toEqual([]);
-      expect(view?.scores).toEqual([]);
-      expect(view?.card.columnName).toBe("blocked");
-      expect(view?.card.state).toBe("blocked");
-      expect(view?.card.stage).toBe("spec-review");
-      const executions = view?.executions ?? [];
+      expect(result.card.columnName).toBe("blocked");
+      expect(result.card.state).toBe("blocked");
+      expect(result.card.stage).toBe("spec-review");
+      expect(result.view.selections).toHaveLength(1);
+      expect(result.view.selections[0]?.winnerExecution).toBeNull();
+      expect(result.view.selections[0]?.reason).toContain("review failed:");
+      expect(result.view.scores).toEqual([]);
+      const executions = result.view.executions;
       expect(executions.some((entry) => entry.status === "running")).toBe(false);
       const reviewerExec = executions.find((entry) => entry.slot === "reviewer");
-      expect(reviewerExec).toBeDefined();
       expect(reviewerExec?.status).toBe("failed");
+      expect(reviewerExec?.reason).toContain("score");
     } finally {
       state.cleanup();
     }
   });
 
-  test("a review throw after reviewer start leaves zero running executions", () => {
+  test("a review throw after reviewer start excludes only its slot", () => {
     const state = tempState();
     try {
       addCard({
@@ -473,35 +536,34 @@ categories:
         repo: "acme/web",
         title: "Review throw",
       });
-      const error = engineErrorOf(() => {
-        runSpec({
-          stateDir: state.dir,
-          cardKey: "C-REVIEW-THROW",
-          configPath: fixture("patrol.yaml"),
-          pluginDirs: [PLUGINS],
-          deps: {
-            review: () => {
-              throw new Error("review transport exploded");
-            },
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-REVIEW-THROW",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        deps: {
+          review: () => {
+            throw new Error("review transport exploded");
           },
-        });
+        },
       });
-      expect(error.code).toBe("score");
-      expect(error.message).toContain("review transport exploded");
+      expect(result.card.columnName).toBe("blocked");
+      expect(result.card.stage).toBe("spec-review");
       const view = readCardView(stateDbPath(state.dir), "C-REVIEW-THROW");
       expect(view?.executions.some((entry) => entry.status === "running")).toBe(false);
       const reviewerExec = view?.executions.find((entry) => entry.slot === "reviewer");
       expect(reviewerExec?.status).toBe("failed");
-      expect(view?.selections).toEqual([]);
+      expect(reviewerExec?.reason).toContain("review transport exploded");
+      expect(view?.selections).toHaveLength(1);
+      expect(view?.selections[0]?.winnerExecution).toBeNull();
+      expect(view?.selections[0]?.reason).toContain("review failed:");
       expect(view?.scores).toEqual([]);
-      expect(view?.card.columnName).toBe("blocked");
-      expect(view?.card.stage).toBe("spec-review");
     } finally {
       state.cleanup();
     }
   });
 
-  test("a divergent reviewer claim is rejected and never overwritten", () => {
+  test("a divergent reviewer claim excludes only its slot", () => {
     const state = tempState();
     try {
       addCard({
@@ -510,42 +572,40 @@ categories:
         repo: "acme/web",
         title: "Divergent claim",
       });
-      const error = engineErrorOf(() => {
-        runSpec({
-          stateDir: state.dir,
-          cardKey: "C-DIVERGE",
-          configPath: fixture("patrol.yaml"),
-          pluginDirs: [PLUGINS],
-          deps: {
-            review: (request) => {
-              const categories: Record<string, { score: number; evidence: string }> = {};
-              for (const category of request.rubric.categories) {
-                categories[category.id] = { score: 4, evidence: "claimed evidence" };
-              }
-              return {
-                schema_version: 1,
-                execution_id: request.envelope.execution_id,
-                stage: request.envelope.stage,
-                summary: "Divergent claim.",
-                observed_head_sha: request.envelope.repository.expected_head_sha,
-                inputs: request.envelope.inputs,
-                prerequisite: null,
-                status: "scored",
-                candidate: "candidate-b",
-                rubric_sha256: request.rubricSha256,
-                categories,
-                findings: [],
-              };
-            },
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-DIVERGE",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        deps: {
+          review: (request) => {
+            const categories: Record<string, { score: number; evidence: string }> = {};
+            for (const category of request.rubric.categories) {
+              categories[category.id] = { score: 4, evidence: "claimed evidence" };
+            }
+            return {
+              schema_version: 1,
+              execution_id: request.envelope.execution_id,
+              stage: request.envelope.stage,
+              summary: "Divergent claim.",
+              observed_head_sha: request.envelope.repository.expected_head_sha,
+              inputs: request.envelope.inputs,
+              prerequisite: null,
+              status: "scored",
+              candidate: "candidate-b",
+              rubric_sha256: request.rubricSha256,
+              categories,
+              findings: [],
+            };
           },
-        });
+        },
       });
-      expect(error.code).toBe("score");
-      expect(error.message).toContain("candidate");
+      expect(result.card.columnName).toBe("blocked");
+      expect(result.card.stage).toBe("spec-review");
+      expect(result.view.selections).toHaveLength(1);
+      expect(result.view.selections[0]?.winnerExecution).toBeNull();
+      expect(result.view.selections[0]?.reason).toContain("candidate");
       const view = readCardView(stateDbPath(state.dir), "C-DIVERGE");
-      expect(view?.card.columnName).toBe("blocked");
-      expect(view?.card.stage).toBe("spec-review");
-      expect(view?.selections).toEqual([]);
       expect(view?.executions.some((entry) => entry.status === "running")).toBe(false);
       expect(view?.executions.find((entry) => entry.slot === "reviewer")?.status).toBe("failed");
     } finally {
@@ -605,9 +665,11 @@ categories:
       expect(Object.hasOwn(normalized, "findings")).toBe(false);
       expect(validateScoreResult(raw)).toEqual([]);
       expect(validateScoreResult(normalized)).toEqual([]);
-      const decision = asRecord(payload.decision);
-      expect(decision.winner).toBeNull();
-      expect(decision.totals).toEqual({});
+      expect(payload.decision).toBeNull();
+      const blockedSelection = result.view.selections[0];
+      if (blockedSelection === undefined) throw new Error("missing selection");
+      expect(blockedSelection.winnerExecution).toBeNull();
+      expect(blockedSelection.reason).toBe("review blocked: artifact is empty");
       const reviewerExec = result.view.executions.find((entry) => entry.slot === "reviewer");
       expect(reviewerExec?.status).toBe("accepted");
       expect(reviewerExec?.reason).toBe("review blocked: artifact is empty");
@@ -733,9 +795,12 @@ categories:
       expect(validateScoreResult(normalized)).toEqual([]);
       expect(result.view.scores.find((entry) => entry.category === "clarity")?.score).toBe(3);
       expect(result.view.scores.find((entry) => entry.category === "scope")?.score).toBe(4);
-      const decision = asRecord(payload.decision);
-      expect(decision.winner).toBe("A");
-      expect(asRecord(decision.totals).A).toBe(81.2);
+      expect(payload.decision).toBeNull();
+      const selection = result.view.selections[0];
+      if (selection === undefined) throw new Error("missing selection");
+      expect(selection.winnerExecution).not.toBeNull();
+      expect(selection.reason).toContain("winner A");
+      expect(asRecord(asRecord(selection.digests).totals).A).toBe(81.2);
     } finally {
       state.cleanup();
     }
@@ -947,9 +1012,10 @@ categories:
         configPath: fixture("fixture-plugin.yaml"),
         pluginDirs: [PLUGINS, fixture("plugin-fixture")],
       });
-      expect(setup.candidate.pluginName).toBe("plugin-fixture");
-      expect(setup.candidate.personaName).toBe("worker");
-      expect(setup.candidate.skillsUsed).toEqual(["plugin-fixture:analysis"]);
+      expect(setup.candidates).toHaveLength(1);
+      expect(setup.candidates[0]?.pluginName).toBe("plugin-fixture");
+      expect(setup.candidates[0]?.personaName).toBe("worker");
+      expect(setup.candidates[0]?.skillsUsed).toEqual(["plugin-fixture:analysis"]);
       const result = runSpec({
         stateDir: state.dir,
         cardKey: "C-FIXP",
@@ -1065,7 +1131,7 @@ categories:
     ]);
   });
 
-  test("a producer failure before acceptance marks failed and blocks at stage spec in one card write", () => {
+  test("a lone producer failure blocks at stage spec without review or selection", () => {
     const state = tempState();
     const calls: Array<CardCursor> = [];
     const original = Store.prototype.transitionCard;
@@ -1075,34 +1141,46 @@ categories:
     };
     try {
       addCard({ stateDir: state.dir, key: "C-PREFAIL", repo: "acme/web", title: "Pre fail" });
-      const error = engineErrorOf(() =>
-        runSpec({
-          stateDir: state.dir,
-          cardKey: "C-PREFAIL",
-          configPath: fixture("patrol.yaml"),
-          pluginDirs: [PLUGINS],
-          deps: {
-            produce: () => {
-              throw new EngineError("harness", "producer failed before acceptance");
-            },
+      const result = runSpec({
+        stateDir: state.dir,
+        cardKey: "C-PREFAIL",
+        configPath: fixture("patrol.yaml"),
+        pluginDirs: [PLUGINS],
+        deps: {
+          produce: () => {
+            throw new EngineError("harness", "producer failed before acceptance");
           },
-        }),
-      );
-      expect(error.code).toBe("harness");
+        },
+      });
+      expect(result.card.columnName).toBe("blocked");
+      expect(result.card.state).toBe("blocked");
+      expect(result.card.stage).toBe("spec");
       const view = readCardView(stateDbPath(state.dir), "C-PREFAIL");
-      expect(view?.card.columnName).toBe("blocked");
-      expect(view?.card.state).toBe("blocked");
-      expect(view?.card.stage).toBe("spec");
       const executions = view?.executions ?? [];
       expect(executions).toHaveLength(1);
       expect(executions[0]?.slot).toBe("A");
       expect(executions[0]?.status).toBe("failed");
+      expect(executions[0]?.reason).toContain("producer failed before acceptance");
+      expect(executions.some((entry) => entry.slot === "reviewer")).toBe(false);
       expect(executions.some((entry) => entry.status === "running")).toBe(false);
+      expect(view?.receipts).toEqual([]);
+      expect(view?.scores).toEqual([]);
       expect(view?.selections).toEqual([]);
       expect(calls).toEqual([
         { state: "running", stage: "spec" },
         { state: "blocked", stage: "spec" },
       ]);
+      // A repeated start on this blocked card is refused instead of re-running.
+      const repeat = engineErrorOf(() =>
+        runSpec({
+          stateDir: state.dir,
+          cardKey: "C-PREFAIL",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+        }),
+      );
+      expect(repeat.code).toBe("card");
+      expect(repeat.message).toContain("cannot be started");
     } finally {
       Store.prototype.transitionCard = original;
       state.cleanup();
@@ -1229,47 +1307,518 @@ categories:
       expect(view?.card.columnName).toBe("backlog");
       expect(view?.card.state).toBe("backlog");
       expect(view?.card.stage).toBeNull();
-      const executions = view?.executions ?? [];
-      expect(executions).toHaveLength(1);
-      expect(executions[0]?.status).toBe("failed");
-      expect(executions.some((entry) => entry.status === "running")).toBe(false);
+      expect(view?.executions).toEqual([]);
+      expect(view?.selections).toEqual([]);
     } finally {
       state.cleanup();
     }
   });
 
-  test("a failed stage write never leaves an observable running card with a null stage", () => {
-    const state = tempState();
-    try {
-      addCard({ stateDir: state.dir, key: "C-STAGE-FAIL", repo: "acme/web", title: "Stage fail" });
-      const raw = new Database(stateDbPath(state.dir));
+  describe("Spec blind multi-candidate", () => {
+    const R22 = join(ROOT, "test/fixtures/r2.2");
+    const r22 = (name: string): string => join(R22, name);
+
+    function opaqueMap(
+      stateDir: string,
+      cardKey: string,
+      slots: readonly string[],
+    ): Map<string, string> {
+      const view = readCardView(stateDbPath(stateDir), cardKey);
+      const receipt = view?.receipts.find((entry) => entry.status === "succeeded");
+      const digest = String(asRecord(asRecord(receipt?.payload).rubric).sha256);
+      return opaqueIdsFor(
+        loadBlindKey(stateDir),
+        {
+          cardKey,
+          generation: 1,
+          round: 1,
+          rubricDigest: digest,
+        },
+        slots,
+      );
+    }
+
+    test("default reviews two candidates blind in opaque order with one auditable decision", () => {
+      const state = tempState();
       try {
-        raw.exec(
-          "create trigger cards_stage_failure before update on cards when new.stage is not null begin select raise(abort, 'injected stage failure'); end;",
-        );
-      } finally {
-        raw.close();
-      }
-      const error = engineErrorOf(() =>
-        runSpec({
+        addCard({
           stateDir: state.dir,
-          cardKey: "C-STAGE-FAIL",
+          key: "MULTI-1",
+          repo: "acme/web",
+          title: "Add health endpoint",
+          description: "Two candidates, one decision.",
+        });
+        const seen: string[] = [];
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "MULTI-1",
+          configPath: r22("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            review: (request) => {
+              seen.push(request.candidateId);
+              return reviewBlindSpec(request);
+            },
+          },
+        });
+        expect(result.card.columnName).toBe("done");
+        expect(result.card.state).toBe("done");
+        expect(result.card.stage).toBe("spec-review");
+        const producers = result.view.executions.filter((entry) => entry.slot !== "reviewer");
+        expect(producers.map((entry) => entry.slot).sort()).toEqual(["A", "B"]);
+        expect(producers.every((entry) => entry.status === "accepted")).toBe(true);
+        const reviewers = result.view.executions.filter((entry) => entry.slot === "reviewer");
+        expect(reviewers).toHaveLength(2);
+        const ids = opaqueMap(state.dir, "MULTI-1", ["A", "B"]);
+        const opaqueA = ids.get("A");
+        const opaqueB = ids.get("B");
+        if (opaqueA === undefined || opaqueB === undefined) throw new Error("missing opaque ids");
+        expect(opaqueA).not.toBe(opaqueB);
+        // Opaque order, not slot order: reviews follow the sorted opaque ids, whatever they are.
+        const opaqueOrder = [opaqueA, opaqueB].sort();
+        expect(seen).toEqual(opaqueOrder);
+        expect(reviewers.map((entry) => entry.candidate).sort()).toEqual(opaqueOrder);
+        for (const id of opaqueOrder) {
+          const row = reviewers.find((entry) => entry.candidate === id);
+          expect(row?.dispatchKey).toBe(`MULTI-1/1/spec-review/${id}/1`);
+        }
+        // The order helper itself is pinned with fixed ids below, independent of any key.
+        expect(
+          sortReviewOrder([{ opaqueId: "c-ff00" }, { opaqueId: "c-00ff" }]).map((e) => e.opaqueId),
+        ).toEqual(["c-00ff", "c-ff00"]);
+        expect(reviewers.every((entry) => entry.status === "accepted")).toBe(true);
+        // Receipts keep the opaque id; the audit links reviewers back through artifact inputs.
+        const raws = result.view.receipts
+          .filter((entry) => entry.status === "scored")
+          .map((entry) => asRecord(asRecord(entry.payload).score).raw)
+          .map((raw) => asRecord(raw));
+        expect(raws.map((raw) => raw.candidate).sort()).toEqual([opaqueA, opaqueB].sort());
+        expect(raws.some((raw) => raw.candidate === "A" || raw.candidate === "B")).toBe(false);
+        for (const scored of result.view.receipts.filter((entry) => entry.status === "scored")) {
+          const receiptEnvelope = asRecord(asRecord(scored.payload).reviewer_envelope);
+          expect(String(receiptEnvelope.candidate)).toMatch(/^c-[0-9a-f]{16}$/);
+          expect(receiptEnvelope.candidate).toBe(
+            asRecord(asRecord(asRecord(scored.payload).score).raw).candidate,
+          );
+        }
+        const artifactIds = new Set(result.view.artifacts.map((artifact) => artifact.id));
+        for (const scored of result.view.receipts.filter((entry) => entry.status === "scored")) {
+          const envelope = asRecord(asRecord(scored.payload).reviewer_envelope);
+          for (const input of envelope.inputs as Array<Record<string, unknown>>) {
+            expect(artifactIds.has(String(input.id))).toBe(true);
+          }
+        }
+        const selection = result.view.selections[0];
+        if (selection === undefined) throw new Error("missing selection");
+        expect(result.view.selections).toHaveLength(1);
+        // MULTI-1 ties on score, so the token tiebreak decides deterministically.
+        expect(selection.reason).toBe("winner B: eligible; total 81.2; tiebreak fewer tokens");
+        const digests = asRecord(selection.digests);
+        expect(asRecord(digests.totals)).toEqual({ A: 81.2, B: 81.2 });
+        expect(asRecord(digests.eligible)).toEqual({ A: true, B: true });
+        expect(digests.tiebreak).toBe("fewer tokens");
+        const producerB = producers.find((entry) => entry.slot === "B");
+        expect(selection.winnerExecution).toBe(producerB?.id ?? "");
+        expect(result.view.scores).toHaveLength(4);
+        expect(result.view.executions.some((entry) => entry.status === "running")).toBe(false);
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("fast runs a single candidate to a persisted decision", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "FAST-1",
+          repo: "acme/web",
+          title: "Fast single",
+          description: "One candidate.",
+        });
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "FAST-1",
+          configPath: r22("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          workflowName: "fast",
+        });
+        expect(result.card.columnName).toBe("done");
+        expect(result.card.stage).toBe("spec-review");
+        expect(result.view.executions.map((entry) => entry.slot).sort()).toEqual(["A", "reviewer"]);
+        expect(result.view.selections).toHaveLength(1);
+        expect(result.view.selections[0]?.reason).toContain("winner A");
+        expect(result.view.artifacts).toHaveLength(1);
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a failing producer excludes only its slot", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "MULTI-2",
+          repo: "acme/web",
+          title: "Producer B fails",
+          description: "A still wins.",
+        });
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "MULTI-2",
+          configPath: r22("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            produce: (input) => {
+              if (input.slot === "B") throw new EngineError("harness", "slot B producer exploded");
+              return produceFakeSpec(input);
+            },
+          },
+        });
+        expect(result.card.columnName).toBe("done");
+        const executions = result.view.executions;
+        expect(executions.find((entry) => entry.slot === "B")?.status).toBe("failed");
+        expect(executions.find((entry) => entry.slot === "B")?.reason).toContain(
+          "slot B producer exploded",
+        );
+        expect(executions.some((entry) => entry.slot === "reviewer")).toBe(true);
+        expect(executions.some((entry) => entry.status === "running")).toBe(false);
+        expect(result.view.selections).toHaveLength(1);
+        expect(result.view.selections[0]?.reason).toContain("winner A");
+        const digests = asRecord(result.view.selections[0]?.digests);
+        expect(asRecord(digests.eligible)).toEqual({ A: true, B: false });
+        expect(asRecord(asRecord(digests.candidates)).B).toBe("");
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a blocked producer result excludes only its slot", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "MULTI-3",
+          repo: "acme/web",
+          title: "Producer B blocked",
+          description: "A still wins.",
+        });
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "MULTI-3",
+          configPath: r22("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            produce: (input) => {
+              const base = produceFakeSpec(input);
+              if (input.slot !== "B") return base;
+              return {
+                ...base,
+                result: { ...base.result, status: "blocked" as const, prerequisite: "needs input" },
+              };
+            },
+          },
+        });
+        expect(result.card.columnName).toBe("done");
+        const failed = result.view.executions.find((entry) => entry.slot === "B");
+        expect(failed?.status).toBe("failed");
+        expect(failed?.reason).toContain("producer blocked: needs input");
+        expect(result.view.selections[0]?.reason).toContain("winner A");
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("reviewed candidates without a winner block at spec-review with a null selection", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "MULTI-4",
+          repo: "acme/web",
+          title: "Everyone below floor",
+          description: "No winner.",
+        });
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "MULTI-4",
+          configPath: r22("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            review: (request) => {
+              const categories: Record<string, { score: number; evidence: string }> = {};
+              for (const category of request.rubric.categories) {
+                categories[category.id] = { score: 1, evidence: "too thin" };
+              }
+              return {
+                schema_version: 1,
+                execution_id: request.envelope.execution_id,
+                stage: request.envelope.stage,
+                summary: "Below the floor.",
+                observed_head_sha: request.envelope.repository.expected_head_sha,
+                inputs: request.envelope.inputs,
+                prerequisite: null,
+                status: "scored",
+                candidate: request.candidateId,
+                rubric_sha256: request.rubricSha256,
+                categories,
+                findings: request.rubric.categories.map((category) => ({
+                  category: category.id,
+                  severity: "minor",
+                  summary: "too thin for the floor",
+                })),
+              };
+            },
+          },
+        });
+        expect(result.card.columnName).toBe("blocked");
+        expect(result.card.state).toBe("blocked");
+        expect(result.card.stage).toBe("spec-review");
+        expect(result.view.selections).toHaveLength(1);
+        expect(result.view.selections[0]?.winnerExecution).toBeNull();
+        expect(result.view.selections[0]?.reason).toContain("A=");
+        expect(result.view.selections[0]?.reason).toContain("B=");
+        expect(result.view.selections[0]?.reason).toContain("below the floor");
+        expect(result.view.executions.some((entry) => entry.status === "running")).toBe(false);
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("three candidates run with distinct artifacts and one decision", () => {
+      const state = tempState();
+      try {
+        const configText = readFileSync(r22("patrol.yaml"), "utf8");
+        const three = configText
+          .replace(
+            "description: Fixture workflow for the R2.2 multi-candidate Spec vertical.",
+            "description: Three candidates.",
+          )
+          .replace(
+            `          - agent: patrol-analyst:analyst
+            harness: fake
+            model: fake-model
+        reviewer:`,
+            `          - agent: patrol-analyst:analyst
+            harness: fake
+            model: fake-model
+          - agent: patrol-analyst:analyst
+            harness: fake
+            model: fake-model
+        reviewer:`,
+          );
+        const configPath = join(state.dir, "three.yaml");
+        writeFileSync(configPath, three);
+        writeFileSync(
+          join(state.dir, "spec.rubric.yaml"),
+          readFileSync(r22("spec.rubric.yaml"), "utf8"),
+        );
+        addCard({
+          stateDir: state.dir,
+          key: "TRI-1",
+          repo: "acme/web",
+          title: "Three ways",
+          description: "A, B and C.",
+        });
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "TRI-1",
+          configPath,
+          pluginDirs: [PLUGINS],
+          deps: {
+            produce: (input) => {
+              const base = produceFakeSpec(input);
+              return { ...base, artifact: `${base.artifact}\nSlot ${input.slot}.\n` };
+            },
+          },
+        });
+        expect(result.card.columnName).toBe("done");
+        expect(
+          result.view.executions
+            .filter((entry) => entry.slot !== "reviewer")
+            .map((entry) => entry.slot)
+            .sort(),
+        ).toEqual(["A", "B", "C"]);
+        expect(result.view.executions.filter((entry) => entry.slot === "reviewer")).toHaveLength(3);
+        expect(result.view.selections).toHaveLength(1);
+        const digests = asRecord(result.view.selections[0]?.digests);
+        const candidates = asRecord(digests.candidates);
+        expect(new Set([candidates.A, candidates.B, candidates.C]).size).toBe(3);
+        expect(result.view.selections[0]?.reason).toMatch(/^winner [ABC]: eligible; total /);
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a producer result for another execution is refused without stopping its slot-mate", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "MULTI-5",
+          repo: "acme/web",
+          title: "Wrong execution",
+          description: "B lies about its execution.",
+        });
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "MULTI-5",
+          configPath: r22("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            produce: (input) => {
+              const base = produceFakeSpec(input);
+              if (input.slot !== "B") return base;
+              return {
+                ...base,
+                result: { ...base.result, execution_id: "someone-else" },
+              };
+            },
+          },
+        });
+        expect(result.card.columnName).toBe("done");
+        const failed = result.view.executions.find((entry) => entry.slot === "B");
+        expect(failed?.status).toBe("failed");
+        expect(failed?.reason).toContain("does not belong to this spec execution");
+        expect(result.view.selections[0]?.reason).toContain("winner A");
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a fresh card installs the key once; a removed key fails closed", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "C-NOKEY",
+          repo: "acme/web",
+          title: "No key",
+          description: "Key installed on first start.",
+        });
+        const installed = runSpec({
+          stateDir: state.dir,
+          cardKey: "C-NOKEY",
           configPath: fixture("patrol.yaml"),
           pluginDirs: [PLUGINS],
-        }),
-      );
-      expect(error.code).toBe("store");
-      const view = readCardView(stateDbPath(state.dir), "C-STAGE-FAIL");
-      expect(view?.card.state).not.toBe("running");
-      expect(view?.card.state).toBe("backlog");
-      expect(view?.card.stage).toBeNull();
-      expect(view?.card.columnName).toBe("backlog");
-      const executions = view?.executions ?? [];
-      expect(executions).toHaveLength(1);
-      expect(executions[0]?.status).toBe("failed");
-      expect(executions.some((entry) => entry.status === "running")).toBe(false);
-    } finally {
-      state.cleanup();
-    }
+        });
+        expect(installed.card.columnName).toBe("done");
+
+        // A later card whose producer fails leaves a partial state behind; removing the key
+        // then fails the next start closed instead of issuing fresh identities for old rows.
+        addCard({
+          stateDir: state.dir,
+          key: "C-NOKEY-2",
+          repo: "acme/web",
+          title: "Partial",
+          description: "Producer fails.",
+        });
+        const partial = runSpec({
+          stateDir: state.dir,
+          cardKey: "C-NOKEY-2",
+          configPath: fixture("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            produce: () => {
+              throw new EngineError("harness", "boom");
+            },
+          },
+        });
+        expect(partial.card.stage).toBe("spec");
+        const before = readCardView(stateDbPath(state.dir), "C-NOKEY-2")?.executions.length ?? -1;
+        unlinkSync(blindKeyPath(state.dir));
+        const error = engineErrorOf(() =>
+          runSpec({
+            stateDir: state.dir,
+            cardKey: "C-NOKEY-2",
+            configPath: fixture("patrol.yaml"),
+            pluginDirs: [PLUGINS],
+          }),
+        );
+        expect(error.code).toBe("blind");
+        // Reinstall the key: the blocked card itself is still refused, with no new rows.
+        ensureBlindKey(state.dir);
+        const repeat = engineErrorOf(() =>
+          runSpec({
+            stateDir: state.dir,
+            cardKey: "C-NOKEY-2",
+            configPath: fixture("patrol.yaml"),
+            pluginDirs: [PLUGINS],
+          }),
+        );
+        expect(repeat.code).toBe("card");
+        expect(repeat.message).toContain("cannot be started");
+        expect(readCardView(stateDbPath(state.dir), "C-NOKEY-2")?.executions.length).toBe(before);
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a corrupt key fails closed and a loose pre-existing key is refused", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "C-BADKEY",
+          repo: "acme/web",
+          title: "Bad key",
+          description: "Short key file.",
+        });
+        writeFileSync(blindKeyPath(state.dir), Buffer.alloc(16, 9));
+        chmodSync(blindKeyPath(state.dir), 0o600);
+        const corrupt = engineErrorOf(() =>
+          runSpec({
+            stateDir: state.dir,
+            cardKey: "C-BADKEY",
+            configPath: fixture("patrol.yaml"),
+            pluginDirs: [PLUGINS],
+          }),
+        );
+        expect(corrupt.code).toBe("blind");
+        expect(corrupt.message).toContain("corrupt");
+        expect(corrupt.message).not.toContain(Buffer.alloc(16, 9).toString("hex"));
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a failed stage write never leaves an observable running card with a null stage", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "C-STAGE-FAIL",
+          repo: "acme/web",
+          title: "Stage fail",
+        });
+        const raw = new Database(stateDbPath(state.dir));
+        try {
+          raw.exec(
+            "create trigger cards_stage_failure before update on cards when new.stage is not null begin select raise(abort, 'injected stage failure'); end;",
+          );
+        } finally {
+          raw.close();
+        }
+        const error = engineErrorOf(() =>
+          runSpec({
+            stateDir: state.dir,
+            cardKey: "C-STAGE-FAIL",
+            configPath: fixture("patrol.yaml"),
+            pluginDirs: [PLUGINS],
+          }),
+        );
+        expect(error.code).toBe("store");
+        const view = readCardView(stateDbPath(state.dir), "C-STAGE-FAIL");
+        expect(view?.card.state).not.toBe("running");
+        expect(view?.card.state).toBe("backlog");
+        expect(view?.card.stage).toBeNull();
+        expect(view?.card.columnName).toBe("backlog");
+        expect(view?.executions).toEqual([]);
+        expect(view?.selections).toEqual([]);
+      } finally {
+        state.cleanup();
+      }
+    });
   });
 });
