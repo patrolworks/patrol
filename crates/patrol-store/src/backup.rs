@@ -259,6 +259,11 @@ where
     F: FnMut(RestorePhase, &Path, &Path) -> Result<(), StoreError>,
 {
     security::validate_backup_source(backup_file)?;
+    if any_sidecar_exists(backup_file) {
+        return Err(StoreError::RestoreInvalidBackup(
+            "backup has SQLite sidecars".to_string(),
+        ));
+    }
     let target_raw = resolve_absolute(target_state_dir)?;
     match fs::symlink_metadata(&target_raw) {
         Ok(meta) => {
@@ -388,15 +393,19 @@ where
     result
 }
 
-/// Restore a 0600 backup database into a new or empty state directory.
+/// Restore a 0600 autonomous backup database into a new or empty state directory.
 ///
-/// The destination is refused without mutation if any entry exists, except a valid lockfile left
-/// by an earlier failed restore (so retrying the same destination is safe). The backup bytes are
-/// copied to a private staging file without touching the source directory; staging validation
-/// checks integrity, migration history and foreign keys, revokes active sessions/tokens in a
-/// committed transaction (`WHERE revoked_at IS NULL`), checkpoints WAL with busy=0, converts to
-/// journal_mode=DELETE, closes with error handling, rejects leftover sidecars, calls `sync_all` on
-/// the published database and fsyncs the directory only after atomically renaming staging.
+/// The source must be a standalone backup produced by [`crate::Store::backup_to`]: any adjacent
+/// SQLite sidecar (`-wal`, `-shm`, `-journal`) is rejected as [`StoreError::RestoreInvalidBackup`]
+/// before touching the destination, because copying only the main database bytes would silently
+/// drop commits still in a WAL. The destination is refused without mutation if any entry exists,
+/// except a valid lockfile left by an earlier failed restore (so retrying the same destination is
+/// safe). The backup bytes are copied to a private staging file without touching the source
+/// directory; staging validation checks integrity, migration history and foreign keys, revokes
+/// active sessions/tokens in a committed transaction (`WHERE revoked_at IS NULL`), checkpoints WAL
+/// with busy=0, converts to journal_mode=DELETE, closes with error handling, rejects leftover
+/// sidecars, calls `sync_all` on the published database and fsyncs the directory only after
+/// atomically renaming staging.
 pub fn restore_backup(
     backup_file: &Path,
     target_state_dir: &Path,

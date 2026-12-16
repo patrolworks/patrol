@@ -4815,3 +4815,109 @@ fn restore_propagates_sync_open_errors_after_rename() {
     );
     assert!(moved_dir.join(DB_FILENAME).exists());
 }
+
+#[test]
+fn restore_rejects_backup_with_wal_sidecar_preserving_committed_card_and_source_intact() {
+    let temp = TestDir::new();
+    let source_state = temp.path().join("source");
+    let store = open_store(&source_state);
+    insert_user(&store, "u1", "alice", "hash", "operator").unwrap();
+    let active_session_hash = "7".repeat(64);
+    let revoked_session_hash = "8".repeat(64);
+    insert_session(&store, "s-active", &active_session_hash, "u1", None).unwrap();
+    insert_session(&store, "s-revoked", &revoked_session_hash, "u1", Some(111)).unwrap();
+    store.checkpoint().expect("base checkpoint");
+    // Commit the card after checkpoint; with the default large autocheckpoint threshold the
+    // commit stays only in patrol.db-wal while the store is open.
+    insert_card(&store, CardInsert::root("a", "repo", "A", "wave")).unwrap();
+    let wal_path = source_state.join(WAL_FILENAME);
+    assert!(wal_path.exists());
+    assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+    assert_eq!(count_rows(&store, "cards"), 1);
+
+    // Simulate post-crash backup by copying db/wal/shm while the writer still holds the store.
+    let crash_dir = temp.path().join("crash");
+    DirBuilder::new().mode(0o700).create(&crash_dir).unwrap();
+    for name in [DB_FILENAME, WAL_FILENAME, SHM_FILENAME] {
+        let bytes = fs::read(source_state.join(name)).unwrap();
+        let dest = crash_dir.join(name);
+        fs::write(&dest, bytes).unwrap();
+        chmod(&dest, 0o600);
+    }
+    let crash_db = crash_dir.join(DB_FILENAME);
+    let crash_wal = crash_dir.join(WAL_FILENAME);
+    let db_before = fs::read(&crash_db).unwrap();
+    let wal_before = fs::read(&crash_wal).unwrap();
+    let crash_entries_before: BTreeSet<String> = fs::read_dir(&crash_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+
+    let target = temp.path().join("restored-from-wal");
+    let result = restore_backup(&crash_db, &target, 5);
+    match result {
+        Err(StoreError::RestoreInvalidBackup(message)) => {
+            assert!(message.contains("sidecar"), "unexpected message: {message}");
+        }
+        other => panic!("backup with WAL sidecar must be rejected, got {other:?}"),
+    }
+    assert!(
+        !target.exists(),
+        "sidecar rejection must happen before creating/touching destination"
+    );
+    assert_eq!(fs::read(&crash_db).unwrap(), db_before);
+    assert_eq!(fs::read(&crash_wal).unwrap(), wal_before);
+    let crash_entries_after: BTreeSet<String> = fs::read_dir(&crash_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(crash_entries_before, crash_entries_after);
+    assert_eq!(
+        count_rows(&store, "cards"),
+        1,
+        "source keeps its committed card"
+    );
+    drop(store);
+}
+
+#[test]
+fn restore_rejects_each_backup_sqlite_sidecar_suffix() {
+    let temp = TestDir::new();
+    let source_state = temp.path().join("source");
+    let store = open_store(&source_state);
+    insert_card(&store, CardInsert::root("r1", "repo", "R1", "wave")).unwrap();
+    let canonical_backup = temp.path().join("canonical.db");
+    store.backup_to(&canonical_backup).unwrap();
+    drop(store);
+    let canonical_bytes = fs::read(&canonical_backup).unwrap();
+    for (index, suffix) in ["-wal", "-shm", "-journal"].iter().enumerate() {
+        let backup = temp.path().join(format!("backup-{index}.db"));
+        fs::write(&backup, &canonical_bytes).unwrap();
+        chmod(&backup, 0o600);
+        let mut sidecar_name = backup.as_os_str().to_os_string();
+        sidecar_name.push(suffix);
+        let sidecar = PathBuf::from(sidecar_name);
+        fs::write(&sidecar, format!("sidecar-{suffix}")).unwrap();
+        chmod(&sidecar, 0o600);
+        let target = temp.path().join(format!("target-{index}"));
+        let result = restore_backup(&backup, &target, LATER);
+        match result {
+            Err(StoreError::RestoreInvalidBackup(message)) => {
+                assert!(
+                    message.contains("sidecar"),
+                    "{suffix}: unexpected message: {message}"
+                );
+            }
+            other => panic!("{suffix}: expected RestoreInvalidBackup, got {other:?}"),
+        }
+        assert!(
+            !target.exists(),
+            "{suffix}: destination must not be created"
+        );
+        assert_eq!(fs::read(&backup).unwrap(), canonical_bytes);
+        assert_eq!(
+            fs::read(&sidecar).unwrap(),
+            format!("sidecar-{suffix}").into_bytes()
+        );
+    }
+}
