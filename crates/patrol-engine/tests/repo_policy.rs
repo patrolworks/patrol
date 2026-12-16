@@ -15,6 +15,150 @@ fn read(relative: &str) -> String {
     })
 }
 
+fn has_exact_run(workflow: &str, command: &str) -> bool {
+    let expected = format!("run: {command}");
+    workflow.lines().any(|line| line.trim() == expected)
+}
+
+fn has_exact_line(workflow: &str, expected: &str) -> bool {
+    workflow.lines().any(|line| line.trim() == expected)
+}
+
+fn strip_rust_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < chars.len() {
+        let current = chars[index];
+        let next = chars.get(index + 1).copied();
+        if block_depth > 0 {
+            if current == '/' && next == Some('*') {
+                block_depth += 1;
+                index += 2;
+                continue;
+            }
+            if current == '*' && next == Some('/') {
+                block_depth -= 1;
+                index += 2;
+                continue;
+            }
+            if current == '\n' {
+                out.push('\n');
+            }
+            index += 1;
+            continue;
+        }
+        if in_string {
+            out.push(current);
+            if escaped {
+                escaped = false;
+            } else if current == '\\' {
+                escaped = true;
+            } else if current == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if current == '/' && next == Some('/') {
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if current == '/' && next == Some('*') {
+            block_depth = 1;
+            index += 2;
+            continue;
+        }
+        if current == '"' {
+            in_string = true;
+            out.push(current);
+            index += 1;
+            continue;
+        }
+        out.push(current);
+        index += 1;
+    }
+    out
+}
+
+fn has_active_line(source: &str, line: &str) -> bool {
+    strip_rust_comments(source)
+        .lines()
+        .any(|entry| entry.trim() == line)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && active == '"' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '#' => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn dependency_violations(manifest: &str) -> Vec<String> {
+    let dependency_keys = [
+        "dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+        "build-dependencies",
+        "build_dependencies",
+    ];
+    let mut violations = Vec::new();
+    let mut in_dependencies = false;
+    for raw in manifest.lines() {
+        let code = strip_toml_comment(raw).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with('[') {
+            if !code.starts_with("[[") && code.ends_with(']') {
+                let inner = &code[1..code.len() - 1];
+                let normalized: String = inner
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace() && *ch != '"' && *ch != '\'')
+                    .collect();
+                in_dependencies = normalized
+                    .split('.')
+                    .any(|part| dependency_keys.contains(&part));
+            } else {
+                in_dependencies = false;
+            }
+            continue;
+        }
+        if in_dependencies {
+            violations.push(code.to_string());
+            continue;
+        }
+        if let Some((key, _)) = code.split_once('=') {
+            let trimmed = key.trim().trim_matches('"').trim_matches('\'');
+            if dependency_keys.contains(&trimmed) {
+                violations.push(code.to_string());
+            }
+        }
+    }
+    violations
+}
+
 #[test]
 fn workspace_manifest_and_lockfile_cover_the_initial_crates() {
     let root_manifest = read("Cargo.toml");
@@ -24,8 +168,8 @@ fn workspace_manifest_and_lockfile_cover_the_initial_crates() {
     );
     let toolchain = read("rust-toolchain.toml");
     assert!(
-        toolchain.contains("channel = \"stable\""),
-        "rust-toolchain.toml must pin the stable channel"
+        has_exact_line(&toolchain, "channel = \"1.95.0\""),
+        "rust-toolchain.toml must pin Rust 1.95.0"
     );
     let members = [
         "patrol-contracts",
@@ -56,22 +200,50 @@ fn workspace_manifest_and_lockfile_cover_the_initial_crates() {
 #[test]
 fn ci_workflow_enforces_the_quality_matrix_and_scanners() {
     let workflow = read(".github/workflows/ci.yml");
-    for required in [
-        "os: [ubuntu-latest, macos-latest]",
+    for command in [
         "cargo fmt --all -- --check",
         "cargo clippy --workspace --all-targets -- -D warnings",
         "cargo test --workspace --locked",
         "cargo build --workspace --locked",
-        "scripts/ci/check-kernel-purity.sh",
-        "scripts/ci/check-machine-paths.sh",
-        "gitleaks",
-        "rustup toolchain install stable",
+        "cargo check -p patrol-kernel --target thumbv7em-none-eabi --locked",
+        "bash scripts/ci/check-kernel-purity.sh",
+        "bash scripts/ci/check-machine-paths.sh",
     ] {
         assert!(
-            workflow.contains(required),
-            "CI workflow must contain: {required}"
+            has_exact_run(&workflow, command),
+            "CI workflow must have an exact run line: run: {command}"
         );
     }
+    for required in [
+        "os: [ubuntu-latest, macos-latest]",
+        "rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy --target thumbv7em-none-eabi",
+        "rustup default 1.95.0",
+        "out=\"$(cargo run --quiet --locked -p patrol-cli -- --version)\"",
+        "- name: Gitleaks self-test",
+        "- name: Gitleaks tree",
+        "- name: Gitleaks range",
+        "\"$RUNNER_TEMP/gitleaks/gitleaks\" dir . --config .gitleaks.toml --redact --no-banner --exit-code 1",
+        "\"$RUNNER_TEMP/gitleaks/gitleaks\" git . --config .gitleaks.toml --log-opts=\"$range\" --redact --no-banner --exit-code 1",
+    ] {
+        assert!(
+            has_exact_line(&workflow, required),
+            "CI workflow must contain the exact line: {required}"
+        );
+    }
+}
+
+#[test]
+fn ci_policy_rejects_neutralized_steps() {
+    let neutralized = "        run: echo skip # cargo fmt --all -- --check\n";
+    assert!(!has_exact_run(neutralized, "cargo fmt --all -- --check"));
+    assert!(!has_exact_run(
+        "        run: cargo fmt --all\n",
+        "cargo fmt --all -- --check"
+    ));
+    assert!(has_exact_run(
+        "        run: cargo fmt --all -- --check\n",
+        "cargo fmt --all -- --check"
+    ));
 }
 
 #[test]
@@ -89,22 +261,48 @@ fn ci_scripts_are_executable_and_kernel_stays_pure() {
     }
 
     let kernel_lib = read("crates/patrol-kernel/src/lib.rs");
-    assert!(kernel_lib.contains("#![no_std]"));
-    assert!(kernel_lib.contains("#![forbid(unsafe_code)]"));
-    assert!(kernel_lib.contains("extern crate alloc;"));
-    assert!(!kernel_lib.contains("std::"));
-    assert!(!kernel_lib.contains("unsafe {") && !kernel_lib.contains("unsafe{"));
+    assert!(has_active_line(&kernel_lib, "#![no_std]"));
+    assert!(has_active_line(&kernel_lib, "#![forbid(unsafe_code)]"));
+    assert!(has_active_line(&kernel_lib, "extern crate alloc;"));
+    let code = strip_rust_comments(&kernel_lib);
+    assert!(!code.contains("std::"));
+    assert!(!code.contains("unsafe {") && !code.contains("unsafe{"));
+    assert!(!code.contains("println!") && !code.contains("eprintln!"));
 
     let kernel_manifest = read("crates/patrol-kernel/Cargo.toml");
-    let dependencies = kernel_manifest
-        .split("[dependencies]")
-        .nth(1)
-        .expect("kernel manifest must declare [dependencies]");
-    for line in dependencies.lines() {
-        let trimmed = line.trim();
+    let violations = dependency_violations(&kernel_manifest);
+    assert!(
+        violations.is_empty(),
+        "kernel must not declare dependencies: {violations:?}"
+    );
+}
+
+#[test]
+fn purity_parsers_reject_comment_and_dependency_evasions() {
+    assert!(!has_active_line("// #![no_std]\n", "#![no_std]"));
+    assert!(!has_active_line("/* #![no_std] */\n", "#![no_std]"));
+    assert!(!has_active_line(
+        "/* outer /* inner */ #![no_std] */\n",
+        "#![no_std]"
+    ));
+    assert!(!has_active_line(
+        "const ATTR: &str = \"#![no_std]\";\n",
+        "#![no_std]"
+    ));
+    assert!(has_active_line("#![no_std]\n", "#![no_std]"));
+    for manifest in [
+        "[dependencies]\nio = \"0.1\"\n",
+        "[dependencies.io]\npath = \"../io\"\n",
+        "[dev-dependencies.io]\npath = \"../io\"\n",
+        "[build-dependencies.io]\npath = \"../io\"\n",
+        "[target.'cfg(unix)'.dependencies.io]\npath = \"../io\"\n",
+        "[\"dependencies\".\"io\"]\npath = \"../io\"\n",
+        "dependencies = { io = \"0.1\" }\n",
+    ] {
         assert!(
-            trimmed.is_empty() || trimmed.starts_with('#'),
-            "kernel must not declare dependencies: {trimmed}"
+            !dependency_violations(manifest).is_empty(),
+            "dependency table must be rejected:\n{manifest}"
         );
     }
+    assert!(dependency_violations("[dependencies]\n# empty\n").is_empty());
 }

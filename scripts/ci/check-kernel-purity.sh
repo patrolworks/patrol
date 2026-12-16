@@ -17,39 +17,157 @@ fail() {
 [ -f "$LIB_RS" ] || fail "missing $LIB_RS"
 [ -f "$MANIFEST" ] || fail "missing $MANIFEST"
 
-grep -Fq '#![no_std]' "$LIB_RS" || fail "missing #![no_std] in $LIB_RS"
-grep -Fq '#![forbid(unsafe_code)]' "$LIB_RS" || fail "missing #![forbid(unsafe_code)] in $LIB_RS"
-grep -Fq 'extern crate alloc;' "$LIB_RS" || fail "missing extern crate alloc; in $LIB_RS"
+# Remove Rust line comments, nested block comments and string literals while preserving line structure.
+strip_rust_comments() {
+    awk '
+        BEGIN { block = 0; in_string = 0; escaped = 0 }
+        {
+            line = $0
+            out = ""
+            i = 1
+            n = length(line)
+            while (i <= n) {
+                c = substr(line, i, 1)
+                two = substr(line, i, 2)
+                if (block > 0) {
+                    if (two == "/*") { block++; i += 2; continue }
+                    if (two == "*/") { block--; i += 2; continue }
+                    i++
+                    continue
+                }
+                if (in_string) {
+                    out = out c
+                    if (escaped) {
+                        escaped = 0
+                    } else if (c == "\\") {
+                        escaped = 1
+                    } else if (c == "\"") {
+                        in_string = 0
+                    }
+                    i++
+                    continue
+                }
+                if (two == "//") break
+                if (two == "/*") { block = 1; i += 2; continue }
+                if (c == "\"") { in_string = 1; out = out c; i++; continue }
+                out = out c
+                i++
+            }
+            print out
+        }
+    ' "$1"
+}
 
-if ! awk '
-    BEGIN { bad = 0 }
-    /^[[:space:]]*\[/ {
-        section = $0
-        gsub(/[[:space:]]/, "", section)
-        next
+strip_toml_comment() {
+    awk '
+        {
+            line = $0
+            out = ""
+            quote = ""
+            escaped = 0
+            for (i = 1; i <= length(line); i++) {
+                c = substr(line, i, 1)
+                if (quote != "") {
+                    out = out c
+                    if (escaped) {
+                        escaped = 0
+                    } else if (c == "\\") {
+                        escaped = 1
+                    } else if (c == quote) {
+                        quote = ""
+                    }
+                    continue
+                }
+                q = sprintf("%c", 39)
+                if (c == "\"" || c == q) { quote = c; out = out c; continue }
+                if (c == "#") break
+                out = out c
+            }
+            print out
+        }
+    ' "$1"
+}
+
+lib_code="$(strip_rust_comments "$LIB_RS")"
+printf '%s\n' "$lib_code" | grep -Eq '^[[:space:]]*#!\[no_std\][[:space:]]*$' \
+    || fail "missing active #![no_std] in $LIB_RS"
+printf '%s\n' "$lib_code" | grep -Eq '^[[:space:]]*#!\[forbid\(unsafe_code\)\][[:space:]]*$' \
+    || fail "missing active #![forbid(unsafe_code)] in $LIB_RS"
+printf '%s\n' "$lib_code" | grep -Eq '^[[:space:]]*extern crate alloc;[[:space:]]*$' \
+    || fail "missing active extern crate alloc; in $LIB_RS"
+
+# Reject dependency entries in any Cargo dependency table: plain, dotted/table, quoted, target/dev/build.
+manifest_code="$(strip_toml_comment "$MANIFEST")"
+if ! printf '%s\n' "$manifest_code" | awk '
+    function dependency_table(header,   inner, normalized, parts, count, i, ch, quote) {
+        inner = substr(header, 2, length(header) - 2)
+        normalized = ""
+        quote = sprintf("%c", 39)
+        for (i = 1; i <= length(inner); i++) {
+            ch = substr(inner, i, 1)
+            if (ch == " " || ch == "\t" || ch == "\"" || ch == quote) continue
+            normalized = normalized ch
+        }
+        count = split(normalized, parts, ".")
+        for (i = 1; i <= count; i++) {
+            if (parts[i] == "dependencies" || parts[i] == "dev-dependencies" ||
+                parts[i] == "dev_dependencies" || parts[i] == "build-dependencies" ||
+                parts[i] == "build_dependencies") {
+                return 1
+            }
+        }
+        return 0
     }
-    section ~ /dependencies\]$/ {
+    BEGIN { bad = 0; in_dependencies = 0 }
+    {
         line = $0
         sub(/^[[:space:]]+/, "", line)
-        if (line != "" && substr(line, 1, 1) != "#") {
-            print "kernel purity: dependency declared in Cargo.toml: " $0 > "/dev/stderr"
+        sub(/[[:space:]]+$/, "", line)
+        if (line == "") next
+        if (substr(line, 1, 1) == "[") {
+            if (substr(line, 1, 2) != "[[" && substr(line, length(line), 1) == "]") {
+                in_dependencies = dependency_table(line)
+            } else {
+                in_dependencies = 0
+            }
+            next
+        }
+        if (in_dependencies) {
+            print "kernel purity: dependency table entry in Cargo.toml: " line > "/dev/stderr"
+            bad = 1
+            next
+        }
+        if (line ~ /^(dependencies|dev-dependencies|dev_dependencies|build-dependencies|build_dependencies)[[:space:]]*=/) {
+            print "kernel purity: dependency declaration in Cargo.toml: " line > "/dev/stderr"
             bad = 1
         }
     }
     END { exit bad ? 1 : 0 }
-' "$MANIFEST"; then
+'; then
     fail "kernel Cargo.toml must not declare dependencies"
+fi
+
+# Verify with Cargo's own resolver that the kernel has no dependencies (any table/target/kind).
+command -v cargo >/dev/null 2>&1 || fail "cargo is not available to verify patrol-kernel dependencies"
+if ! tree_output="$(cargo tree -p patrol-kernel --locked --target all --edges all 2>&1)"; then
+    fail "cargo tree failed for patrol-kernel: $tree_output"
+fi
+if printf '%s\n' "$tree_output" | grep -Eq '├|└|│'; then
+    fail "patrol-kernel declares dependencies: $tree_output"
+fi
+if [ "$(printf '%s\n' "$tree_output" | grep -Ec '^[^[:space:]]+ v')" -ne 1 ]; then
+    fail "patrol-kernel dependency tree must contain exactly one package: $tree_output"
 fi
 
 source_files="$(find "$KERNEL_DIR/src" -type f -name '*.rs' -print | sort)"
 [ -n "$source_files" ] || fail "no kernel source files found"
 
 while IFS= read -r file; do
-    code="$(sed 's://.*$::' "$file")"
+    code="$(strip_rust_comments "$file")"
     if printf '%s\n' "$code" | grep -En '(^|[^[:alnum:]_])unsafe([^[:alnum:]_]|$)' >/dev/null; then
         fail "unsafe token found in $file"
     fi
-    if printf '%s\n' "$code" | grep -En '(^|[^[:alnum:]_])(use[[:space:]]+std|extern[[:space:]]+crate[[:space:]]+std|std::|::std::)' >/dev/null; then
+    if printf '%s\n' "$code" | grep -En '(^|[^[:alnum:]_])(use[[:space:]]+std|extern[[:space:]]+crate[[:space:]]+std|std::|::std::|println!|eprintln!|dbg!|print!|eprint!)' >/dev/null; then
         fail "std/I/O reference found in $file"
     fi
 done <<< "$source_files"
