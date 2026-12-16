@@ -147,27 +147,37 @@ impl WriterHandle {
                             break;
                         }
                         WriterCommand::Run(job, reply) => {
+                            if let Err(error) =
+                                security::validate_sidecars_security(&thread_state_dir, uid)
+                            {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
                             let outcome = catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
-                            let result = match outcome {
-                                Ok(Ok(value)) => Ok(value),
+                            match outcome {
+                                Ok(Ok(value)) => {
+                                    if conn.is_autocommit() {
+                                        // Never turn an already committed Ok into an error; the
+                                        // next job revalidates sidecars before doing any work.
+                                        let _ = security::secure_sidecars(&thread_state_dir, uid);
+                                        let _ = reply.send(Ok(value));
+                                    } else {
+                                        rollback_if_needed(&conn);
+                                        let _ = security::secure_sidecars(&thread_state_dir, uid);
+                                        let _ = reply.send(Err(StoreError::WriterTransactionOpen));
+                                    }
+                                }
                                 Ok(Err(error)) => {
                                     rollback_if_needed(&conn);
-                                    Err(error)
+                                    let _ = security::secure_sidecars(&thread_state_dir, uid);
+                                    let _ = reply.send(Err(error));
                                 }
                                 Err(_) => {
                                     rollback_if_needed(&conn);
-                                    Err(StoreError::WriterPanic)
-                                }
-                            };
-                            let result = match result {
-                                Ok(value) => security::secure_sidecars(&thread_state_dir, uid)
-                                    .map(|()| value),
-                                Err(error) => {
                                     let _ = security::secure_sidecars(&thread_state_dir, uid);
-                                    Err(error)
+                                    let _ = reply.send(Err(StoreError::WriterPanic));
                                 }
-                            };
-                            let _ = reply.send(result);
+                            }
                         }
                     }
                 }

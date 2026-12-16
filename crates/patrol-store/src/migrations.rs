@@ -16,6 +16,8 @@ pub(crate) struct Migration {
 
 pub(crate) const INITIAL_SQL: &str = include_str!("../migrations/0001_initial.sql");
 
+pub(crate) const EMPTY_RESTORE_HISTORY: &str = "backup has no applied schema migrations";
+
 pub(crate) const EMBEDDED_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     sql: INITIAL_SQL,

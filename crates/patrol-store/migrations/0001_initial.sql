@@ -5,7 +5,7 @@
 CREATE TABLE cards (
   id TEXT NOT NULL PRIMARY KEY,
   repo TEXT NOT NULL,
-  key TEXT NOT NULL,
+  key TEXT NOT NULL CHECK (trim(key) <> '' AND key = trim(key)),
   parent_id TEXT NULL REFERENCES cards (id) ON DELETE RESTRICT,
   kind TEXT NOT NULL CHECK (kind IN ('wave', 'card')),
   title TEXT NOT NULL,
@@ -16,7 +16,7 @@ CREATE TABLE cards (
   stage TEXT NULL CHECK (stage IS NULL OR stage IN (
     'spec', 'spec-review', 'plan', 'plan-review', 'build', 'build-review'
   )),
-  attempt INTEGER NULL,
+  attempt INTEGER NULL CHECK (attempt IS NULL OR attempt >= 0),
   workflow TEXT NULL,
   version INTEGER NOT NULL CHECK (version >= 0),
   payload TEXT NOT NULL,
@@ -35,6 +35,9 @@ CREATE INDEX cards_updated_idx ON cards (repo, updated_at);
 
 CREATE TRIGGER cards_hierarchy_insert BEFORE INSERT ON cards
 BEGIN
+  SELECT RAISE(ABORT, 'cards: parent must exist')
+    WHERE NEW.parent_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM cards WHERE id = NEW.parent_id);
   SELECT RAISE(ABORT, 'cards: parent repo must match')
     WHERE NEW.parent_id IS NOT NULL
       AND EXISTS (
@@ -232,11 +235,11 @@ CREATE TABLE selections (
   card_id TEXT NOT NULL REFERENCES cards (id) ON DELETE RESTRICT,
   actor_id TEXT NOT NULL,
   initiator_id TEXT NOT NULL,
-  approver_id TEXT NOT NULL,
+  approver_id TEXT NULL,
   revision TEXT NOT NULL,
   revision_sha256 TEXT NOT NULL,
   digest TEXT NOT NULL,
-  self_approved INTEGER NOT NULL CHECK (self_approved IN (0, 1)),
+  self_approved INTEGER NULL CHECK (self_approved IS NULL OR self_approved IN (0, 1)),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;

@@ -125,9 +125,11 @@ pub(crate) fn prepare_state_dir(config: &StoreConfig) -> Result<PreparedDirector
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let mut builder = DirBuilder::new();
             builder.mode(0o700);
-            builder.create(&raw).map_err(map_io)?;
-            let meta = fs::symlink_metadata(&raw).map_err(map_io)?;
-            validate_directory_metadata(&meta)?;
+            match builder.create(&raw) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(map_io(error)),
+            }
         }
         Err(error) => return Err(map_io(error)),
     }
@@ -251,7 +253,11 @@ pub(crate) fn ensure_backups_dir(state_dir: &Path, uid: u32) -> Result<PathBuf, 
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let mut builder = DirBuilder::new();
             builder.mode(0o700);
-            builder.create(&path).map_err(map_io)?;
+            match builder.create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(map_io(error)),
+            }
         }
         Err(error) => return Err(map_io(error)),
     }
@@ -314,49 +320,65 @@ pub(crate) fn shm_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SHM_FILENAME)
 }
 
+pub(crate) fn verify_lock_identity(
+    before: &Metadata,
+    after: &Metadata,
+    uid: u32,
+) -> Result<(), StoreError> {
+    if after.dev() != before.dev() || after.ino() != before.ino() {
+        return Err(StoreError::ManagedFileChanged);
+    }
+    validate_managed_metadata(after, uid)
+}
+
 /// Acquire the exclusive non-blocking lock on `patrol.lock`; the lock file is never removed.
 pub(crate) fn acquire_instance_lock(
     state_dir: &Path,
     uid: u32,
 ) -> Result<InstanceLock, StoreError> {
     let path = lock_path(state_dir);
-    let file = match validate_managed_file(&path, uid)? {
-        Some(before) => {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(map_io)?;
-            let after = file.metadata().map_err(map_io)?;
-            if after.dev() != before.dev() || after.ino() != before.ino() {
-                return Err(StoreError::ManagedFileChanged);
+    loop {
+        match validate_managed_file(&path, uid)? {
+            Some(before) => {
+                let file = match OpenOptions::new().read(true).write(true).open(&path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(map_io(error)),
+                };
+                let after = file.metadata().map_err(map_io)?;
+                verify_lock_identity(&before, &after, uid)?;
+                return match file.try_lock() {
+                    Ok(()) => Ok(InstanceLock { _file: file }),
+                    Err(TryLockError::WouldBlock) => Err(StoreError::Locked),
+                    Err(TryLockError::Error(error)) => Err(map_io(error)),
+                };
             }
-            validate_managed_metadata(&after, uid)?;
-            file
+            None => {
+                let file = match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(map_io(error)),
+                };
+                let meta = file.metadata().map_err(map_io)?;
+                validate_managed_metadata(&meta, uid)?;
+                return match file.try_lock() {
+                    Ok(()) => Ok(InstanceLock { _file: file }),
+                    Err(TryLockError::WouldBlock) => Err(StoreError::Locked),
+                    Err(TryLockError::Error(error)) => Err(map_io(error)),
+                };
+            }
         }
-        None => {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(map_io)?;
-            let meta = file.metadata().map_err(map_io)?;
-            validate_managed_metadata(&meta, uid)?;
-            file
-        }
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(InstanceLock { _file: file }),
-        Err(TryLockError::WouldBlock) => Err(StoreError::Locked),
-        Err(TryLockError::Error(error)) => Err(map_io(error)),
     }
 }
 
-/// After SQLite creates/uses WAL sidecars, pin their mode to 0600. Pre-existing loose files are
-/// rejected before opening; this only reinforces modes for files generated under the process umask.
-pub(crate) fn secure_sidecars(state_dir: &Path, uid: u32) -> Result<(), StoreError> {
+/// Validate sidecar security without modifying modes (used before writer jobs).
+pub(crate) fn validate_sidecars_security(state_dir: &Path, uid: u32) -> Result<(), StoreError> {
     for path in [wal_path(state_dir), shm_path(state_dir)] {
         let meta = match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -380,6 +402,20 @@ pub(crate) fn secure_sidecars(state_dir: &Path, uid: u32) -> Result<(), StoreErr
                 links: meta.nlink(),
             });
         }
+    }
+    Ok(())
+}
+
+/// After SQLite creates/uses WAL sidecars, pin their mode to 0600. Pre-existing loose files are
+/// rejected before opening; this only reinforces modes for files generated under the process umask.
+pub(crate) fn secure_sidecars(state_dir: &Path, uid: u32) -> Result<(), StoreError> {
+    validate_sidecars_security(state_dir, uid)?;
+    for path in [wal_path(state_dir), shm_path(state_dir)] {
+        let meta = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(map_io(error)),
+            Ok(meta) => meta,
+        };
         let mode = meta.permissions().mode() & 0o777;
         if mode != 0o600 {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(map_io)?;

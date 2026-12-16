@@ -37,6 +37,7 @@ pub enum StoreError {
     IntegrityCheckFailed(String),
     ReaderLimit { max: usize },
     WriterPanic,
+    WriterTransactionOpen,
     WriterClosed,
     Constraint(String),
     Corrupt(String),
@@ -141,6 +142,12 @@ impl fmt::Display for StoreError {
             }
             StoreError::ReaderLimit { max } => write!(f, "reader limit reached ({max})"),
             StoreError::WriterPanic => write!(f, "writer transaction panicked and was rolled back"),
+            StoreError::WriterTransactionOpen => {
+                write!(
+                    f,
+                    "writer job returned with an open transaction; rolled back"
+                )
+            }
             StoreError::WriterClosed => write!(f, "writer thread is closed"),
             StoreError::Constraint(message) => write!(f, "constraint failed: {message}"),
             StoreError::Corrupt(message) => write!(f, "database is corrupt: {message}"),

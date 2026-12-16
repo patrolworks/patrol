@@ -24,7 +24,7 @@ use crate::{
 
 const NOW: i64 = 1_700_000_000_000;
 const LATER: i64 = 1_700_000_100_000;
-const INITIAL_CHECKSUM: &str = "7001f9a4c9bfeeb18b42852f5ea4908be1799585930726fb92a8d74814a86ff2";
+const INITIAL_CHECKSUM: &str = "0505e69578d25b4ec6f6716ef42267be0b7bddf9cc20151e44414d031e966612";
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1181,7 +1181,7 @@ fn corrupt_database_and_broken_history_return_typed_errors() {
         chmod(&db_path, 0o600);
         assert!(matches!(
             Store::open(StoreConfig::new(&state), NOW),
-            Err(StoreError::Corrupt(_) | StoreError::Database(_))
+            Err(StoreError::Corrupt(_))
         ));
     }
     // User tables without schema_migrations.
@@ -1380,6 +1380,10 @@ fn restore_revokes_sessions_and_tokens_and_publishes_atomically() {
         insert_user(&store, "u1", "alice", password_hash, "operator").unwrap();
         insert_session(&store, "s1", &session_hash, "u1", None).unwrap();
         insert_token(&store, "t1", &token_hash, "u1", None).unwrap();
+        let old_session_hash = "3".repeat(64);
+        let old_token_hash = "4".repeat(64);
+        insert_session(&store, "s-old", &old_session_hash, "u1", Some(111)).unwrap();
+        insert_token(&store, "t-old", &old_token_hash, "u1", Some(222)).unwrap();
         insert_card(&store, CardInsert::root("r1", "repo", "R1", "wave")).unwrap();
         assert!(source_state.join(WAL_FILENAME).exists());
         assert!(fs::metadata(source_state.join(WAL_FILENAME)).unwrap().len() > 0);
@@ -1401,8 +1405,14 @@ fn restore_revokes_sessions_and_tokens_and_publishes_atomically() {
         report.database_path,
         fs::canonicalize(&target_state).unwrap().join(DB_FILENAME)
     );
-    assert_eq!(report.revoked_sessions, 1);
-    assert_eq!(report.revoked_tokens, 1);
+    assert_eq!(
+        report.revoked_sessions, 1,
+        "restore must count only newly revoked sessions"
+    );
+    assert_eq!(
+        report.revoked_tokens, 1,
+        "restore must count only newly revoked tokens"
+    );
     assert_eq!(mode_of(&target_state), 0o700);
     assert_eq!(mode_of(&report.database_path), 0o600);
     assert_eq!(mode_of(&target_state.join(LOCK_FILENAME)), 0o600);
@@ -1424,6 +1434,20 @@ fn restore_revokes_sessions_and_tokens_and_publishes_atomically() {
     assert_eq!(
         query_i64(&restored, "SELECT revoked_at FROM tokens WHERE id='t1'").unwrap(),
         restore_now
+    );
+    assert_eq!(
+        query_i64(
+            &restored,
+            "SELECT revoked_at FROM sessions WHERE id='s-old'"
+        )
+        .unwrap(),
+        111,
+        "already revoked session timestamp must be preserved"
+    );
+    assert_eq!(
+        query_i64(&restored, "SELECT revoked_at FROM tokens WHERE id='t-old'").unwrap(),
+        222,
+        "already revoked token timestamp must be preserved"
     );
     drop(restored);
 
@@ -1922,6 +1946,7 @@ fn cards_hierarchy_positives_no_rollup_and_identity_immutable() {
         "UPDATE cards SET kind='wave' WHERE id='c1'",
         "UPDATE cards SET kind='card' WHERE id='w1'",
         "UPDATE cards SET id='c1-new' WHERE id='c1'",
+        "UPDATE cards SET id='r9-new' WHERE id='r9'",
     ] {
         assert_constraint(exec_sql(&store, sql), sql);
     }
@@ -1988,6 +2013,43 @@ fn cards_hierarchy_positives_no_rollup_and_identity_immutable() {
     let mut bad_stage = CardInsert::root("bad-stage", "catalog", "S", "card");
     bad_stage.stage = Some("review");
     assert_constraint(insert_card(&store, bad_stage), "invalid card stage");
+
+    // D2: attempt is NULL or >= 0; key is non-empty and already trimmed.
+    let mut attempt_zero = CardInsert::root("attempt0", "catalog", "A0", "card");
+    attempt_zero.attempt = Some(0);
+    insert_card(&store, attempt_zero).unwrap();
+    assert_eq!(
+        query_i64(&store, "SELECT attempt FROM cards WHERE id='attempt0'").unwrap(),
+        0
+    );
+    let mut bad_attempt = CardInsert::root("attempt-neg", "catalog", "A1", "card");
+    bad_attempt.attempt = Some(-1);
+    assert_constraint(insert_card(&store, bad_attempt), "negative card attempt");
+    for (id, key) in [
+        ("blank-key", " "),
+        ("empty-key", ""),
+        ("leading-key", " R1"),
+        ("trailing-key", "R1 "),
+    ] {
+        let mut bad = CardInsert::root(id, "catalog", key, "card");
+        bad.attempt = None;
+        assert_constraint(insert_card(&store, bad), &format!("bad key {key:?}"));
+    }
+
+    // A single multi-row INSERT of a 3-level tree in parent-first order is accepted.
+    writer(&store, |conn| {
+        conn.execute(
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('t1','repo3','T',NULL,'wave','T1','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1), ('t2','repo3','T.1','t1','card','T2','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1), ('t3','repo3','T.1.1','t2','card','T3','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+            params![NOW],
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        query_i64(&store, "SELECT count(*) FROM cards WHERE repo='repo3'").unwrap(),
+        3
+    );
 }
 
 #[test]
@@ -2042,11 +2104,31 @@ fn cards_hierarchy_negatives_reject_bad_parents_prefixes_cycles_duplicates() {
         ),
         "missing parent",
     );
-    // Cycle in a multi-insert transaction: first row cannot reference a row inserted later.
-    let cycle_error = writer(&store, |conn| {
-        conn.execute_batch("BEGIN IMMEDIATE").map_err(map_sqlite)?;
+    // A two-row cycle with the child row first inside one multi-row INSERT must abort.
+    let cycle_multi = writer(&store, |conn| {
+        conn.execute(
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('cycle-a','repo','C.1','cycle-b','card','A','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1), ('cycle-b','repo','C.1.1','cycle-a','card','B','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+            params![NOW],
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    });
+    assert_constraint(cycle_multi, "cycle multi-row INSERT");
+    assert_eq!(
+        query_i64(
+            &store,
+            "SELECT count(*) FROM cards WHERE id IN ('cycle-a','cycle-b')"
+        )
+        .unwrap(),
+        0
+    );
+
+    // Two INSERTs inside a transaction with defer_foreign_keys=ON must still abort the child first.
+    let deferred_cycle = writer(&store, |conn| {
+        conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")
+            .map_err(map_sqlite)?;
         let result = conn.execute(
-            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('cyc-a','repo','C.1','cyc-b','card','A','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('defer-a','repo','D.1','defer-b','card','A','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
             params![NOW],
         );
         let _ = conn.execute_batch("ROLLBACK");
@@ -2055,15 +2137,36 @@ fn cards_hierarchy_negatives_reject_bad_parents_prefixes_cycles_duplicates() {
             Err(error) => Err(map_sqlite(error)),
         }
     });
-    assert_constraint(cycle_error, "cycle multi insert");
+    assert_constraint(deferred_cycle, "deferred FK child before parent");
     assert_eq!(
         query_i64(
             &store,
-            "SELECT count(*) FROM cards WHERE id IN ('cyc-a','cyc-b')"
+            "SELECT count(*) FROM cards WHERE id IN ('defer-a','defer-b')"
         )
         .unwrap(),
         0
     );
+
+    // Child first in a multi-row INSERT cannot bypass same-repo/prefix/depth trigger checks.
+    let multi_wrong_repo = writer(&store, |conn| {
+        conn.execute(
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('multi-repo-child','r1','ZZZ.9.9','new-parent-r2','card','Bad','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1), ('new-parent-r2','r2','R1',NULL,'wave','P','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+            params![NOW],
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    });
+    assert_constraint(multi_wrong_repo, "multi-row child before parent wrong repo");
+
+    let multi_skip_level = writer(&store, |conn| {
+        conn.execute(
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('multi-skip','r1','S.1.1','new-root-skip','card','Skip','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1), ('new-root-skip','r1','S',NULL,'wave','Root','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+            params![NOW],
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    });
+    assert_constraint(multi_skip_level, "multi-row child before parent skip level");
     assert_eq!(count_rows(&store, "cards"), 2);
 }
 
@@ -2128,6 +2231,26 @@ fn requests_constraints_actor_request_payload_and_fk_restrict() {
         "cli",
     )
     .expect("same request id for another actor");
+    insert(
+        &store,
+        "q-web",
+        Some("alice"),
+        Some("rq-web"),
+        Some("sha-web"),
+        Some("req-card"),
+        "web",
+    )
+    .expect("origin web accepted");
+    insert(
+        &store,
+        "q-cli",
+        Some("alice"),
+        Some("rq-cli"),
+        Some("sha-cli"),
+        Some("req-card"),
+        "cli",
+    )
+    .expect("origin cli accepted");
     assert_constraint(
         insert(
             &store,
@@ -2294,6 +2417,28 @@ fn executions_active_index_includes_uncertain_and_dispatch_key_unique() {
         "d4",
     )
     .unwrap();
+    // All three terminal states are outside the active partial index and may coexist with e4.
+    for (id, state, key) in [
+        ("e-failed-term", "failed", "d-failed-term"),
+        ("e-cancelled-term", "cancelled", "d-cancelled-term"),
+        ("e-accepted-term", "accepted", "d-accepted-term"),
+    ] {
+        insert_execution(&store, id, "exec-index-card", "spec", 1, "A", state, key)
+            .unwrap_or_else(|error| panic!("terminal state {state} must not be active: {error:?}"));
+    }
+    assert_constraint(
+        insert_execution(
+            &store,
+            "e-uncertain-2",
+            "exec-index-card",
+            "spec",
+            1,
+            "A",
+            "uncertain",
+            "d-uncertain-2",
+        ),
+        "active slot still blocked by running",
+    );
     writer(&store, |conn| {
         conn.execute(
             "INSERT INTO executions (id, card_id, stage, slot, harness, model, attempt, infra_retry, result_status, candidate_sha, state, dispatch_key, created_at, updated_at) VALUES ('e-sha','exec-index-card','build','C','h','m',1,2,'succeeded',?1,'accepted','d-sha',?2,?2)",
@@ -2535,6 +2680,8 @@ fn artifacts_and_audit_log_are_immutable_with_limits_and_replace_blocked() {
         "invalid audit origin",
     );
     insert_audit("audit-null".to_string(), None, "system".to_string()).unwrap();
+    insert_audit("audit-cli".to_string(), None, "cli".to_string()).unwrap();
+    insert_audit("audit-web2".to_string(), None, "web".to_string()).unwrap();
     assert_constraint(
         exec_sql(
             &store,
@@ -2734,46 +2881,82 @@ fn selections_approvals_receipts_scores_problems_outbox_constraints() {
     })
     .unwrap();
 
-    let insert_selection = |id: &str, self_approved: i64| -> Result<(), StoreError> {
+    let insert_selection = |id: &str,
+                            approver_id: Option<&str>,
+                            self_approved: Option<i64>|
+     -> Result<(), StoreError> {
         let id = id.to_string();
+        let approver_id = approver_id.map(str::to_string);
         writer(&store, move |conn| {
             conn.execute(
-                "INSERT INTO selections (id, card_id, actor_id, initiator_id, approver_id, revision, revision_sha256, digest, self_approved, created_at, updated_at) VALUES (?1,'misc-card','actor','initiator','approver','rev1',?2,?3,?4,?5,?5)",
-                params![id, "d".repeat(64), "g".repeat(64), self_approved, NOW],
+                "INSERT INTO selections (id, card_id, actor_id, initiator_id, approver_id, revision, revision_sha256, digest, self_approved, created_at, updated_at) VALUES (?1,'misc-card','actor','initiator',?2,'rev1',?3,?4,?5,?6,?6)",
+                params![
+                    id,
+                    approver_id,
+                    "d".repeat(64),
+                    "g".repeat(64),
+                    self_approved,
+                    NOW
+                ],
             )
             .map_err(map_sqlite)?;
             Ok(())
         })
     };
-    insert_selection("sel1", 0).unwrap();
-    insert_selection("sel2", 1).unwrap();
+    // D1: selection waiting for approval may have NULL approver_id and NULL self_approved.
+    insert_selection("sel-waiting", None, None).unwrap();
+    insert_selection("sel1", Some("approver"), Some(0)).unwrap();
+    insert_selection("sel2", Some("approver"), Some(1)).unwrap();
     assert_constraint(
-        insert_selection("sel-bad", 2),
+        insert_selection("sel-bad", Some("approver"), Some(2)),
+        "selections self_approved bool",
+    );
+    assert_constraint(
+        insert_selection("sel-neg", Some("approver"), Some(-1)),
         "selections self_approved bool",
     );
 
     let insert_approval = |id: &str,
                            selection_id: &str,
-                           self_approved: i64|
+                           approver_id: Option<&str>,
+                           self_approved: Option<i64>|
      -> Result<(), StoreError> {
         let id = id.to_string();
         let selection_id = selection_id.to_string();
+        let approver_id = approver_id.map(str::to_string);
         writer(&store, move |conn| {
             conn.execute(
-                "INSERT INTO approvals (id, selection_id, card_id, revision, revision_sha256, digest, initiator_id, approver_id, self_approved, created_at) VALUES (?1,?2,'misc-card','rev1',?3,?4,'initiator','approver',?5,?6)",
-                params![id, selection_id, "d".repeat(64), "g".repeat(64), self_approved, NOW],
+                "INSERT INTO approvals (id, selection_id, card_id, revision, revision_sha256, digest, initiator_id, approver_id, self_approved, created_at) VALUES (?1,?2,'misc-card','rev1',?3,?4,'initiator',?5,?6,?7)",
+                params![
+                    id,
+                    selection_id,
+                    "d".repeat(64),
+                    "g".repeat(64),
+                    approver_id,
+                    self_approved,
+                    NOW
+                ],
             )
             .map_err(map_sqlite)?;
             Ok(())
         })
     };
-    insert_approval("ap1", "sel1", 0).unwrap();
+    insert_approval("ap1", "sel1", Some("approver"), Some(0)).unwrap();
+    insert_approval("ap1b", "sel2", Some("approver"), Some(1)).unwrap();
     assert_constraint(
-        insert_approval("ap2", "sel2", 2),
+        insert_approval("ap2", "sel2", Some("approver"), Some(2)),
         "approval self_approved bool",
     );
     assert_constraint(
-        insert_approval("ap3", "missing", 0),
+        insert_approval("ap-self-null", "sel2", Some("approver"), None),
+        "approval self_approved not null",
+    );
+    assert_constraint(
+        insert_approval("ap-approver-null", "sel-waiting", None, Some(0)),
+        "approval approver_id not null",
+    );
+    assert_constraint(
+        insert_approval("ap3", "missing", Some("approver"), Some(0)),
         "approval selection FK",
     );
     assert_constraint(
@@ -3326,4 +3509,1309 @@ fn restore_destination_symlink_file_and_loose_dir_are_refused_without_mutation()
     ));
     assert_eq!(mode_of(&loose), 0o755);
     assert_eq!(fs::read_dir(&loose).unwrap().count(), 0);
+}
+
+fn create_wal_header_backup(path: &Path) {
+    let conn = create_raw_db(path);
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    setup_raw_v1(&conn, NOW);
+    conn.execute(
+        "INSERT INTO users (id, username, password_hash, role, disabled_at, created_at) VALUES ('u1','alice','hash','operator',NULL,?1)",
+        params![NOW],
+    )
+    .unwrap();
+    let session_hash = "1".repeat(64);
+    let token_hash = "2".repeat(64);
+    conn.execute(
+        "INSERT INTO sessions (id, session_hash, user_id, created_at, last_seen_at, expires_at, revoked_at) VALUES ('s1',?1,'u1',?2,NULL,?3,NULL)",
+        params![session_hash, NOW, LATER],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tokens (id, token_hash, user_id, label, created_at, expires_at, revoked_at, last_used_at) VALUES ('t1',?1,'u1','cli',?2,NULL,NULL,NULL)",
+        params![token_hash, NOW],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('r1','repo','R1',NULL,'wave','WAL backup','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+        params![NOW],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(name));
+    }
+    chmod(path, 0o600);
+}
+
+#[test]
+fn restore_checkpoint_busy_with_external_reader_does_not_publish_and_retry_succeeds() {
+    let temp = TestDir::new();
+    let backup_path = temp.path().join("backup.db");
+    create_wal_header_backup(&backup_path);
+    let target = temp.path().join("target");
+    let mut held_reader: Option<Connection> = None;
+    let result = crate::backup::restore_backup_with_hook(
+        &backup_path,
+        &target,
+        LATER,
+        |phase, _target, staging| {
+            if phase == crate::backup::RestorePhase::AfterRevocationCommit {
+                let conn = Connection::open_with_flags(
+                    staging,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(map_sqlite)?;
+                conn.execute_batch("BEGIN DEFERRED").map_err(map_sqlite)?;
+                let count: i64 = conn
+                    .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+                    .map_err(map_sqlite)?;
+                assert_eq!(count, 1);
+                held_reader = Some(conn);
+            }
+            Ok(())
+        },
+    );
+    match result {
+        Err(StoreError::RestoreFailed(message)) => {
+            assert!(
+                message.contains("checkpoint is busy"),
+                "expected busy checkpoint error, got {message:?}"
+            );
+        }
+        other => panic!("busy staging checkpoint must refuse publish: {other:?}"),
+    }
+    drop(held_reader);
+    let target = fs::canonicalize(&target).unwrap();
+    assert!(!target.join(DB_FILENAME).exists());
+    let entries: Vec<String> = fs::read_dir(&target)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, Vec::<String>::from([LOCK_FILENAME.to_string()]));
+
+    // N2: retry into the same destination, which now contains only a valid lockfile.
+    let report = restore_backup(&backup_path, &target, LATER + 1).expect("retry restore");
+    assert_eq!(report.revoked_sessions, 1);
+    assert_eq!(report.revoked_tokens, 1);
+    let restored = open_store(&target);
+    assert_eq!(
+        query_i64(&restored, "SELECT revoked_at FROM sessions WHERE id='s1'").unwrap(),
+        LATER + 1
+    );
+}
+
+#[test]
+fn restore_rejects_invalid_migration_history_backups() {
+    let temp = TestDir::new();
+    let wrong_checksum = temp.path().join("wrong-checksum.db");
+    {
+        let conn = create_raw_db(&wrong_checksum);
+        setup_raw_v1(&conn, NOW);
+        conn.execute(
+            "UPDATE schema_migrations SET checksum='0000000000000000000000000000000000000000000000000000000000000000' WHERE version=1",
+            [],
+        )
+        .unwrap();
+    }
+    chmod(&wrong_checksum, 0o600);
+    let future = temp.path().join("future.db");
+    {
+        let conn = create_raw_db(&future);
+        setup_raw_v1(&conn, NOW);
+        conn.execute(
+            "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (2, 'future', ?1)",
+            params![NOW],
+        )
+        .unwrap();
+    }
+    chmod(&future, 0o600);
+    let missing_history = temp.path().join("missing-history.db");
+    {
+        let conn = create_raw_db(&missing_history);
+        conn.execute_batch(INITIAL_SQL).unwrap();
+    }
+    chmod(&missing_history, 0o600);
+    let empty_db = temp.path().join("empty.db");
+    {
+        let conn = create_raw_db(&empty_db);
+        drop(conn);
+    }
+    chmod(&empty_db, 0o600);
+    for (index, (backup_path, label)) in [
+        (&wrong_checksum, "wrong checksum"),
+        (&future, "future version"),
+        (&missing_history, "missing history"),
+        (&empty_db, "empty backup"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let target = temp.path().join(format!("target-{index}"));
+        let result = restore_backup(backup_path, &target, LATER);
+        assert!(
+            matches!(result, Err(StoreError::RestoreInvalidBackup(_))),
+            "{label}: expectation RestoreInvalidBackup, got {result:?}"
+        );
+        if target.exists() {
+            assert!(!target.join(DB_FILENAME).exists(), "{label} published DB");
+        }
+    }
+}
+
+#[test]
+fn restore_rejects_foreign_key_violation_and_staging_integrity_failure() {
+    let temp = TestDir::new();
+    // Foreign key violation in an otherwise valid, correctly versioned backup.
+    let fk_backup = temp.path().join("fk-bad.db");
+    {
+        let conn = create_raw_db(&fk_backup);
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        setup_raw_v1(&conn, NOW);
+        conn.execute(
+            "INSERT INTO executions (id, card_id, stage, slot, harness, model, attempt, infra_retry, result_status, candidate_sha, state, dispatch_key, created_at, updated_at) VALUES ('bad-exec','missing-card','spec','A','h','m',1,0,NULL,NULL,'running','bad-key',?1,?1)",
+            params![NOW],
+        )
+        .unwrap();
+    }
+    chmod(&fk_backup, 0o600);
+    let fk_target = temp.path().join("fk-target");
+    let fk_result = restore_backup(&fk_backup, &fk_target, LATER);
+    assert!(
+        matches!(fk_result, Err(StoreError::RestoreInvalidBackup(_))),
+        "foreign key violation must refuse restore: {fk_result:?}"
+    );
+    if fk_target.exists() {
+        assert!(!fk_target.join(DB_FILENAME).exists());
+    }
+
+    // Integrity corruption in a non-critical data page: schema/history stay queryable, but
+    // PRAGMA integrity_check must fail before publish.
+    let corrupt_backup = temp.path().join("integrity-bad.db");
+    {
+        let conn = create_raw_db(&corrupt_backup);
+        setup_raw_v1(&conn, NOW);
+        conn.execute_batch(
+            "CREATE TABLE padding (id INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT;",
+        )
+        .unwrap();
+        for index in 0..200 {
+            let marker = format!("PADMARK-{index:04}-{}", "x".repeat(180));
+            conn.execute(
+                "INSERT INTO padding (id, body) VALUES (?1, ?2)",
+                params![index, marker],
+            )
+            .unwrap();
+        }
+    }
+    chmod(&corrupt_backup, 0o600);
+    let mut bytes = fs::read(&corrupt_backup).unwrap();
+    let needle = b"PADMARK-0120";
+    let position = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .expect("padding marker");
+    let page_start = (position / 4096) * 4096;
+    assert!(page_start > 0, "padding must live outside schema page 1");
+    assert_eq!(bytes[page_start], 0x0d, "padding leaf table page");
+    bytes[page_start + 3..page_start + 5].copy_from_slice(&[0xff, 0xff]);
+    fs::write(&corrupt_backup, &bytes).unwrap();
+    chmod(&corrupt_backup, 0o600);
+    let corrupt_target = temp.path().join("integrity-target");
+    let corrupt_result = restore_backup(&corrupt_backup, &corrupt_target, LATER);
+    assert!(
+        matches!(corrupt_result, Err(StoreError::RestoreInvalidBackup(_))),
+        "integrity failure must refuse restore: {corrupt_result:?}"
+    );
+    if corrupt_target.exists() {
+        assert!(!corrupt_target.join(DB_FILENAME).exists());
+    }
+}
+
+#[test]
+fn restore_rechecks_destination_under_lock_and_before_rename() {
+    let temp = TestDir::new();
+    let source_state = temp.path().join("source");
+    let backup_path = temp.path().join("backup.db");
+    {
+        let store = open_store(&source_state);
+        insert_card(&store, CardInsert::root("r1", "repo", "R1", "wave")).unwrap();
+        store.backup_to(&backup_path).unwrap();
+    }
+
+    let target_lock_race = temp.path().join("lock-race");
+    let mut phases = Vec::new();
+    let result = crate::backup::restore_backup_with_hook(
+        &backup_path,
+        &target_lock_race,
+        LATER,
+        |phase, target, _staging| {
+            phases.push(phase);
+            if phase == crate::backup::RestorePhase::AfterLock {
+                let path = target.join(DB_FILENAME);
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .map_err(StoreError::Io)?;
+                drop(file);
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(StoreError::RestoreDestinationNotEmpty)),
+        "post-lock recheck must refuse DB created after preflight: {result:?}"
+    );
+    assert_eq!(
+        phases,
+        vec![crate::backup::RestorePhase::AfterLock],
+        "restore must stop right after the post-lock recheck"
+    );
+    let target_lock_race = fs::canonicalize(&target_lock_race).unwrap();
+    assert!(target_lock_race.join(LOCK_FILENAME).exists());
+    fs::remove_file(target_lock_race.join(DB_FILENAME)).unwrap();
+
+    let target_rename_race = temp.path().join("rename-race");
+    let result = crate::backup::restore_backup_with_hook(
+        &backup_path,
+        &target_rename_race,
+        LATER,
+        |phase, target, _staging| {
+            if phase == crate::backup::RestorePhase::BeforeRename {
+                let path = target.join(WAL_FILENAME);
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .map_err(StoreError::Io)?;
+                file.write_all(b"race-wal").map_err(StoreError::Io)?;
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(StoreError::RestoreDestinationNotEmpty)),
+        "pre-rename recheck must refuse sidecar created late: {result:?}"
+    );
+    let target_rename_race = fs::canonicalize(&target_rename_race).unwrap();
+    assert!(!target_rename_race.join(DB_FILENAME).exists());
+    assert_eq!(
+        fs::read(target_rename_race.join(WAL_FILENAME)).unwrap(),
+        b"race-wal"
+    );
+    for entry in fs::read_dir(&target_rename_race).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".patrol-restore-staging-"),
+            "staging leaked: {name}"
+        );
+    }
+}
+
+#[test]
+fn restore_handles_read_only_backup_directory_without_creating_sidecars() {
+    let temp = TestDir::new();
+    let source_state = temp.path().join("source");
+    let backup_dir = temp.path().join("backup-dir");
+    DirBuilder::new().mode(0o700).create(&backup_dir).unwrap();
+    let backup_path = backup_dir.join("backup.db");
+    {
+        let store = open_store(&source_state);
+        insert_user(&store, "u1", "alice", "hash", "operator").unwrap();
+        let session_hash = "5".repeat(64);
+        let token_hash = "6".repeat(64);
+        insert_session(&store, "s1", &session_hash, "u1", None).unwrap();
+        insert_token(&store, "t1", &token_hash, "u1", None).unwrap();
+        insert_card(&store, CardInsert::root("r1", "repo", "R1", "wave")).unwrap();
+        store.backup_to(&backup_path).unwrap();
+    }
+    let backup_entries: Vec<String> = fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(backup_entries, vec!["backup.db".to_string()]);
+    let backup_bytes = fs::read(&backup_path).unwrap();
+    let backup_conn = Connection::open_with_flags(
+        &backup_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let mode: String = backup_conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(backup_conn);
+    assert_eq!(
+        fs::read_dir(&backup_dir).unwrap().count(),
+        1,
+        "reading backup must not leave sidecars"
+    );
+
+    fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let target = temp.path().join("restored");
+    let result = restore_backup(&backup_path, &target, LATER);
+    fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        result.is_ok(),
+        "restore from read-only backup directory failed: {result:?}"
+    );
+    assert_eq!(fs::read(&backup_path).unwrap(), backup_bytes);
+    let entries_after: Vec<String> = fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries_after, vec!["backup.db".to_string()]);
+    let restored = open_store(&target);
+    assert_eq!(count_rows(&restored, "cards"), 1);
+    assert_eq!(
+        query_i64(&restored, "SELECT revoked_at FROM sessions WHERE id='s1'").unwrap(),
+        LATER
+    );
+}
+
+#[test]
+fn writer_prevalidates_sidecars_before_job_and_never_turns_committed_ok_into_error() {
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    let store = open_store(&state);
+    insert_card(&store, CardInsert::root("w1", "repo", "R1", "wave")).unwrap();
+    let wal_path = state.join(WAL_FILENAME);
+    assert!(wal_path.exists());
+    let hardlink = temp.path().join("wal-hardlink");
+    fs::hard_link(&wal_path, &hardlink).unwrap();
+    let result = insert_card(&store, CardInsert::root("w2", "repo", "R2", "wave"));
+    assert!(
+        matches!(result, Err(StoreError::ManagedFileHardlink { links: 2 })),
+        "pre-job sidecar validation must reject hardlinked WAL: {result:?}"
+    );
+    // While the hardlink remains, every writer call is refused before running its job.
+    assert!(matches!(
+        insert_card(&store, CardInsert::root("w3", "repo", "R3", "wave")),
+        Err(StoreError::ManagedFileHardlink { links: 2 })
+    ));
+    fs::remove_file(&hardlink).unwrap();
+    assert_eq!(
+        count_rows(&store, "cards"),
+        1,
+        "job must not commit when pre-validation rejects sidecars"
+    );
+    insert_card(&store, CardInsert::root("w3", "repo", "R3", "wave")).unwrap();
+    assert_eq!(count_rows(&store, "cards"), 2);
+}
+
+#[test]
+fn writer_rejects_job_returning_ok_with_open_transaction() {
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    let store = open_store(&state);
+    let result = writer(&store, |conn| -> Result<(), StoreError> {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(map_sqlite)?;
+        conn.execute(
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('leaked','repo','L',NULL,'wave','Leaked','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+            params![NOW],
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(StoreError::WriterTransactionOpen)),
+        "open transaction returned as Ok must be detected: {result:?}"
+    );
+    assert_eq!(
+        count_rows(&store, "cards"),
+        0,
+        "leaked transaction must rollback"
+    );
+    writer(&store, |conn| {
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+            .map_err(map_sqlite)
+    })
+    .expect("writer connection is usable after rollback");
+}
+
+#[test]
+fn checkpoint_returns_busy_while_reader_snapshot_is_active() {
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    let store = open_store(&state);
+    insert_card(&store, CardInsert::root("c1", "repo", "R1", "wave")).unwrap();
+    let reader = store.reader().unwrap();
+    reader.conn.execute_batch("BEGIN DEFERRED").unwrap();
+    let snapshot: i64 = reader
+        .conn
+        .query_row("SELECT count(*) FROM cards", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(snapshot, 1);
+    insert_card(&store, CardInsert::root("c2", "repo", "R2", "wave")).unwrap();
+    assert!(matches!(store.checkpoint(), Err(StoreError::Busy)));
+    reader.conn.execute_batch("ROLLBACK").unwrap();
+    drop(reader);
+    store
+        .checkpoint()
+        .expect("checkpoint after reader released");
+}
+
+#[test]
+fn reader_read_only_flag_busy_timeout_and_failed_open_slot_release() {
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    let mut config = StoreConfig::new(&state);
+    config.busy_timeout_ms = 37;
+    config.max_readers = 1;
+    let store = Store::open(config, NOW).expect("open");
+    insert_card(&store, CardInsert::root("c1", "repo", "R1", "wave")).unwrap();
+    {
+        let reader = store.reader().expect("reader");
+        assert!(reader.query_only_enabled().unwrap());
+        let reader_timeout: i64 = reader
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(reader_timeout, 37);
+        // Disabling query_only must still not make the READ_ONLY connection writable.
+        reader
+            .conn
+            .execute_batch("PRAGMA query_only = OFF")
+            .unwrap();
+        assert!(!reader.query_only_enabled().unwrap());
+        let write = reader.conn.execute(
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('ro-write','repo','RO',NULL,'wave','x','backlog',NULL,NULL,NULL,1,'{}','system',0,0)",
+            [],
+        );
+        assert!(write.is_err(), "READ_ONLY flag must block writes");
+    }
+    assert_eq!(count_rows(&store, "cards"), 1);
+
+    // Failed reader open must release its reserved cap slot.
+    let db_path = store.database_path().to_path_buf();
+    let moved = state.join("moved.db");
+    fs::rename(&db_path, &moved).unwrap();
+    assert!(
+        store.reader().is_err(),
+        "reader open on missing DB must fail"
+    );
+    fs::rename(&moved, &db_path).unwrap();
+    let recovered = store
+        .reader()
+        .expect("slot must be released after failed open");
+    drop(recovered);
+
+    let mut zero = StoreConfig::new(temp.path().join("zero"));
+    zero.max_readers = 0;
+    assert!(matches!(
+        Store::open(zero, NOW),
+        Err(StoreError::InvalidConfig(_))
+    ));
+    let mut too_long = StoreConfig::new(temp.path().join("too-long"));
+    too_long.busy_timeout_ms = u64::from(i32::MAX as u32) + 1;
+    assert!(matches!(
+        Store::open(too_long, NOW),
+        Err(StoreError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn migration_foreign_key_check_reports_violation_and_rolls_back() {
+    let temp = TestDir::new();
+    let state = temp.path().join("migration-state");
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let db_path = state.join(DB_FILENAME);
+    let conn = create_raw_db(&db_path);
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    let uid = uid_of(&state);
+    let v1 = Migration {
+        version: 1,
+        sql: INITIAL_SQL,
+    };
+    crate::migrations::apply_migrations(&conn, &state, uid, NOW, &[v1]).unwrap();
+    let bad_fk_v2 = Migration {
+        version: 2,
+        sql: "INSERT INTO executions (id, card_id, stage, slot, harness, model, attempt, infra_retry, result_status, candidate_sha, state, dispatch_key, created_at, updated_at) VALUES ('fk-bad','missing-card','spec','A','h','m',1,0,NULL,NULL,'running','fk-key',1,1);",
+    };
+    let result = crate::migrations::apply_migrations(
+        &conn,
+        &state,
+        uid,
+        LATER,
+        &[
+            Migration {
+                version: 1,
+                sql: INITIAL_SQL,
+            },
+            bad_fk_v2,
+        ],
+    );
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::MigrationForeignKeyViolation {
+                version: 2,
+                count: 1
+            })
+        ),
+        "foreign_key_check must abort migration: {result:?}"
+    );
+    assert!(conn.is_autocommit());
+    let version: i64 = conn
+        .query_row("SELECT max(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 1);
+    let bad_rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM executions WHERE id='fk-bad'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(bad_rows, 0);
+}
+
+#[test]
+fn empty_history_with_tables_and_future_wal_backup_are_refused_logically() {
+    // Existing schema_migrations table with no rows plus user tables is invalid history.
+    {
+        let temp = TestDir::new();
+        let state = temp.state_path();
+        DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let db_path = state.join(DB_FILENAME);
+        {
+            let conn = create_raw_db(&db_path);
+            conn.execute_batch(CREATE_SCHEMA_MIGRATIONS).unwrap();
+            conn.execute_batch("CREATE TABLE orphan (id TEXT PRIMARY KEY) STRICT;")
+                .unwrap();
+        }
+        chmod(&db_path, 0o600);
+        assert!(matches!(
+            Store::open(StoreConfig::new(&state), NOW),
+            Err(StoreError::MigrationHistoryMissing)
+        ));
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+        let orphan: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='orphan'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan, 1);
+    }
+
+    // Future-version DB with a pending WAL commit: open refuses; logical schema/data stay intact
+    // (SQLite may checkpoint the WAL so raw DB bytes are not guaranteed byte-identical).
+    {
+        let temp = TestDir::new();
+        let source_state = temp.path().join("source");
+        DirBuilder::new().mode(0o700).create(&source_state).unwrap();
+        let source_db = source_state.join(DB_FILENAME);
+        let future_v2_sql = "CREATE TABLE v2_marker (id TEXT PRIMARY KEY) STRICT;";
+        let expected_v2_checksum = crate::migrations::checksum(future_v2_sql);
+        {
+            let raw = create_raw_db(&source_db);
+            raw.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            setup_raw_v1(&raw, NOW);
+            raw.execute_batch(future_v2_sql).unwrap();
+            raw.execute(
+                "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (2, ?1, ?2)",
+                params![expected_v2_checksum, NOW],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('wal-future','repo','R1',NULL,'wave','Future','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+                params![NOW],
+            )
+            .unwrap();
+            // Copy DB+WAL+SHM while the raw connection is still open, then drop it.
+            let target_state = temp.path().join("target");
+            DirBuilder::new().mode(0o700).create(&target_state).unwrap();
+            for name in [DB_FILENAME, WAL_FILENAME, SHM_FILENAME] {
+                let bytes = fs::read(source_state.join(name)).unwrap();
+                let dest = target_state.join(name);
+                fs::write(&dest, bytes).unwrap();
+                chmod(&dest, 0o600);
+            }
+            drop(raw);
+            // Validate layout of copied WAL state before open.
+            assert!(target_state.join(DB_FILENAME).exists());
+            let result = Store::open(StoreConfig::new(&target_state), LATER).err();
+            assert!(
+                matches!(
+                    result,
+                    Some(StoreError::MigrationFuture {
+                        version: 2,
+                        supported: 1
+                    })
+                ),
+                "future WAL DB must be refused: {result:?}"
+            );
+            let conn = Connection::open_with_flags(
+                target_state.join(DB_FILENAME),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            let max_version: i64 = conn
+                .query_row("SELECT max(version) FROM schema_migrations", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(max_version, 2);
+            let cards: i64 = conn
+                .query_row("SELECT count(*) FROM cards", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cards, 1);
+            let marker: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name='v2_marker'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(marker, 1);
+        }
+    }
+}
+
+#[test]
+fn sidecar_security_and_create_private_file_branches() {
+    let temp = TestDir::new();
+    let state = temp.path().join("state");
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let uid = uid_of(&state);
+    let wal_path = state.join(WAL_FILENAME);
+    let shm_path = state.join(SHM_FILENAME);
+    let target = temp.path().join("target");
+    fs::write(&target, b"x").unwrap();
+    std::os::unix::fs::symlink(&target, &wal_path).unwrap();
+    assert!(matches!(
+        crate::security::secure_sidecars(&state, uid),
+        Err(StoreError::ManagedFileSymlink)
+    ));
+    assert!(matches!(
+        crate::security::validate_sidecars_security(&state, uid),
+        Err(StoreError::ManagedFileSymlink)
+    ));
+    fs::remove_file(&wal_path).unwrap();
+    fs::create_dir(&wal_path).unwrap();
+    assert!(matches!(
+        crate::security::secure_sidecars(&state, uid),
+        Err(StoreError::ManagedFileNotFile)
+    ));
+    fs::remove_dir(&wal_path).unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&wal_path)
+        .unwrap();
+    drop(file);
+    let extra = temp.path().join("wal-hard");
+    fs::hard_link(&wal_path, &extra).unwrap();
+    assert!(matches!(
+        crate::security::validate_sidecars_security(&state, uid),
+        Err(StoreError::ManagedFileHardlink { links: 2 })
+    ));
+    fs::remove_file(&extra).unwrap();
+    assert!(matches!(
+        crate::security::validate_sidecars_security(&state, uid.wrapping_add(1)),
+        Err(StoreError::ManagedFileOwner { .. })
+    ));
+    crate::security::secure_sidecars(&state, uid).unwrap();
+    fs::remove_file(&wal_path).unwrap();
+
+    let private = temp.path().join("private");
+    let file = crate::security::create_private_file(&private).expect("create private file");
+    assert_eq!(mode_of(&private), 0o600);
+    assert_eq!(file.metadata().unwrap().uid(), uid);
+    drop(file);
+    assert!(crate::security::create_private_file(&private).is_err());
+    fs::remove_file(&private).unwrap();
+    drop(shm_path);
+
+    // Backup destination with a symlinked parent is refused without creating anything.
+    let source_state = temp.path().join("source");
+    let store = open_store(&source_state);
+    let real_parent = temp.path().join("real-parent");
+    DirBuilder::new().mode(0o700).create(&real_parent).unwrap();
+    let link_parent = temp.path().join("link-parent");
+    std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+    let dest = link_parent.join("backup.db");
+    assert!(matches!(
+        store.backup_to(&dest),
+        Err(StoreError::ManagedFileSymlink)
+    ));
+    assert_eq!(fs::read_dir(&real_parent).unwrap().count(), 0);
+}
+
+#[test]
+fn lock_identity_verification_and_database_revalidation_under_lock() {
+    let temp = TestDir::new();
+    let state = temp.path().join("state");
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let uid = uid_of(&state);
+    let first = state.join("lock-one");
+    let second = state.join("lock-two");
+    for path in [&first, &second] {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        drop(file);
+    }
+    let first_meta = fs::metadata(&first).unwrap();
+    let second_meta = fs::metadata(&second).unwrap();
+    assert!(matches!(
+        crate::security::verify_lock_identity(&first_meta, &second_meta, uid),
+        Err(StoreError::ManagedFileChanged)
+    ));
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o644)).unwrap();
+    let loose = fs::metadata(&first).unwrap();
+    assert!(matches!(
+        crate::security::verify_lock_identity(&first_meta, &loose, uid),
+        Err(StoreError::ManagedFilePermissions { mode: 0o644 })
+    ));
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o600)).unwrap();
+    let ok_meta = fs::metadata(&first).unwrap();
+    assert!(matches!(
+        crate::security::verify_lock_identity(&first_meta, &ok_meta, uid.wrapping_add(1)),
+        Err(StoreError::ManagedFileOwner { .. })
+    ));
+    crate::security::verify_lock_identity(&first_meta, &ok_meta, uid).unwrap();
+    fs::remove_file(&first).unwrap();
+    fs::remove_file(&second).unwrap();
+
+    // Revalidation under lock catches a loose sidecar created after the first validation.
+    let db_path = state.join(DB_FILENAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&db_path)
+        .unwrap();
+    drop(file);
+    let wal_path = state.join(WAL_FILENAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&wal_path)
+        .unwrap();
+    drop(file);
+    fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let prepared = crate::security::PreparedDirectory {
+        path: fs::canonicalize(&state).unwrap(),
+        uid,
+    };
+    assert!(matches!(
+        crate::security::ensure_database_file(&prepared),
+        Err(StoreError::ManagedFilePermissions { mode: 0o644 })
+    ));
+    assert_eq!(mode_of(&wal_path), 0o644);
+}
+
+#[test]
+fn concurrent_first_boot_returns_only_ok_or_locked() {
+    let temp = TestDir::new();
+    let rounds = 40usize;
+    let threads = 4usize;
+    let barrier_start = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let barrier_end = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let root = temp.path().to_path_buf();
+        let barrier_start = std::sync::Arc::clone(&barrier_start);
+        let barrier_end = std::sync::Arc::clone(&barrier_end);
+        handles.push(std::thread::spawn(move || {
+            let mut results = Vec::with_capacity(rounds);
+            for round in 0..rounds {
+                let state = root.join(format!("race-{round}"));
+                barrier_start.wait();
+                let result = Store::open(StoreConfig::new(&state), NOW);
+                let label = match &result {
+                    Ok(_) => "ok".to_string(),
+                    Err(StoreError::Locked) => "locked".to_string(),
+                    Err(other) => format!("other:{other}"),
+                };
+                barrier_end.wait();
+                drop(result);
+                results.push(label);
+            }
+            results
+        }));
+    }
+    let mut per_thread = Vec::new();
+    for handle in handles {
+        per_thread.push(handle.join().expect("race thread"));
+    }
+    for round in 0..rounds {
+        let statuses: Vec<&str> = per_thread
+            .iter()
+            .map(|results| results[round].as_str())
+            .collect();
+        let ok = statuses.iter().filter(|status| **status == "ok").count();
+        let locked = statuses
+            .iter()
+            .filter(|status| **status == "locked")
+            .count();
+        assert_eq!(
+            (ok, locked),
+            (1, threads - 1),
+            "round {round}: statuses={statuses:?}"
+        );
+    }
+}
+
+#[test]
+fn schema_columns_and_not_null_flags_are_pinned() {
+    type ColumnSpec = (&'static str, &'static [(&'static str, i64, i64)]);
+    let expected: &[ColumnSpec] = &[
+        (
+            "approvals",
+            &[
+                ("id", 1, 1),
+                ("selection_id", 1, 0),
+                ("card_id", 1, 0),
+                ("revision", 1, 0),
+                ("revision_sha256", 1, 0),
+                ("digest", 1, 0),
+                ("initiator_id", 1, 0),
+                ("approver_id", 1, 0),
+                ("self_approved", 1, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+        (
+            "artifacts",
+            &[
+                ("id", 1, 1),
+                ("execution_id", 0, 0),
+                ("card_id", 1, 0),
+                ("kind", 1, 0),
+                ("digest", 1, 0),
+                ("sha256", 1, 0),
+                ("size", 1, 0),
+                ("content", 1, 0),
+                ("metadata", 1, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+        (
+            "audit_log",
+            &[
+                ("id", 1, 1),
+                ("actor_id", 1, 0),
+                ("actor_kind", 1, 0),
+                ("session_or_token_id", 0, 0),
+                ("action", 1, 0),
+                ("target_type", 1, 0),
+                ("target_id", 0, 0),
+                ("repo", 0, 0),
+                ("card_version", 0, 0),
+                ("request_id", 0, 0),
+                ("result", 1, 0),
+                ("reason", 0, 0),
+                ("origin", 1, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+        (
+            "cards",
+            &[
+                ("id", 1, 1),
+                ("repo", 1, 0),
+                ("key", 1, 0),
+                ("parent_id", 0, 0),
+                ("kind", 1, 0),
+                ("title", 1, 0),
+                ("state", 1, 0),
+                ("stage", 0, 0),
+                ("attempt", 0, 0),
+                ("workflow", 0, 0),
+                ("version", 1, 0),
+                ("payload", 1, 0),
+                ("created_by", 1, 0),
+                ("created_at", 1, 0),
+                ("updated_at", 1, 0),
+            ],
+        ),
+        (
+            "executions",
+            &[
+                ("id", 1, 1),
+                ("card_id", 1, 0),
+                ("stage", 1, 0),
+                ("slot", 1, 0),
+                ("harness", 1, 0),
+                ("model", 1, 0),
+                ("attempt", 1, 0),
+                ("infra_retry", 1, 0),
+                ("result_status", 0, 0),
+                ("candidate_sha", 0, 0),
+                ("state", 1, 0),
+                ("dispatch_key", 1, 0),
+                ("created_at", 1, 0),
+                ("updated_at", 1, 0),
+            ],
+        ),
+        (
+            "outbox",
+            &[
+                ("id", 1, 1),
+                ("dispatch_key", 1, 0),
+                ("effect_type", 1, 0),
+                ("payload", 1, 0),
+                ("status", 1, 0),
+                ("claim_id", 0, 0),
+                ("claimed_at", 0, 0),
+                ("lease_until", 0, 0),
+                ("attempts", 1, 0),
+                ("result", 0, 0),
+                ("created_at", 1, 0),
+                ("updated_at", 1, 0),
+            ],
+        ),
+        (
+            "problems",
+            &[
+                ("id", 1, 1),
+                ("card_id", 0, 0),
+                ("execution_id", 0, 0),
+                ("kind", 1, 0),
+                ("signature", 1, 0),
+                ("summary", 1, 0),
+                ("payload", 1, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+        (
+            "quota_closures",
+            &[
+                ("id", 1, 1),
+                ("card_id", 1, 0),
+                ("stage", 1, 0),
+                ("attempt", 1, 0),
+                ("slot", 1, 0),
+                ("harness", 1, 0),
+                ("infra_retry", 1, 0),
+                ("reason", 1, 0),
+                ("until", 1, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+        (
+            "quota_holds",
+            &[
+                ("id", 1, 1),
+                ("card_id", 1, 0),
+                ("stage", 1, 0),
+                ("attempt", 1, 0),
+                ("slot", 1, 0),
+                ("harness", 1, 0),
+                ("infra_retry", 1, 0),
+                ("reason", 1, 0),
+                ("until", 1, 0),
+                ("created_at", 1, 0),
+                ("released_at", 0, 0),
+            ],
+        ),
+        (
+            "quotas",
+            &[
+                ("id", 1, 1),
+                ("harness", 1, 0),
+                ("period_start", 1, 0),
+                ("period_end", 0, 0),
+                ("reason", 1, 0),
+                ("payload", 1, 0),
+                ("created_at", 1, 0),
+                ("updated_at", 1, 0),
+            ],
+        ),
+        (
+            "receipts",
+            &[
+                ("id", 1, 1),
+                ("execution_id", 1, 0),
+                ("card_id", 1, 0),
+                ("status", 1, 0),
+                ("payload", 1, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+        (
+            "requests",
+            &[
+                ("id", 1, 1),
+                ("actor_id", 1, 0),
+                ("request_id", 1, 0),
+                ("payload_sha256", 1, 0),
+                ("card_id", 0, 0),
+                ("action", 1, 0),
+                ("expected_version", 0, 0),
+                ("payload", 1, 0),
+                ("result", 0, 0),
+                ("status", 1, 0),
+                ("origin", 1, 0),
+                ("created_at", 1, 0),
+                ("completed_at", 0, 0),
+            ],
+        ),
+        (
+            "schema_migrations",
+            &[("version", 0, 1), ("checksum", 1, 0), ("applied_at", 1, 0)],
+        ),
+        (
+            "scores",
+            &[
+                ("id", 1, 1),
+                ("execution_id", 1, 0),
+                ("card_id", 1, 0),
+                ("category", 1, 0),
+                ("score", 1, 0),
+                ("evidence", 1, 0),
+                ("payload", 1, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+        (
+            "selections",
+            &[
+                ("id", 1, 1),
+                ("card_id", 1, 0),
+                ("actor_id", 1, 0),
+                ("initiator_id", 1, 0),
+                ("approver_id", 0, 0),
+                ("revision", 1, 0),
+                ("revision_sha256", 1, 0),
+                ("digest", 1, 0),
+                ("self_approved", 0, 0),
+                ("created_at", 1, 0),
+                ("updated_at", 1, 0),
+            ],
+        ),
+        (
+            "sessions",
+            &[
+                ("id", 1, 1),
+                ("session_hash", 1, 0),
+                ("user_id", 1, 0),
+                ("created_at", 1, 0),
+                ("last_seen_at", 0, 0),
+                ("expires_at", 1, 0),
+                ("revoked_at", 0, 0),
+            ],
+        ),
+        (
+            "tokens",
+            &[
+                ("id", 1, 1),
+                ("token_hash", 1, 0),
+                ("user_id", 1, 0),
+                ("label", 1, 0),
+                ("created_at", 1, 0),
+                ("expires_at", 0, 0),
+                ("revoked_at", 0, 0),
+                ("last_used_at", 0, 0),
+            ],
+        ),
+        (
+            "users",
+            &[
+                ("id", 1, 1),
+                ("username", 1, 0),
+                ("password_hash", 1, 0),
+                ("role", 1, 0),
+                ("disabled_at", 0, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+    ];
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    let store = open_store(&state);
+    let actual_tables = table_names(&store);
+    let expected_tables: Vec<String> = expected.iter().map(|(name, _)| name.to_string()).collect();
+    assert_eq!(actual_tables, expected_tables);
+    for (table, expected_columns) in expected {
+        let actual: Vec<(String, i64, i64)> = writer(&store, {
+            let table = table.to_string();
+            move |conn| {
+                let mut stmt = conn
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .map_err(map_sqlite)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(5)?,
+                        ))
+                    })
+                    .map_err(map_sqlite)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite)
+            }
+        })
+        .unwrap();
+        let expected: Vec<(String, i64, i64)> = expected_columns
+            .iter()
+            .map(|(name, notnull, pk)| (name.to_string(), *notnull, *pk))
+            .collect();
+        assert_eq!(actual, expected, "table {table} column metadata");
+    }
+}
+
+#[test]
+fn backup_corrupt_source_integrity_failure_cleans_destination() {
+    let temp = TestDir::new();
+    let source_path = temp.path().join("corrupt-source.db");
+    {
+        let source = create_raw_db(&source_path);
+        setup_raw_v1(&source, NOW);
+        source
+            .execute_batch(
+                "CREATE TABLE padding (id INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT;",
+            )
+            .unwrap();
+        for index in 0..200 {
+            let marker = format!("BACKMARK-{index:04}-{}", "y".repeat(180));
+            source
+                .execute(
+                    "INSERT INTO padding (id, body) VALUES (?1, ?2)",
+                    params![index, marker],
+                )
+                .unwrap();
+        }
+    }
+    let mut bytes = fs::read(&source_path).unwrap();
+    let needle = b"BACKMARK-0120";
+    let position = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .expect("padding marker");
+    let page_start = (position / 4096) * 4096;
+    assert!(page_start > 0);
+    bytes[page_start + 3..page_start + 5].copy_from_slice(&[0xff, 0xff]);
+    fs::write(&source_path, bytes).unwrap();
+    chmod(&source_path, 0o600);
+    let source = Connection::open_with_flags(
+        &source_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let dest = temp.path().join("backup.db");
+    let uid = uid_of(temp.path());
+    let result = crate::backup::backup_connection_to(&source, &dest, uid);
+    assert!(
+        matches!(result, Err(StoreError::IntegrityCheckFailed(_))),
+        "backup from corrupt source must fail integrity check: {result:?}"
+    );
+    drop(source);
+    assert!(!dest.exists(), "failed backup destination must be cleaned");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = dest.as_os_str().to_os_string();
+        name.push(suffix);
+        assert!(!PathBuf::from(name).exists());
+    }
+}
+
+#[test]
+fn backup_busy_source_returns_typed_error_and_cleans_destination() {
+    let temp = TestDir::new();
+    let source_path = temp.path().join("busy-source.db");
+    let source = create_raw_db(&source_path);
+    setup_raw_v1(&source, NOW);
+    source.execute_batch("BEGIN IMMEDIATE").unwrap();
+    source
+        .execute(
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES ('uncommitted','repo','U',NULL,'wave','U','backlog',NULL,NULL,NULL,1,'{}','system',?1,?1)",
+            params![NOW],
+        )
+        .unwrap();
+    let dest = temp.path().join("busy-backup.db");
+    let uid = uid_of(temp.path());
+    let result = crate::backup::backup_connection_to(&source, &dest, uid);
+    let _ = source.execute_batch("ROLLBACK");
+    assert!(
+        matches!(result, Err(StoreError::BackupBusy)),
+        "busy source must return BackupBusy: {result:?}"
+    );
+    assert!(!dest.exists(), "failed busy backup must clean destination");
+}
+
+#[test]
+fn restore_propagates_sync_open_errors_after_rename() {
+    let temp = TestDir::new();
+    let source_state = temp.path().join("source");
+    let backup_path = temp.path().join("backup.db");
+    {
+        let store = open_store(&source_state);
+        insert_card(&store, CardInsert::root("r1", "repo", "R1", "wave")).unwrap();
+        store.backup_to(&backup_path).unwrap();
+    }
+
+    let target_db = temp.path().join("db-sync");
+    let result = crate::backup::restore_backup_with_hook(
+        &backup_path,
+        &target_db,
+        LATER,
+        |phase, target, _staging| {
+            if phase == crate::backup::RestorePhase::AfterRename {
+                fs::remove_file(target.join(DB_FILENAME)).map_err(StoreError::Io)?;
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(StoreError::Io(_))),
+        "missing db before sync_all must propagate: {result:?}"
+    );
+    let target_db = fs::canonicalize(&target_db).unwrap();
+    assert!(!target_db.join(DB_FILENAME).exists());
+
+    let target_dir = temp.path().join("dir-sync");
+    let moved_dir = temp.path().join("dir-sync-moved");
+    let moved_clone = moved_dir.clone();
+    let result = crate::backup::restore_backup_with_hook(
+        &backup_path,
+        &target_dir,
+        LATER,
+        |phase, target, _staging| {
+            if phase == crate::backup::RestorePhase::AfterDatabaseSync {
+                fs::rename(target, &moved_clone).map_err(StoreError::Io)?;
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(StoreError::Io(_))),
+        "missing target dir before directory fsync must propagate: {result:?}"
+    );
+    assert!(moved_dir.join(DB_FILENAME).exists());
 }
