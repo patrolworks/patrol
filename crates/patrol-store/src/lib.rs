@@ -1,7 +1,226 @@
-//! Storage skeleton for the Patrol core.
-//!
-//! The SQLite/WAL single-writer implementation and migrations arrive in a later card.
+//! Patrol SQLite storage runtime: state-directory security, single-writer WAL runtime, embedded
+//! migrations, automatic backups and offline restore. Domain/auth typed APIs arrive in R1.4.2.
 #![forbid(unsafe_code)]
 
-/// Placeholder crate marker used by the workspace smoke tests.
-pub const CRATE_NAME: &str = "patrol-store";
+mod backup;
+mod error;
+mod migrations;
+mod security;
+mod sqlite;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rusqlite::Connection;
+
+pub use backup::{restore_backup, RestoreReport};
+pub use error::StoreError;
+
+use migrations::{apply_migrations, Migration, EMBEDDED_MIGRATIONS};
+use security::InstanceLock;
+use sqlite::WriterHandle;
+
+/// Maximum opaque artifact payload size in bytes (1 MiB), enforced by `artifacts.content`.
+pub const MAX_ARTIFACT_BYTES: i64 = 1_048_576;
+/// Maximum audit `reason` text size in UTF-8 bytes, enforced by `audit_log.reason`.
+pub const MAX_AUDIT_REASON_BYTES: i64 = 500;
+/// Default SQLite busy timeout applied to writer and readers (milliseconds).
+pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 2000;
+/// Default small reader cap for one `Store`.
+pub const DEFAULT_MAX_READERS: usize = 4;
+
+/// Store runtime configuration. The state directory is the only filesystem path accepted; the
+/// database, lock file, WAL sidecars and backups live at fixed names inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreConfig {
+    pub state_dir: PathBuf,
+    pub busy_timeout_ms: u64,
+    pub max_readers: usize,
+    pub expected_uid: Option<u32>,
+}
+
+impl StoreConfig {
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+            max_readers: DEFAULT_MAX_READERS,
+            expected_uid: None,
+        }
+    }
+}
+
+/// Opened store with an exclusive instance lock and a dedicated single writer thread.
+pub struct Store {
+    state_dir: PathBuf,
+    db_path: PathBuf,
+    uid: u32,
+    busy_timeout_ms: u64,
+    max_readers: usize,
+    active_readers: AtomicUsize,
+    writer: Option<WriterHandle>,
+    _lock: InstanceLock,
+}
+
+impl Store {
+    /// Open or create the store, validate state-dir/file security, acquire the instance lock before
+    /// opening SQLite, configure WAL/pragmas, and apply embedded migrations (with automatic backup
+    /// before upgrading an existing database). `now` is the caller-injected epoch milliseconds UTC
+    /// timestamp stored in `schema_migrations.applied_at`.
+    pub fn open(config: StoreConfig, now: i64) -> Result<Self, StoreError> {
+        Self::open_with_migrations(config, now, EMBEDDED_MIGRATIONS)
+    }
+
+    pub(crate) fn open_with_migrations(
+        config: StoreConfig,
+        now: i64,
+        migrations_slice: &[Migration],
+    ) -> Result<Self, StoreError> {
+        if config.max_readers == 0 {
+            return Err(StoreError::InvalidConfig(
+                "max_readers must be at least 1".to_string(),
+            ));
+        }
+        if config.busy_timeout_ms > i64::from(i32::MAX) as u64 {
+            return Err(StoreError::InvalidConfig(
+                "busy_timeout_ms exceeds SQLite limit".to_string(),
+            ));
+        }
+        let prepared = security::prepare_state_dir(&config)?;
+        security::validate_database_files(&prepared)?;
+        let uid = prepared.uid;
+        let state_dir = prepared.path.clone();
+
+        // Acquire the lock before opening, creating or migrating the database.
+        let lock = security::acquire_instance_lock(&state_dir, uid)?;
+        security::ensure_database_file(&prepared)?;
+
+        let db_path = security::database_path(&state_dir);
+        let mut conn = sqlite::open_writer_connection_raw(&db_path)?;
+        // Validate history before changing journal mode or any schema state.
+        migrations::validate_history(&conn, migrations_slice)?;
+        sqlite::configure_writer(&mut conn, config.busy_timeout_ms)?;
+        security::secure_sidecars(&state_dir, uid)?;
+        apply_migrations(&conn, &state_dir, uid, now, migrations_slice)?;
+        security::secure_sidecars(&state_dir, uid)?;
+        let writer = WriterHandle::start(conn, state_dir.clone(), uid)?;
+        Ok(Self {
+            state_dir,
+            db_path,
+            uid,
+            busy_timeout_ms: config.busy_timeout_ms,
+            max_readers: config.max_readers,
+            active_readers: AtomicUsize::new(0),
+            writer: Some(writer),
+            _lock: lock,
+        })
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn database_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub(crate) fn run_writer<T, F>(&self, task: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let writer = self.writer.as_ref().ok_or(StoreError::WriterClosed)?;
+        writer.call(task)
+    }
+
+    /// Run a WAL checkpoint on the writer connection (`TRUNCATE`).
+    pub fn checkpoint(&self) -> Result<(), StoreError> {
+        self.run_writer(|conn| {
+            let (busy, _log, _checkpointed): (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(error::map_sqlite)?;
+            if busy != 0 {
+                return Err(StoreError::Busy);
+            }
+            Ok(())
+        })
+    }
+
+    /// Write a standalone 0600 backup through the SQLite Online Backup API, including commits
+    /// still present in the source WAL, then validate `PRAGMA integrity_check`.
+    pub fn backup_to(&self, destination: &Path) -> Result<(), StoreError> {
+        let destination = destination.to_path_buf();
+        let uid = self.uid;
+        self.run_writer(move |conn| backup::backup_connection_to(conn, &destination, uid))
+    }
+
+    /// Open a read-only (`SQLITE_OPEN_READ_ONLY`, `query_only=ON`) reader honoring the configured
+    /// small reader cap. Readers use short `BEGIN DEFERRED` read transactions; the writer performs
+    /// checkpoints.
+    pub fn reader(&self) -> Result<Reader<'_>, StoreError> {
+        let mut current = self.active_readers.load(Ordering::SeqCst);
+        loop {
+            if current >= self.max_readers {
+                return Err(StoreError::ReaderLimit {
+                    max: self.max_readers,
+                });
+            }
+            match self.active_readers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        match sqlite::open_reader_connection(&self.db_path, self.busy_timeout_ms) {
+            Ok(conn) => Ok(Reader {
+                conn,
+                active: &self.active_readers,
+            }),
+            Err(error) => {
+                self.active_readers.fetch_sub(1, Ordering::SeqCst);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(mut writer) = self.writer.take() {
+            writer.shutdown();
+        }
+        // `_lock` drops after the writer thread is joined and its connection is closed.
+    }
+}
+
+/// Opaque read-only reader connection. No raw `Connection` or `Transaction` is exposed; typed
+/// read views arrive in R1.4.2.
+pub struct Reader<'a> {
+    conn: Connection,
+    active: &'a AtomicUsize,
+}
+
+impl Reader<'_> {
+    pub fn query_only_enabled(&self) -> Result<bool, StoreError> {
+        let value: i64 = self
+            .conn
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .map_err(error::map_sqlite)?;
+        Ok(value == 1)
+    }
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
