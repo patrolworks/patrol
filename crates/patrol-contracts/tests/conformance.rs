@@ -98,6 +98,24 @@ const EXPECTED_FILE_COUNTS: &[(&str, usize)] = &[
     ("supplement-edge-kernel-vectors", 1),
     ("supplement-edge-canonical-vectors", 1),
 ];
+const SUPPLEMENT_VECTOR_SHA256: &[(&str, &str)] = &[
+    (
+        "supplement/kernel-vectors.json",
+        "c341ff78dfda25f23eb9700586e6e15be7d1efcdb7f034b0a4be678d8e4d727e",
+    ),
+    (
+        "supplement/canonical-vectors.json",
+        "c5bce13c30d309ae2efae020c551d26a6400d898f49092c2ee227454e83f7386",
+    ),
+    (
+        "supplement/edge-kernel-vectors.json",
+        "15303a0569d962846493cffd69381ae3dddc63758f5e8d571101c72867865bc4",
+    ),
+    (
+        "supplement/edge-canonical-vectors.json",
+        "2e8162fd49baf694a493f69b14598513f7e9230c9afd15b037cdd9a6087bbfc4",
+    ),
+];
 const OLD_VECTOR_SHA256: &[(&str, &str)] = &[
     (
         "kernel/vectors.json",
@@ -1155,12 +1173,25 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
 #[test]
 fn contract_fixtures_and_schemas_are_classified_and_well_formed() {
     let root = conformance_root();
-    for class in ["valid", "invalid"] {
+    let schema_files = fs::read_dir(root.join("contracts/schemas"))
+        .expect("schemas directory")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .count();
+    assert_eq!(
+        schema_files, 4,
+        "contract schema count must stay fixed at 4"
+    );
+    for (class, expected_count) in [("valid", 7usize), ("invalid", 25usize)] {
         let directory = root.join("contracts/fixtures").join(class);
         let mut files = Vec::new();
         collect_files(&directory, &directory, &mut files);
         files.sort();
-        assert!(!files.is_empty(), "{class} fixtures must exist");
+        assert_eq!(
+            files.len(),
+            expected_count,
+            "{class} contract fixture count must stay fixed at {expected_count}"
+        );
         for relative in files {
             let path = directory.join(&relative);
             let value = read_json(&path);
@@ -1265,6 +1296,25 @@ fn canonical_vectors_match_their_digests_and_canonical_form() {
         );
         serde_json::from_str::<Value>(canonical_text)
             .unwrap_or_else(|error| panic!("{id}: canonical JSON is not valid JSON: {error}"));
+    }
+}
+
+#[test]
+fn supplement_vector_data_files_remain_byte_identical() {
+    let root = conformance_root();
+    assert_eq!(
+        SUPPLEMENT_VECTOR_SHA256.len(),
+        4,
+        "all four supplement data files must be pinned"
+    );
+    for (relative, expected_hash) in SUPPLEMENT_VECTOR_SHA256 {
+        let bytes = fs::read(root.join(relative))
+            .unwrap_or_else(|error| panic!("cannot read supplement data file {relative}: {error}"));
+        assert_eq!(
+            sha256_hex(&bytes),
+            *expected_hash,
+            "supplement data file {relative} must stay byte-identical (expected + manifest edits must fail)"
+        );
     }
 }
 
