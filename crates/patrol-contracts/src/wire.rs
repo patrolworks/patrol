@@ -4,8 +4,7 @@
 //! archive-compatible wire semantics that do not require rubric context. Rubric parsing/scoring
 //! semantics arrive later; the two fixtures that depend on them stay explicitly deferred in tests.
 
-use std::cmp::Ordering;
-
+use patrol_kernel::{is_js_whitespace, js_trim, js_utf16_cmp};
 use serde_json::Value;
 
 /// JSON Schema draft used by the committed contract schemas.
@@ -170,10 +169,6 @@ pub fn validate_score_result(value: &Value) -> Vec<String> {
         }
     }
     errors
-}
-
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(is_js_regex_whitespace)
 }
 
 fn producer_semantics(value: &Value, errors: &mut Vec<String>) {
@@ -592,26 +587,9 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
                     .iter()
                     .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
         }
-        "\\S" => value.chars().any(|ch| !is_js_regex_whitespace(ch)),
+        "\\S" => value.chars().any(|ch| !is_js_whitespace(ch)),
         _ => false,
     }
-}
-
-fn is_js_regex_whitespace(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0009}'..='\u{000D}'
-            | ' '
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
-    )
 }
 
 fn resolve_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
@@ -686,22 +664,5 @@ fn location(path: &str) -> &str {
         "$"
     } else {
         path
-    }
-}
-
-fn js_utf16_cmp(left: &str, right: &str) -> Ordering {
-    let mut left_units = left.encode_utf16();
-    let mut right_units = right.encode_utf16();
-    loop {
-        match (left_units.next(), right_units.next()) {
-            (Some(a), Some(b)) => {
-                if a != b {
-                    return a.cmp(&b);
-                }
-            }
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (None, None) => return Ordering::Equal,
-        }
     }
 }

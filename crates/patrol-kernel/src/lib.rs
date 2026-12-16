@@ -7,11 +7,23 @@
 
 extern crate alloc;
 
+pub mod gates;
+pub mod problems;
 pub mod rubric;
 pub mod scoring;
+pub mod selection;
 pub mod stage;
 pub mod value;
 
+pub use gates::{
+    checks_gate, deleted_test_paths, deleted_tests_gate, failed_gates, gate_summary,
+    heading_sections, max_size_gate, patch_gate, requirement_ids, requirements_gate, run_gates,
+    sections_gate, ArtifactFacts, CheckState, GateError, GateResult,
+};
+pub use problems::{
+    classify, group, is_problem_kind, problem_definition, signature, sorted_registry_keys,
+    ProblemDefinition, ProblemGroup, ProblemKind, ProblemRow, PROBLEM_KINDS, PROBLEM_SCHEMA,
+};
 pub use rubric::{
     category_by_id, parse_rubric, total_weight, Rubric, RubricCategory, RubricError, GATE_IDS,
     RUBRIC_SCHEMA,
@@ -21,8 +33,11 @@ pub use scoring::{
     parse_score_result, score_stage, total_tenths, CategoryScore, Finding, InputRef, OutputRef,
     ScoreError, ScoreExpectation, ScoreResult, ScoreStatus, Severity,
 };
+pub use selection::{select, CandidateEvidence, Decision, SelectionError, TIEBREAK_ORDER};
 pub use stage::{Phase, ReviewStage, Stage};
-pub use value::{Number, Value};
+pub use value::{
+    is_js_whitespace, js_number_string, js_trim, js_utf16_cmp, slice_utf16_prefix, Number, Value,
+};
 
 use alloc::vec::Vec;
 
