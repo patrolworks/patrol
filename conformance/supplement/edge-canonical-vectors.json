@@ -1,0 +1,128 @@
+[
+  {
+    "id": "supplement/edge/canonical/trim-feFF-edges",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "﻿Is every requirement checkable by a test?﻿"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections"
+      ],
+      "threshold": 70,
+      "tie_margin": 4,
+      "required_sections": [
+        "﻿Goal",
+        "﻿Requirements"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"required_sections\"],\"threshold\":70,\"tie_margin\":4,\"required_sections\":[\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "10ff9f6b8d23c76ee57c1c1d63882ffb8ea78bb4f6a21fd268470c7ef546544b"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "canonical JSON trims U+FEFF at question/required_sections edges and digest matches"
+    }
+  },
+  {
+    "id": "supplement/edge/canonical/trim-nel-edges",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections"
+      ],
+      "threshold": 70,
+      "tie_margin": 4,
+      "required_sections": [
+        "Goal",
+        "Requirements"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"required_sections\"],\"threshold\":70,\"tie_margin\":4,\"required_sections\":[\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "fcfb2a9ed7a8bcfbed3b2c8a29f61cb4115177651bca0c2ca74bb6d99fa2ab4e"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "canonical JSON preserves U+0085 at question/required_sections edges and digest matches"
+    }
+  },
+  {
+    "id": "supplement/edge/canonical/sort-sections-utf16-surrogate",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections"
+      ],
+      "threshold": 70,
+      "tie_margin": 4,
+      "required_sections": [
+        "～",
+        "😀"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"required_sections\"],\"threshold\":70,\"tie_margin\":4,\"required_sections\":[\"😀\",\"～\"],\"max_bytes\":4096}",
+      "digest": "d63b0de1e2a4c5a338c99c50438cdf03bea1cabebee2a48bc61eb9b8974476db"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "canonical JSON sorts required_sections by JS UTF-16 order (emoji before fullwidth tilde)"
+    }
+  }
+]

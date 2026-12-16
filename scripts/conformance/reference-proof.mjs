@@ -43,18 +43,24 @@ const supplementKernel = JSON.parse(
 const supplementCanonical = JSON.parse(
   readFileSync(join(repoRoot, "conformance/supplement/canonical-vectors.json"), "utf8"),
 );
+const edgeKernel = JSON.parse(
+  readFileSync(join(repoRoot, "conformance/supplement/edge-kernel-vectors.json"), "utf8"),
+);
+const edgeCanonical = JSON.parse(
+  readFileSync(join(repoRoot, "conformance/supplement/edge-canonical-vectors.json"), "utf8"),
+);
 
 // Fixed final coverage contract and supplement ids: a tampered manifest cannot relax these.
 const FINAL_CATEGORY_COUNTS = {
-  "rubric-parse": 9,
-  "scoring": 15,
-  "canonical-json": 14,
-  "gates": 19,
+  "rubric-parse": 12,
+  "scoring": 17,
+  "canonical-json": 17,
+  "gates": 22,
   "rounds": 10,
-  "commands": 21,
+  "commands": 26,
   "selection": 20,
   "workflow": 24,
-  "problems": 10,
+  "problems": 14,
   "scheduler": 4,
   "events": 15
 };
@@ -92,9 +98,29 @@ const REQUIRED_SUPPLEMENT_IDS = [
   "supplement/problems/signature-cut-200-bmp-multibyte",
   "supplement/problems/signature-cut-200-astral-pair-boundary",
   "supplement/problems/classify-feFF-nel-boundaries",
+  "supplement/edge/commands/parse-start-argument-u0085",
+  "supplement/edge/commands/parse-start-argument-feFF",
+  "supplement/edge/commands/parse-approve-argument-u0085",
+  "supplement/edge/commands/parse-approve-argument-feFF",
+  "supplement/edge/commands/parse-feFF-unknown-command",
+  "supplement/edge/rubric-parse/trim-feFF-edges",
+  "supplement/edge/rubric-parse/trim-nel-edges",
+  "supplement/edge/rubric-parse/sort-sections-utf16-surrogate",
+  "supplement/edge/scoring/sort-sections-utf16-surrogate",
+  "supplement/edge/scoring/blocked-prerequisite-feFF-only",
+  "supplement/edge/problems/signature-url-replacement",
+  "supplement/edge/problems/signature-ascii-word-boundary",
+  "supplement/edge/problems/signature-ascii-digits",
+  "supplement/edge/problems/group-sort-issues-utf16-surrogate",
+  "supplement/edge/gates/requirement-ids-non-ascii-digit",
+  "supplement/edge/gates/max-size-multibyte-bytes",
+  "supplement/edge/gates/no-tests-deleted-six-files-caps-five",
   "supplement/canonical/threshold-70.0-and-tie-margin-5.0-format",
   "supplement/canonical/threshold-70.5-and-tie-margin-4.5",
-  "supplement/canonical/threshold-70.25-and-tie-margin-0.75"
+  "supplement/canonical/threshold-70.25-and-tie-margin-0.75",
+  "supplement/edge/canonical/trim-feFF-edges",
+  "supplement/edge/canonical/trim-nel-edges",
+  "supplement/edge/canonical/sort-sections-utf16-surrogate"
 ];
 const OLD_DATA_FILE_SHA256 = {
   "kernel/vectors.json": "ed3e49ca749d8d275e18b1430049aadfefd409d15a41f81636078676b4a62b2f",
@@ -162,8 +188,8 @@ const errorInfo = (fn) => {
 };
 
 // 0. Fixed final category coverage, supplement ids and mandatory half-even ids, independent of manifest edits.
-const allKernel = [...kernel, ...supplementKernel];
-const allCanonical = [...canonical, ...supplementCanonical];
+const allKernel = [...kernel, ...supplementKernel, ...edgeKernel];
+const allCanonical = [...canonical, ...supplementCanonical, ...edgeCanonical];
 const counts = {};
 for (const vector of [...allKernel, ...allCanonical, ...eventLines]) {
   counts[vector.category] = (counts[vector.category] ?? 0) + 1;
@@ -189,7 +215,7 @@ for (const [id, expectedTotal] of Object.entries(REQUIRED_HALF_EVEN)) {
     expectEqual(found.expected?.total, expectedTotal, `coverage: ${id} total`);
   }
 }
-const supplementVectors = [...supplementKernel, ...supplementCanonical];
+const supplementVectors = [...supplementKernel, ...edgeKernel, ...supplementCanonical, ...edgeCanonical];
 expectEqual(
   supplementVectors.map((vector) => vector.id).sort(),
   [...REQUIRED_SUPPLEMENT_IDS].sort(),
@@ -232,6 +258,8 @@ const EXPECTED_FILE_COUNTS = {
   "rubric-fixtures": 7,
   "supplement-kernel-vectors": 1,
   "supplement-canonical-vectors": 1,
+  "supplement-edge-kernel-vectors": 1,
+  "supplement-edge-canonical-vectors": 1,
 };
 for (const [category, expected] of Object.entries(EXPECTED_FILE_COUNTS)) {
   expectEqual(
@@ -373,6 +401,7 @@ for (const vector of allKernel) {
         stage: rubric.stage,
         tieMargin: rubric.tieMargin,
         requiredSections: rubric.requiredSections,
+        questions: rubric.categories.map((category) => category.question),
         maxBytes: rubric.maxBytes,
         totalWeight: totalWeight(rubric),
         categoryIds: rubric.categories.map((c) => c.id),
@@ -443,6 +472,8 @@ for (const vector of allKernel) {
         const actual = { total: total(rubric, parsed), adjusted: parsed.adjusted };
         if ("threshold" in expected) actual.threshold = rubric.threshold;
         if ("tieMargin" in expected) actual.tieMargin = rubric.tieMargin;
+        if ("requiredSections" in expected) actual.requiredSections = rubric.requiredSections;
+        if ("digest" in expected) actual.digest = digest;
         if ("clarityScore" in expected) actual.clarityScore = parsed.categories.clarity.score;
         if ("wireClarityScore" in expected) actual.wireClarityScore = wire.categories.clarity.score;
         if ("wireHasAdjusted" in expected) actual.wireHasAdjusted = Object.hasOwn(wire, "adjusted");
@@ -796,10 +827,10 @@ const versions = {
   archive: archiveCommit,
   vectors: allKernel.length,
   old_vectors: kernel.length,
-  supplement_kernel: supplementKernel.length,
+  supplement_kernel: supplementKernel.length + edgeKernel.length,
   canonical: allCanonical.length,
   old_canonical: canonical.length,
-  supplement_canonical: supplementCanonical.length,
+  supplement_canonical: supplementCanonical.length + edgeCanonical.length,
   events: eventLines.length,
 };
 if (failures.length > 0) {
@@ -808,5 +839,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(
-  `reference-proof: ok (${checked} checks; ${allKernel.length} kernel vectors (${kernel.length} old + ${supplementKernel.length} supplement), ${allCanonical.length} canonical vectors (${canonical.length} old + ${supplementCanonical.length} supplement), ${eventLines.length} event lines; archive ${archiveCommit.slice(0, 7)}, bun ${Bun.version})`,
+  `reference-proof: ok (${checked} checks; ${allKernel.length} kernel vectors (${kernel.length} old + ${supplementKernel.length + edgeKernel.length} supplement), ${allCanonical.length} canonical vectors (${canonical.length} old + ${supplementCanonical.length + edgeCanonical.length} supplement), ${eventLines.length} event lines; archive ${archiveCommit.slice(0, 7)}, bun ${Bun.version})`,
 );
