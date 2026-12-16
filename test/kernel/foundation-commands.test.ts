@@ -462,4 +462,23 @@ describe("state rules and intents", () => {
       expect(applyIntent({ kind: "add", arg: null }, cursor(state)).ok).toBe(false);
     }
   });
+
+  test("await-approval moves a staged running card to awaiting-approval preserving the stage", () => {
+    const intent = { kind: "await-approval" } as const;
+    expect(applyIntent(intent, cursor("running", "spec-review"))).toEqual({
+      ok: true,
+      intent,
+      from: { state: "running", stage: "spec-review" },
+      to: { state: "awaiting-approval", stage: "spec-review" },
+    });
+    const missingStage = applyIntent(intent, cursor("running", null));
+    expect(missingStage.ok).toBe(false);
+    for (const state of states) {
+      if (state === "running") continue;
+      const result = applyIntent(intent, cursor(state, "spec-review"));
+      expect(result.ok, state).toBe(false);
+      if (!result.ok)
+        expect(result.reason).toContain(`await-approval is not allowed in state ${state}`);
+    }
+  });
 });

@@ -583,6 +583,7 @@ describe("CLI blind multi-candidate Spec vertical (R2.2)", () => {
       ]);
       expect(started.code).toBe(0);
       expect(started.stdout).toContain("MULTI-CLI: done/done");
+      expect(started.stdout).toContain("winner=B");
       const view = asRecord(
         JSON.parse((await run(["show", "MULTI-CLI", "--state", state.dir, "--json"])).stdout),
       );
@@ -620,14 +621,18 @@ describe("CLI blind multi-candidate Spec vertical (R2.2)", () => {
         PLUGINS,
       ]);
       expect(started.code).toBe(0);
-      expect(started.stdout).toContain("FAST-CLI: done/done");
+      expect(started.stdout).toContain("FAST-CLI: review/awaiting-approval");
       const view = asRecord(
         JSON.parse((await run(["show", "FAST-CLI", "--state", state.dir, "--json"])).stdout),
       );
+      expect(asRecord(view.card).columnName).toBe("review");
+      expect(asRecord(view.card).state).toBe("awaiting-approval");
+      expect(asRecord(view.card).stage).toBe("spec-review");
       const executions = asArray(view.executions).map(asRecord);
       expect(executions.filter((entry) => entry.slot !== "reviewer")).toHaveLength(1);
       expect(executions.filter((entry) => entry.slot === "reviewer")).toHaveLength(1);
       expect(asArray(view.selections)).toHaveLength(1);
+      expect(asRecord(asArray(view.selections)[0]).winnerExecution).not.toBeNull();
     } finally {
       state.cleanup();
     }

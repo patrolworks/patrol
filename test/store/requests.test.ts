@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { openStoreReader } from "../../packages/store/src/index.ts";
 import { tempStore } from "./helpers.ts";
 
 describe("requests", () => {
@@ -64,6 +65,41 @@ describe("requests", () => {
       const claimed = fixture.store.claimRequest("review");
       expect(claimed?.handledAt).toBeNull();
       expect(claimed?.outcome).toBe("claimed");
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  test("claimed unhandled requests are visible for crash recovery and the card view projects requests", () => {
+    const fixture = tempStore();
+    try {
+      fixture.store.putCard({ key: "card-1", repo: "patrol", title: "Card" });
+      const id = fixture.store.enqueueRequest("command", "card-1", {
+        command: { kind: "stop", arg: null },
+      });
+      fixture.store.claimRequest("command");
+      const stale = fixture.store.unhandledClaimedRequests("command");
+      expect(stale.map((row) => row.id)).toEqual([id]);
+      expect(stale[0]?.handledAt).toBeNull();
+      fixture.store.completeRequest(id, "ok");
+      expect(fixture.store.unhandledClaimedRequests("command")).toEqual([]);
+
+      const writerView = fixture.store.cardView("card-1");
+      expect(writerView?.requests).toHaveLength(1);
+      expect(writerView?.requests[0]?.id).toBe(id);
+      expect(writerView?.requests[0]?.kind).toBe("command");
+      expect(writerView?.requests[0]?.payload).toEqual({
+        command: { kind: "stop", arg: null },
+      });
+      expect(writerView?.requests[0]?.outcome).toBe("ok");
+      expect(writerView?.requests[0]?.claimedAt).not.toBeNull();
+      expect(writerView?.requests[0]?.handledAt).not.toBeNull();
+      const reader = openStoreReader(fixture.path);
+      try {
+        expect(reader?.cardView("card-1")?.requests).toEqual(writerView?.requests);
+      } finally {
+        reader?.close();
+      }
     } finally {
       fixture.cleanup();
     }

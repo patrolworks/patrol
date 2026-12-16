@@ -4,7 +4,7 @@ import { REPO_NAME, WORKFLOW_NAME } from "../../config/src/index.ts";
 import { applyIntent, type CardCursor } from "../../kernel/src/commands.ts";
 import { type CardRow, openStore } from "../../store/src/index.ts";
 import { EngineError } from "./errors.ts";
-import { type CardView, readCardView, stateDbPath } from "./read.ts";
+import { type CardView, stateDbPath } from "./read.ts";
 
 export interface AddCardOptions {
   stateDir: string;
@@ -69,34 +69,45 @@ export function addCard(options: AddCardOptions): CardRow {
   }
 }
 
-export function stopCard(options: StopCardOptions): StopCardResult {
-  const dbPath = stateDbPath(options.stateDir);
-  const store = openStore(dbPath);
-  try {
-    const card = store.getCard(options.cardKey);
-    if (card === null) {
-      throw new EngineError("card", `card ${options.cardKey} is not on the board`);
-    }
-    const refusal = terminalStopReason(card);
-    if (refusal !== null) throw new EngineError("card", refusal);
-    const cursor: CardCursor = { state: card.state, stage: card.stage };
-    const intent = applyIntent({ kind: "stop", arg: null }, cursor);
-    if (!intent.ok) throw new EngineError("card", intent.reason);
-    const view = readCardView(dbPath, card.key);
+export function executeStopCard(
+  store: ReturnType<typeof openStore>,
+  cardKey: string,
+): StopCardResult {
+  const card = store.getCard(cardKey);
+  if (card === null) {
+    throw new EngineError("card", `card ${cardKey} is not on the board`);
+  }
+  const refusal = terminalStopReason(card);
+  if (refusal !== null) throw new EngineError("card", refusal);
+  const cursor: CardCursor = { state: card.state, stage: card.stage };
+  const intent = applyIntent({ kind: "stop", arg: null }, cursor);
+  if (!intent.ok) throw new EngineError("card", intent.reason);
+  // Finishing the running executions and transitioning the card are one unit: a crash or a refused
+  // transition cannot leave an execution cancelled while the card still claims to be running.
+  const result = store.transaction(() => {
+    const view = store.cardView(card.key);
     const running = view?.executions.filter((execution) => execution.status === "running") ?? [];
     for (const execution of running) {
       store.finishExecution(execution.id, "cancelled", "stopped by operator");
     }
     const stopped = store.transitionCard(card.key, intent.to);
-    const after = readCardView(dbPath, card.key);
-    if (after === null) {
-      throw new EngineError("state", `card ${card.key} disappeared after stop`);
-    }
+    const after = store.cardView(card.key);
     return {
       card: stopped,
       view: after,
       cancelledExecutions: running.map((execution) => execution.id),
     };
+  });
+  if (result.view === null) {
+    throw new EngineError("state", `card ${card.key} disappeared after stop`);
+  }
+  return result as StopCardResult;
+}
+
+export function stopCard(options: StopCardOptions): StopCardResult {
+  const store = openStore(stateDbPath(options.stateDir));
+  try {
+    return executeStopCard(store, options.cardKey);
   } finally {
     store.close();
   }

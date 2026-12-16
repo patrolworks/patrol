@@ -83,6 +83,45 @@ export interface SpecHarnessDeps {
   review: (request: BlindReviewRequest) => unknown;
 }
 
+export const SPEC_CHECKPOINTS = [
+  "round-start",
+  "producer-start",
+  "producer-before-dispatch",
+  "producer-before-artifact",
+  "producer-artifact",
+  "producer-before-receipt",
+  "producer-receipt",
+  "producer-before-accept",
+  "producer-accepted",
+  "reviewer-stage",
+  "reviewer-before-start",
+  "reviewer-start",
+  "before-review",
+  "after-review",
+  "reviewer-before-receipt",
+  "reviewer-receipt",
+  "reviewer-scores",
+  "reviewer-before-accept",
+  "reviewer-accepted",
+  "before-selection",
+  "after-selection",
+  "before-transition",
+  "after-transition",
+] as const;
+export type SpecCheckpoint = (typeof SPEC_CHECKPOINTS)[number];
+export type SpecCheckpointHook = (checkpoint: SpecCheckpoint) => void;
+
+/** Test seam: abort the current call without any cleanup, as a killed process would leave the store. */
+export class SimulatedCrash extends Error {
+  readonly point: string;
+
+  constructor(point: string) {
+    super(`simulated crash at ${point}`);
+    this.name = "SimulatedCrash";
+    this.point = point;
+  }
+}
+
 export interface RunSpecOptions {
   stateDir: string;
   cardKey: string;
@@ -90,6 +129,7 @@ export interface RunSpecOptions {
   pluginDirs: readonly string[];
   workflowName?: string | null;
   deps?: Partial<SpecHarnessDeps>;
+  checkpoint?: SpecCheckpointHook;
 }
 
 export interface RunSpecResult {
@@ -412,8 +452,21 @@ function specDispatchKey(
   card: CardRow,
   stage: "spec" | "spec-review",
   candidateId: string,
+  round: number,
+  attempt = 1,
 ): string {
-  return `${card.key}/${card.generation}/${stage}/${candidateId}/1`;
+  // Round 1 attempt 1 keeps the original `.../<attempt>` identity for replay compatibility; every later
+  // round or attempt carries both numbers, so rounds can never collide with old rows.
+  const suffix = round === 1 && attempt === 1 ? "1" : `${round}.${attempt}`;
+  return `${card.key}/${card.generation}/${stage}/${candidateId}/${suffix}`;
+}
+
+export function latestRound(view: CardView | null): number {
+  if (view === null) return 0;
+  let round = 0;
+  for (const execution of view.executions) if (execution.round > round) round = execution.round;
+  for (const selection of view.selections) if (selection.round > round) round = selection.round;
+  return round;
 }
 
 /**
@@ -460,17 +513,17 @@ interface ReviewedCandidate extends ProducedCandidate {
   gates: GateResult[];
 }
 
-function cursorOf(card: CardRow): CardCursor {
+export function cursorOf(card: CardRow): CardCursor {
   return { state: card.state, stage: card.stage };
 }
 
-function advanceCursor(cursor: CardCursor, intent: CardIntent): CardCursor {
+export function advanceCursor(cursor: CardCursor, intent: CardIntent): CardCursor {
   const result = applyIntent(intent, cursor);
   if (!result.ok) throw new EngineError("card", result.reason);
   return result.to;
 }
 
-function transitionCard(
+export function transitionCard(
   store: ReturnType<typeof openStore>,
   key: string,
   cursor: CardCursor,
@@ -478,7 +531,7 @@ function transitionCard(
   return wrapStore(() => store.transitionCard(key, cursor));
 }
 
-function wrapStore<T>(action: () => T): T {
+export function wrapStore<T>(action: () => T): T {
   try {
     return action();
   } catch (error) {
@@ -512,7 +565,13 @@ export function runSpec(options: RunSpecOptions): RunSpecResult {
     review: options.deps?.review ?? reviewBlindSpec,
   };
   try {
-    return runSpecWithStore({ dbPath, store, options, deps });
+    return runSpecWithStore({
+      dbPath,
+      store,
+      options,
+      deps,
+      checkpoint: options.checkpoint,
+    });
   } finally {
     store.close();
   }
@@ -523,8 +582,9 @@ function runSpecWithStore(input: {
   store: ReturnType<typeof openStore>;
   options: RunSpecOptions;
   deps: SpecHarnessDeps;
+  checkpoint: SpecCheckpointHook | undefined;
 }): RunSpecResult {
-  const { dbPath, store, options, deps } = input;
+  const { dbPath, store, options, deps, checkpoint } = input;
   const card = store.getCard(options.cardKey);
   if (card === null) {
     throw new EngineError("card", `card ${options.cardKey} is not on the board`);
@@ -535,16 +595,12 @@ function runSpecWithStore(input: {
   if (card.state === "stopped") {
     throw new EngineError(
       "card",
-      `card ${card.key} is stopped and cannot be started (resuming a stopped card is R2.3)`,
+      `card ${card.key} is stopped and cannot be started; use retry, restart spec or revise to resume it`,
     );
   }
   const existingView = readCardView(dbPath, card.key);
-  const existingSelection = existingView?.selections.find((selection) => selection.round === 1);
-  if (existingSelection !== undefined) {
+  if (existingView !== null && existingView.selections.length > 0) {
     const current = store.getCard(card.key) ?? card;
-    if (existingView === null) {
-      throw new EngineError("state", `card ${card.key} has a selection but cannot be read back`);
-    }
     return { card: current, view: existingView, idempotent: true };
   }
   // The blind key loads before anything else runs: a fresh card installs it race-safely,
@@ -561,7 +617,7 @@ function runSpecWithStore(input: {
   if (card.state !== "backlog" || card.columnName !== "backlog") {
     throw new EngineError(
       "card",
-      `card ${card.key} is in ${card.columnName}/${card.state} and cannot be started`,
+      `card ${card.key} is in ${card.columnName}/${card.state} and cannot be started; use retry, restart spec or revise to resume it`,
     );
   }
 
@@ -589,13 +645,56 @@ function runSpecWithStore(input: {
   }
 
   transitionCard(store, currentCard.key, startCursor);
+  const round = latestRound(existingView) + 1;
+  return executeSpecRound({
+    dbPath,
+    store,
+    card: currentCard,
+    startCursor,
+    setup,
+    blindKey,
+    round,
+    feedback: [],
+    deps,
+    checkpoint,
+  });
+}
+
+export interface ExecuteSpecRoundInput {
+  dbPath: string;
+  store: ReturnType<typeof openStore>;
+  card: CardRow;
+  startCursor: CardCursor;
+  setup: SpecSetup;
+  blindKey: Buffer;
+  round: number;
+  feedback: readonly string[];
+  deps: SpecHarnessDeps;
+  checkpoint?: SpecCheckpointHook | undefined;
+}
+
+export function executeSpecRound(input: ExecuteSpecRoundInput): RunSpecResult {
+  const {
+    dbPath,
+    store,
+    card: currentCard,
+    startCursor,
+    setup,
+    blindKey,
+    round,
+    feedback,
+    deps,
+    checkpoint,
+  } = input;
+  const call = (point: SpecCheckpoint): void => checkpoint?.(point);
+  call("round-start");
   const headSha = fakeRepositorySha(currentCard.repo, currentCard.key);
   const opaqueIds = opaqueIdsFor(
     blindKey,
     {
       cardKey: currentCard.key,
       generation: currentCard.generation,
-      round: 1,
+      round,
       rubricDigest: setup.rubricDigest,
     },
     setup.candidates.map((entry) => entry.slot),
@@ -609,20 +708,22 @@ function runSpecWithStore(input: {
   // One producer execution per candidate, sequentially. A producer that fails or comes back
   // blocked only excludes its own slot; the remaining candidates still run.
   const produced: ProducedCandidate[] = [];
+  const failedProducers: Array<{ executionId: string; reason: string }> = [];
   const producerExecutions = new Map<string, ExecutionRow>();
   try {
     for (const resolved of setup.candidates) {
       const slot = resolved.slot;
       const candidateExec = startExecution(store, {
         cardKey: currentCard.key,
-        dispatchKey: specDispatchKey(currentCard, "spec", slot),
+        dispatchKey: specDispatchKey(currentCard, "spec", slot, round),
         slot,
         candidate: resolved.personaName,
         attempt: 1,
-        round: 1,
+        round,
       });
       producerExecutions.set(slot, candidateExec);
       try {
+        call("producer-start");
         const envelope: TaskEnvelope = {
           schema_version: 1,
           execution_id: candidateExec.id,
@@ -641,7 +742,7 @@ function runSpecWithStore(input: {
           },
           profile: { name: resolved.spec.agent, sha256: resolved.digest },
           inputs: [],
-          feedback: [],
+          feedback: [...feedback],
           limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
         };
         const envelopeErrors = validateTaskEnvelope(envelope);
@@ -651,6 +752,7 @@ function runSpecWithStore(input: {
             `TaskEnvelope is invalid: ${envelopeErrors.join("; ")}`,
           );
         }
+        call("producer-before-dispatch");
         let output: FakeProducerOutput;
         try {
           output = deps.produce({
@@ -662,6 +764,7 @@ function runSpecWithStore(input: {
             skillsUsed: resolved.skillsUsed,
           });
         } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
           if (error instanceof EngineError) throw error;
           throw new EngineError("harness", messageOf(error));
         }
@@ -670,7 +773,10 @@ function runSpecWithStore(input: {
             output.result.prerequisite === null || output.result.prerequisite === undefined
               ? "no reason"
               : output.result.prerequisite;
-          finishExecution(store, candidateExec.id, "failed", `producer blocked: ${prerequisite}`);
+          failedProducers.push({
+            executionId: candidateExec.id,
+            reason: `producer blocked: ${prerequisite}`,
+          });
           continue;
         }
         const resultErrors = validateProducerResult(output.result);
@@ -686,6 +792,7 @@ function runSpecWithStore(input: {
             "ProducerResult does not belong to this spec execution",
           );
         }
+        call("producer-before-artifact");
         const artifact = wrapStore(() =>
           store.putArtifact({
             cardKey: currentCard.key,
@@ -694,8 +801,11 @@ function runSpecWithStore(input: {
             data: new TextEncoder().encode(output.artifact),
           }),
         );
+        call("producer-artifact");
         const producerPayload = {
           kind: "producer",
+          round,
+          feedback: [...feedback],
           artifact: {
             id: artifact.id,
             kind: artifact.kind,
@@ -717,6 +827,7 @@ function runSpecWithStore(input: {
           tokens: output.tokens,
           latency_seconds: output.latencySeconds,
         };
+        call("producer-before-receipt");
         wrapStore(() =>
           store.putReceipt({
             executionId: candidateExec.id,
@@ -725,6 +836,8 @@ function runSpecWithStore(input: {
             payload: producerPayload,
           }),
         );
+        call("producer-receipt");
+        call("producer-before-accept");
         finishExecution(store, candidateExec.id, "accepted", "succeeded");
         produced.push({
           candidate: resolved,
@@ -736,22 +849,34 @@ function runSpecWithStore(input: {
           tokens: output.tokens,
           latencySeconds: output.latencySeconds,
         });
+        call("producer-accepted");
       } catch (error) {
-        if (error instanceof EngineError && error.code === "store") throw error;
-        try {
-          finishExecution(store, candidateExec.id, "failed", messageOf(error));
-        } catch {
-          // Preserve the original failure.
+        if (error instanceof SimulatedCrash) throw error;
+        const reason = messageOf(error);
+        if (error instanceof EngineError && error.code === "store") {
+          try {
+            finishExecution(store, candidateExec.id, "failed", reason);
+          } catch {
+            // Preserve the original store failure.
+          }
+          throw error;
         }
+        failedProducers.push({ executionId: candidateExec.id, reason });
       }
     }
 
-    // No producer reached the review: the card is blocked while still in spec. There is no
-    // spec-review stage, no reviewer execution, no score and no selection; the motives live
-    // in the failed producer executions.
+    // No producer reached the review: finish every failed producer execution and block the card in one
+    // transaction, still at stage spec. There is no reviewer execution, no score and no selection.
     if (produced.length === 0) {
-      const blocked = applyIntent({ kind: "finish-stage", outcome: "blocked" }, startCursor);
-      if (blocked.ok) transitionCard(store, currentCard.key, blocked.to);
+      const blocked = advanceCursor(startCursor, { kind: "finish-stage", outcome: "blocked" });
+      wrapStore(() =>
+        store.transaction(() => {
+          for (const failed of failedProducers) {
+            store.finishExecution(failed.executionId, "failed", failed.reason);
+          }
+          store.transitionCard(currentCard.key, blocked);
+        }),
+      );
       const view = readCardView(dbPath, currentCard.key);
       const finalCard = store.getCard(currentCard.key);
       if (view === null || finalCard === null) {
@@ -760,26 +885,39 @@ function runSpecWithStore(input: {
       return { card: finalCard, view, idempotent: false };
     }
 
+    if (failedProducers.length > 0) {
+      wrapStore(() =>
+        store.transaction(() => {
+          for (const failed of failedProducers) {
+            store.finishExecution(failed.executionId, "failed", failed.reason);
+          }
+        }),
+      );
+    }
+
     const reviewCursor = advanceCursor(startCursor, {
       kind: "enter-stage",
       stage: "spec-review",
     });
     transitionCard(store, currentCard.key, reviewCursor);
+    call("reviewer-stage");
 
     // Reviews run in opaque order (sorted by candidateId, not by slot), one reviewer execution
     // per eligible candidate. A review that fails only excludes its own slot.
     const reviewOrder = sortReviewOrder(produced);
     const reviewed: ReviewedCandidate[] = [];
     for (const item of reviewOrder) {
+      call("reviewer-before-start");
       const reviewerExec = startExecution(store, {
         cardKey: currentCard.key,
-        dispatchKey: specDispatchKey(currentCard, "spec-review", item.opaqueId),
+        dispatchKey: specDispatchKey(currentCard, "spec-review", item.opaqueId, round),
         slot: "reviewer",
         candidate: item.opaqueId,
         attempt: 1,
-        round: 1,
+        round,
       });
       try {
+        call("reviewer-start");
         // The digest used to validate the reviewer's score is read back from the persisted
         // producer receipt, never recomputed.
         const rubricDigest = storedRubricDigest(dbPath, item.exec.id);
@@ -798,7 +936,7 @@ function runSpecWithStore(input: {
           repository: { base_sha: headSha, expected_head_sha: headSha },
           profile: { name: setup.reviewer.spec.agent, sha256: setup.reviewer.digest },
           inputs: [{ kind: "spec", id: item.artifact.id, sha256: item.artifact.sha256 }],
-          feedback: [],
+          feedback: [...feedback],
           limits: { deadline_seconds: setup.config.runtime.standardTimeoutSeconds },
         };
         const reviewerEnvelopeErrors = validateTaskEnvelope(reviewerEnvelope);
@@ -819,13 +957,16 @@ function runSpecWithStore(input: {
           rubricSha256: rubricDigest,
           envelope: reviewerEnvelope,
         });
+        call("before-review");
         let rawScore: unknown;
         try {
           rawScore = deps.review(blind);
         } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
           if (error instanceof EngineError) throw error;
           throw new EngineError("score", messageOf(error));
         }
+        call("after-review");
         const expected: ScoreExpectation = {
           expectedCandidate: item.opaqueId,
           expectedExecutionId: reviewerEnvelope.execution_id,
@@ -843,6 +984,8 @@ function runSpecWithStore(input: {
         const gates = runGates(setup.rubric, { text: item.artifactText, contractValid: true });
         const reviewerPayload = {
           kind: "reviewer",
+          round,
+          feedback: [...feedback],
           blind: {
             candidate_id: item.opaqueId,
             artifact_sha256: item.artifact.sha256,
@@ -865,6 +1008,7 @@ function runSpecWithStore(input: {
           skills_used: setup.reviewer.skillsUsed,
           harness: setup.reviewer.spec.harness,
         };
+        call("reviewer-before-receipt");
         wrapStore(() =>
           store.putReceipt({
             executionId: reviewerExec.id,
@@ -873,6 +1017,7 @@ function runSpecWithStore(input: {
             payload: reviewerPayload,
           }),
         );
+        call("reviewer-receipt");
         if (score.status === "scored") {
           for (const category of setup.rubric.categories) {
             const categoryScore = score.categories[category.id];
@@ -888,8 +1033,12 @@ function runSpecWithStore(input: {
               }),
             );
           }
+          call("reviewer-scores");
+          call("reviewer-before-accept");
           finishExecution(store, reviewerExec.id, "accepted", "reviewed");
         } else {
+          call("reviewer-scores");
+          call("reviewer-before-accept");
           finishExecution(
             store,
             reviewerExec.id,
@@ -898,14 +1047,16 @@ function runSpecWithStore(input: {
           );
         }
         reviewed.push({ ...item, reviewerExec, score, reviewFailed: null, gates });
+        call("reviewer-accepted");
       } catch (error) {
-        if (error instanceof EngineError && error.code === "store") throw error;
+        if (error instanceof SimulatedCrash) throw error;
         const reason = messageOf(error);
         try {
           finishExecution(store, reviewerExec.id, "failed", reason);
         } catch {
           // Preserve the original failure.
         }
+        if (error instanceof EngineError && error.code === "store") throw error;
         reviewed.push({ ...item, reviewerExec, score: null, reviewFailed: reason, gates: [] });
       }
     }
@@ -953,10 +1104,11 @@ function runSpecWithStore(input: {
         : (reviewedBySlot.get(decision.winner)?.artifact ?? reviewed[0]?.artifact);
     const selection: Pick<SelectionRow, "cardKey" | "round" | "winnerExecution" | "reason"> = {
       cardKey: currentCard.key,
-      round: 1,
+      round,
       winnerExecution,
       reason: decisionReason(decision, slots),
     };
+    call("before-selection");
     wrapStore(() =>
       store.recordSelection({
         ...selection,
@@ -971,11 +1123,17 @@ function runSpecWithStore(input: {
         },
       }),
     );
-    const finalCursor = advanceCursor(reviewCursor, {
-      kind: "finish-stage",
-      outcome: decision.winner === null ? "blocked" : "done",
-    });
+    call("after-selection");
+    const finalIntent: CardIntent =
+      decision.winner === null
+        ? { kind: "finish-stage", outcome: "blocked" }
+        : setup.workflow.handoff === "manual"
+          ? { kind: "await-approval" }
+          : { kind: "finish-stage", outcome: "done" };
+    const finalCursor = advanceCursor(reviewCursor, finalIntent);
+    call("before-transition");
     transitionCard(store, currentCard.key, finalCursor);
+    call("after-transition");
 
     const view = readCardView(dbPath, currentCard.key);
     const finalCard = store.getCard(currentCard.key);
@@ -984,6 +1142,7 @@ function runSpecWithStore(input: {
     }
     return { card: finalCard, view, idempotent: false };
   } catch (error) {
+    if (error instanceof SimulatedCrash) throw error;
     try {
       const current = store.getCard(currentCard.key);
       if (current !== null && current.state === "running") {
@@ -991,7 +1150,18 @@ function runSpecWithStore(input: {
           { kind: "finish-stage", outcome: "blocked" },
           cursorOf(current),
         );
-        if (finished.ok) transitionCard(store, currentCard.key, finished.to);
+        if (finished.ok) {
+          wrapStore(() =>
+            store.transaction(() => {
+              const view = store.cardView(currentCard.key);
+              const running = view?.executions.filter((entry) => entry.status === "running") ?? [];
+              for (const execution of running) {
+                store.finishExecution(execution.id, "failed", `run failed: ${messageOf(error)}`);
+              }
+              store.transitionCard(currentCard.key, finished.to);
+            }),
+          );
+        }
       }
     } catch {
       // Preserve the original failure.

@@ -1187,7 +1187,7 @@ categories:
     }
   });
 
-  test("startSpec refuses non-backlog cards and names R2.3 when stopped", () => {
+  test("startSpec refuses non-backlog cards and points stopped/blocked cards to commands", () => {
     const state = tempState();
     try {
       addCard({ stateDir: state.dir, key: "C-START-STOP", repo: "acme/web", title: "Stopped" });
@@ -1203,7 +1203,7 @@ categories:
       expect(stoppedError.code).toBe("card");
       expect(stoppedError.message).toContain("stopped");
       expect(stoppedError.message).toContain("cannot be started");
-      expect(stoppedError.message).toContain("R2.3");
+      expect(stoppedError.message).toContain("retry, restart spec or revise");
       const stoppedView = readCardView(stateDbPath(state.dir), "C-START-STOP");
       expect(stoppedView?.card.columnName).toBe("blocked");
       expect(stoppedView?.card.state).toBe("stopped");
@@ -1426,7 +1426,7 @@ categories:
       }
     });
 
-    test("fast runs a single candidate to a persisted decision", () => {
+    test("fast runs a single candidate to a manual-handoff decision", () => {
       const state = tempState();
       try {
         addCard({
@@ -1443,11 +1443,13 @@ categories:
           pluginDirs: [PLUGINS],
           workflowName: "fast",
         });
-        expect(result.card.columnName).toBe("done");
+        expect(result.card.columnName).toBe("review");
+        expect(result.card.state).toBe("awaiting-approval");
         expect(result.card.stage).toBe("spec-review");
         expect(result.view.executions.map((entry) => entry.slot).sort()).toEqual(["A", "reviewer"]);
         expect(result.view.selections).toHaveLength(1);
         expect(result.view.selections[0]?.reason).toContain("winner A");
+        expect(result.view.selections[0]?.winnerExecution).not.toBeNull();
         expect(result.view.artifacts).toHaveLength(1);
       } finally {
         state.cleanup();

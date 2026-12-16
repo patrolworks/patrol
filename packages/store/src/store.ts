@@ -22,6 +22,7 @@ import {
   EXECUTION_ORDER,
   groupByColumn,
   RECEIPT_ORDER,
+  REQUEST_ORDER,
   type ReceiptView,
   receiptOf,
   SCORE_ORDER,
@@ -30,11 +31,13 @@ import {
   type CardRecord as ViewCardRecord,
   type ExecutionRecord as ViewExecutionRecord,
   type ReceiptRecord as ViewReceiptRecord,
+  type RequestRecord as ViewRequestRecord,
   type ScoreRecord as ViewScoreRecord,
   type SelectionRecord as ViewSelectionRecord,
   artifactOf as viewArtifactOf,
   cardOf as viewCardOf,
   executionOf as viewExecutionOf,
+  requestOf as viewRequestOf,
   scoreOf as viewScoreOf,
   selectionOf as viewSelectionOf,
 } from "./views.ts";
@@ -535,6 +538,11 @@ export class Store {
         .query(`select * from selections where card_key = ? ${SELECTION_ORDER}`)
         .all(key) as ViewSelectionRecord[]
     ).map(viewSelectionOf);
+    const requests = (
+      this.database
+        .query(`select * from requests where card_key = ? ${REQUEST_ORDER}`)
+        .all(key) as ViewRequestRecord[]
+    ).map(viewRequestOf);
     return {
       card: viewCardOf(cardRecord),
       executions,
@@ -542,6 +550,7 @@ export class Store {
       receipts,
       scores,
       selections,
+      requests,
     };
   }
 
@@ -599,6 +608,17 @@ export class Store {
         "update requests set handled_at = ?, outcome = ? where id = ? and claimed_at is not null",
       )
       .run(this.clock(), outcome, id);
+  }
+
+  /** Claimed rows without a handled outcome; a crashed consumer left them behind. */
+  unhandledClaimedRequests(kind: string): RequestRow[] {
+    this.assertOpen();
+    const records = this.database
+      .query(
+        "select * from requests where kind = ? and claimed_at is not null and handled_at is null order by id",
+      )
+      .all(kind) as RequestRecord[];
+    return records.map(requestOf);
   }
 
   openRequestCount(kind: string): number {
