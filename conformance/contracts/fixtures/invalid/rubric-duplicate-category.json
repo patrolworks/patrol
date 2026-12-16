@@ -1,0 +1,20 @@
+{
+  "schema": "patrol.rubric.v1",
+  "stage": "Spec",
+  "threshold": 70,
+  "gates": ["contract_valid"],
+  "categories": [
+    {
+      "id": "fidelity",
+      "weight": 3,
+      "floor": 2,
+      "question": "Does the spec solve what the issue asks without inventing needs?"
+    },
+    {
+      "id": "fidelity",
+      "weight": 1,
+      "floor": 1,
+      "question": "Is every requirement unambiguous and testable?"
+    }
+  ]
+}

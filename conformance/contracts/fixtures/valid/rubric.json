@@ -1,0 +1,23 @@
+{
+  "schema": "patrol.rubric.v1",
+  "stage": "Build",
+  "threshold": 70,
+  "tie_margin": 0,
+  "max_bytes": 300000,
+  "required_sections": [],
+  "gates": ["contract_valid", "patch_applies", "required_checks_pass"],
+  "categories": [
+    {
+      "id": "correctness",
+      "weight": 4,
+      "floor": 2,
+      "question": "Does the change do what the plan asks without breaking existing behaviour?"
+    },
+    {
+      "id": "tests",
+      "weight": 3,
+      "floor": 2,
+      "question": "Do the tests prove the new behaviour and fail without it?"
+    }
+  ]
+}

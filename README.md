@@ -10,7 +10,7 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 
 | Crate | Path | Role in this foundation |
 | --- | --- | --- |
-| `patrol-contracts` | `crates/patrol-contracts` | Versioned contract placeholder (domain schemas arrive in later cards) |
+| `patrol-contracts` | `crates/patrol-contracts` | Versioned contract placeholder plus the neutral golden conformance corpus harness (`conformance/`) |
 | `patrol-kernel` | `crates/patrol-kernel` | Pure `#![no_std]` + `extern crate alloc` kernel with no I/O dependencies |
 | `patrol-store` | `crates/patrol-store` | Storage skeleton (SQLite backend arrives in its own card) |
 | `patrol-engine` | `crates/patrol-engine` | Orchestration skeleton; config/plugin modules stay internal until a second consumer |
@@ -34,6 +34,15 @@ bash scripts/ci/check-machine-paths.sh
 ```
 
 `Cargo.lock` is versioned. GitHub Actions uses public actions and crates only; it makes no paid model calls.
+
+## Conformance corpus
+
+`conformance/` contains the neutral core golden corpus extracted from the frozen TypeScript reference before the
+port: contract schemas/fixtures, kernel decision vectors, canonical JSON/SHA-256 digest vectors and JSONL event/parse
+vectors, with per-file hashes, provenance and proof results recorded in `conformance/manifest.json`. The Rust harness
+in `crates/patrol-contracts/tests/conformance.rs` verifies manifest coverage, hashes, provenance, category coverage,
+JSONL framing and canonical digests offline as part of `cargo test --workspace --locked`. See
+`conformance/README.md` for layout and the reproducible reference proof command.
 
 ## CI
 

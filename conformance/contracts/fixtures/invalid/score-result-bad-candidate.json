@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "execution_id": "ex-2",
+  "stage": "build-review",
+  "summary": "Reviewed candidate B against the build rubric.",
+  "observed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "inputs": [
+    {
+      "kind": "patch",
+      "id": "patch-1",
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+  ],
+  "outputs": [],
+  "prerequisite": null,
+  "skills_used": [],
+  "status": "scored",
+  "candidate": "candidate/with/slash",
+  "rubric_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "categories": {
+    "correctness": {
+      "score": 3,
+      "evidence": "The kernel stays pure and the tests cover the transitions."
+    },
+    "tests": {
+      "score": 2,
+      "evidence": "The retry path has no assertion for the limit."
+    }
+  },
+  "findings": [
+    {
+      "severity": "major",
+      "category": "tests",
+      "summary": "Add an assertion for the exhausted retry limit.",
+      "location": "test/kernel/foundation-rounds.test.ts:42"
+    }
+  ]
+}

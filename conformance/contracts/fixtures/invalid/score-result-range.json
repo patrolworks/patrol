@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "execution_id": "ex-2",
+  "stage": "build-review",
+  "summary": "Out of range score.",
+  "observed_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "inputs": [],
+  "outputs": [],
+  "prerequisite": null,
+  "skills_used": [],
+  "status": "scored",
+  "candidate": "A",
+  "rubric_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "categories": {
+    "correctness": { "score": 5, "evidence": "Above the scale." }
+  },
+  "findings": []
+}
