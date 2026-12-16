@@ -100,7 +100,7 @@ describe("receipts, scores and decisions", () => {
     const fixture = tempStore();
     try {
       fixture.store.setQuota("claude", 5_000, "weekly");
-      expect(fixture.store.quotaFor("claude")).toEqual({
+      expect(fixture.store.quotaFor("claude")).toMatchObject({
         harness: "claude",
         expiresAt: 5_000,
         reason: "weekly",

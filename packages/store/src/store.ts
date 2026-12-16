@@ -114,6 +114,29 @@ export interface ArtifactRow {
   createdAt: number;
 }
 
+export interface QuotaRow {
+  harness: string;
+  expiresAt: number;
+  reason: string;
+  seenAt: number;
+}
+
+interface QuotaRecord {
+  harness: string;
+  expires_at: number;
+  reason: string;
+  seen_at: number;
+}
+
+export interface ProblemRowForCard {
+  cardKey: string | null;
+  executionId: string | null;
+  kind: string;
+  signature: string;
+  summary: string;
+  happenedAt: number;
+}
+
 export interface OutboxRow {
   id: number;
   operationKey: string;
@@ -261,6 +284,15 @@ function artifactOf(record: ArtifactRecord): ArtifactRow {
     size: record.size,
     data: record.data,
     createdAt: record.created_at,
+  };
+}
+
+function quotaRowOf(record: QuotaRecord): QuotaRow {
+  return {
+    harness: record.harness,
+    expiresAt: record.expires_at,
+    reason: record.reason,
+    seenAt: record.seen_at,
   };
 }
 
@@ -858,24 +890,37 @@ export class Store {
       .run(this.clock(), operationKey);
   }
 
+  /**
+   * Record a hold. It is monotonic: the new expiry only ever moves later, so a second failure cannot shorten a
+   * hold someone else already recorded; the reason and `seen_at` always come from this write.
+   */
   setQuota(harness: string, expiresAt: number, reason: string): void {
     this.assertOpen();
     this.database
       .query(
         `insert into quotas (harness, expires_at, reason, seen_at) values (?, ?, ?, ?)
-         on conflict (harness) do update set expires_at = excluded.expires_at, reason = excluded.reason, seen_at = excluded.seen_at`,
+         on conflict (harness) do update set
+           expires_at = max(quotas.expires_at, excluded.expires_at),
+           reason = excluded.reason,
+           seen_at = excluded.seen_at`,
       )
       .run(harness, expiresAt, reason, this.clock());
   }
 
-  quotaFor(harness: string): { harness: string; expiresAt: number; reason: string } | null {
+  quotaFor(harness: string): QuotaRow | null {
     this.assertOpen();
     const row = this.database
-      .query("select harness, expires_at, reason from quotas where harness = ?")
-      .get(harness) as { harness: string; expires_at: number; reason: string } | null;
-    return row === null
-      ? null
-      : { harness: row.harness, expiresAt: row.expires_at, reason: row.reason };
+      .query("select harness, expires_at, reason, seen_at from quotas where harness = ?")
+      .get(harness) as QuotaRecord | null;
+    return row === null ? null : quotaRowOf(row);
+  }
+
+  listQuotas(): QuotaRow[] {
+    this.assertOpen();
+    const records = this.database
+      .query("select harness, expires_at, reason, seen_at from quotas order by harness")
+      .all() as QuotaRecord[];
+    return records.map(quotaRowOf);
   }
 
   recordProblem(input: {
@@ -898,6 +943,66 @@ export class Store {
         input.summary,
         this.clock(),
       );
+  }
+
+  /**
+   * Record a problem at most once per identity. With an execution the identity is `(execution, kind, signature)`,
+   * so a replay adds nothing and two different slots stay distinct; without one (a card-level skip) the identity is
+   * `(card, kind, summary)`, where the caller puts the canonical generation/round/slot in the summary.
+   */
+  recordProblemOnce(input: {
+    kind: string;
+    signature: string;
+    summary: string;
+    cardKey?: string | null;
+    executionId?: string | null;
+  }): boolean {
+    this.assertOpen();
+    const cardKey = input.cardKey ?? null;
+    const executionId = input.executionId ?? null;
+    const existing =
+      executionId !== null
+        ? this.database
+            .query(
+              "select id from problems where execution_id = ? and kind = ? and signature = ? limit 1",
+            )
+            .get(executionId, input.kind, input.signature)
+        : this.database
+            .query(
+              "select id from problems where card_key = ? and kind = ? and summary = ? and execution_id is null limit 1",
+            )
+            .get(cardKey, input.kind, input.summary);
+    if (existing !== null) return false;
+    this.database
+      .query(
+        "insert into problems (card_key, execution_id, kind, signature, summary, happened_at) values (?, ?, ?, ?, ?, ?)",
+      )
+      .run(cardKey, executionId, input.kind, input.signature, input.summary, this.clock());
+    return true;
+  }
+
+  problemsForCard(cardKey: string): ProblemRowForCard[] {
+    this.assertOpen();
+    const records = this.database
+      .query(
+        "select card_key, execution_id, kind, signature, summary, happened_at from problems where card_key = ? order by happened_at, id",
+      )
+      .all(cardKey) as {
+      card_key: string | null;
+      execution_id: string | null;
+      kind: string;
+      signature: string;
+      summary: string;
+      happened_at: number;
+    }[];
+    return records.map((record) => ({
+      cardKey: record.card_key,
+      executionId: record.execution_id,
+      kind: record.kind,
+      signature: record.signature,
+      summary: record.summary,
+      happenedAt: record.happened_at,
+    }));
   }
 
   problemCount(signature: string): number {

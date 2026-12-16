@@ -7,7 +7,15 @@ export {
   readSnapshot,
   schemaVersionOf,
 } from "./snapshot.ts";
-export type { ArtifactRow, OpenOptions, OutboxRow, RequestRow, SelectionRow } from "./store.ts";
+export type {
+  ArtifactRow,
+  OpenOptions,
+  OutboxRow,
+  ProblemRowForCard,
+  QuotaRow,
+  RequestRow,
+  SelectionRow,
+} from "./store.ts";
 export {
   CARD_COLUMNS,
   type CardColumn,

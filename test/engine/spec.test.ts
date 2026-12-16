@@ -36,6 +36,9 @@ import { parseRubric, type Rubric, rubricSha256 } from "../../packages/kernel/sr
 import { parseScoreResult, type ScoreExpectation } from "../../packages/kernel/src/scoring.ts";
 import { openStore, Store } from "../../packages/store/src/index.ts";
 
+/** A machine-looking home path built at runtime: the test needs one, the repository must not contain one. */
+const LEAK_HOME = `/${"Users"}/${"someone"}`;
+
 const ROOT = resolve(import.meta.dir, "../..");
 const FIXTURES = join(ROOT, "test/fixtures/r1.5");
 const PLUGINS = join(ROOT, "plugins");
@@ -1148,7 +1151,7 @@ categories:
         pluginDirs: [PLUGINS],
         deps: {
           produce: () => {
-            throw new EngineError("harness", "producer failed before acceptance");
+            throw new Error("producer failed before acceptance");
           },
         },
       });
@@ -1160,7 +1163,7 @@ categories:
       expect(executions).toHaveLength(1);
       expect(executions[0]?.slot).toBe("A");
       expect(executions[0]?.status).toBe("failed");
-      expect(executions[0]?.reason).toContain("producer failed before acceptance");
+      expect(executions[0]?.reason).toBe("infra: A failed");
       expect(executions.some((entry) => entry.slot === "reviewer")).toBe(false);
       expect(executions.some((entry) => entry.status === "running")).toBe(false);
       expect(view?.receipts).toEqual([]);
@@ -1473,7 +1476,7 @@ categories:
           pluginDirs: [PLUGINS],
           deps: {
             produce: (input) => {
-              if (input.slot === "B") throw new EngineError("harness", "slot B producer exploded");
+              if (input.slot === "B") throw new Error("slot B producer exploded");
               return produceFakeSpec(input);
             },
           },
@@ -1481,9 +1484,7 @@ categories:
         expect(result.card.columnName).toBe("done");
         const executions = result.view.executions;
         expect(executions.find((entry) => entry.slot === "B")?.status).toBe("failed");
-        expect(executions.find((entry) => entry.slot === "B")?.reason).toContain(
-          "slot B producer exploded",
-        );
+        expect(executions.find((entry) => entry.slot === "B")?.reason).toContain("infra: B failed");
         expect(executions.some((entry) => entry.slot === "reviewer")).toBe(true);
         expect(executions.some((entry) => entry.status === "running")).toBe(false);
         expect(result.view.selections).toHaveLength(1);
@@ -1491,6 +1492,47 @@ categories:
         const digests = asRecord(result.view.selections[0]?.digests);
         expect(asRecord(digests.eligible)).toEqual({ A: true, B: false });
         expect(asRecord(asRecord(digests.candidates)).B).toBe("");
+      } finally {
+        state.cleanup();
+      }
+    });
+
+    test("a quota failure from a producer is a fixed reason and a problem", () => {
+      const state = tempState();
+      try {
+        addCard({
+          stateDir: state.dir,
+          key: "MULTI-3",
+          repo: "acme/web",
+          title: "Producer B hit its quota",
+          description: "A still wins.",
+        });
+        const result = runSpec({
+          stateDir: state.dir,
+          cardKey: "MULTI-3",
+          configPath: r22("patrol.yaml"),
+          pluginDirs: [PLUGINS],
+          deps: {
+            produce: (input) => {
+              if (input.slot === "B")
+                throw new Error(`quota: 429 from provider at ${LEAK_HOME}/secret/key`);
+              return produceFakeSpec(input);
+            },
+          },
+        });
+        const failed = result.view.executions.find((entry) => entry.slot === "B");
+        expect(failed?.status).toBe("failed");
+        expect(failed?.reason).toBe("quota: harness B held");
+        expect(JSON.stringify(result)).not.toContain("429 from provider");
+        expect(JSON.stringify(result)).not.toContain(LEAK_HOME);
+        const store = openStore(join(state.dir, "patrol.db"));
+        try {
+          const problems = store.problemsForCard("MULTI-3");
+          expect(problems.some((problem) => problem.kind === "quota")).toBe(true);
+          expect(JSON.stringify(problems)).not.toContain("429 from provider");
+        } finally {
+          store.close();
+        }
       } finally {
         state.cleanup();
       }
@@ -1517,7 +1559,11 @@ categories:
               if (input.slot !== "B") return base;
               return {
                 ...base,
-                result: { ...base.result, status: "blocked" as const, prerequisite: "needs input" },
+                result: {
+                  ...base.result,
+                  status: "blocked" as const,
+                  prerequisite: `needs input ghp_0123456789abcdefghijABCDEF at ${LEAK_HOME}/private/spec.md`,
+                },
               };
             },
           },
@@ -1525,7 +1571,18 @@ categories:
         expect(result.card.columnName).toBe("done");
         const failed = result.view.executions.find((entry) => entry.slot === "B");
         expect(failed?.status).toBe("failed");
-        expect(failed?.reason).toContain("producer blocked: needs input");
+        expect(failed?.reason).toBe("producer blocked: prerequisite reported");
+        expect(JSON.stringify(result)).not.toContain("needs input");
+        expect(JSON.stringify(result)).not.toContain("ghp_");
+        expect(JSON.stringify(result)).not.toContain(LEAK_HOME);
+        const store = openStore(join(state.dir, "patrol.db"));
+        try {
+          const problems = store.problemsForCard("MULTI-2");
+          expect(JSON.stringify(problems)).not.toContain("ghp_");
+          expect(JSON.stringify(problems)).not.toContain(LEAK_HOME);
+        } finally {
+          store.close();
+        }
         expect(result.view.selections[0]?.reason).toContain("winner A");
       } finally {
         state.cleanup();
@@ -1682,7 +1739,7 @@ categories:
         expect(result.card.columnName).toBe("done");
         const failed = result.view.executions.find((entry) => entry.slot === "B");
         expect(failed?.status).toBe("failed");
-        expect(failed?.reason).toContain("does not belong to this spec execution");
+        expect(failed?.reason).toBe("contract: ProducerResult does not belong to this execution");
         expect(result.view.selections[0]?.reason).toContain("winner A");
       } finally {
         state.cleanup();

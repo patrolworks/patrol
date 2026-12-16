@@ -83,7 +83,12 @@ export function classify(reason: string): ProblemKind {
   ) {
     return "contract";
   }
+  if (reason.startsWith("contract")) return "contract";
   if (reason.startsWith("checkout")) return "checkout";
+  // A blocked step is a decision the workflow waits on, never infrastructure that failed.
+  if (reason.startsWith("producer blocked") || /\bblocked\b/.test(reason.toLowerCase())) {
+    return "blocked";
+  }
   if (reason.toLowerCase().includes("no eligible") || reason.toLowerCase().includes("ineligible"))
     return "ineligible";
   if (reason.toLowerCase().includes("ci ")) return "ci";

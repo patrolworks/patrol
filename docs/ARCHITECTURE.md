@@ -135,6 +135,24 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   only from the artifact digest and the category id, never from the candidate id, so the same artifact earns the
   same score under any opaque label (the identity echo and cited evidence may still name the opaque id). No spawn
   or network is used in this slice.
+- Reading and failure records have their own rules. `Store.setQuota` is monotonic: the expiry only moves later, so
+  a second failure never shortens a hold someone recorded, while the reason and `seen_at` come from the newest write;
+  `quotaFor` returns `{harness, expiresAt, reason, seenAt}` and `listQuotas` is ordered by harness, with a hold
+  active only while `expiresAt > now`. `Store.recordProblemOnce` deduplicates by identity: with an execution the key
+  is `(execution, kind, signature)`, without one it is `(card, kind, summary)` where the caller writes a canonical
+  summary carrying generation, round and slot, so two skips in the same round are distinct rows, another round is
+  another row and a replay adds nothing; `problemsForCard` returns the raw rows in insertion order. The engine
+  classifies a dependency failure by its **origin**, never by its text: a `quota: ` exception is `quota`, any other
+  dependency exception is `infra`, and a validation failure is `contract`; the message written to the store is a
+  fixed template (`quota: harness <h> held`, `infra: <role> failed`, `contract: <validation>`,
+  `producer blocked: prerequisite reported`), so a provider message, a secret or a path never reaches
+  `execution.reason`, `quota.reason`, `problem.summary`, the selection feedback or the CLI. A producer `blocked`
+  result is validated before it is treated as blocked, its prerequisite is deliberately **not persisted or
+  displayed** (it is free text from an untrusted turn; exposing it safely is deferred), and it creates no receipt or
+  artifact. Fields the contract already validated keep their content: a reviewer `blocked` keeps
+  `review blocked: <prerequisite>` in the selection and the raw/normalised score in the reviewer receipt. A failure
+  finishes the execution `failed` and records its problem in one transaction, and `runSpec` accepts an injected
+  `now` so tests pin the clock.
 - `packages/engine`: the vertical runner. It opens the store at `<state>/patrol.db`, loads strict config, plugins
   and the rubric YAML, validates the rubric once through the kernel `parseRubric` path, resolves the one to three
   candidate/reviewer personas, runs the fake Spec candidates sequentially, stores the immutable spec artifacts and
