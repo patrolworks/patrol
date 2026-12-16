@@ -142,8 +142,8 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   is `(execution, kind, signature)`, without one it is `(card, kind, summary)` where the caller writes a canonical
   summary carrying generation, round and slot, so two skips in the same round are distinct rows, another round is
   another row and a replay adds nothing; `problemsForCard` returns the raw rows in insertion order. The engine
-  classifies a dependency failure by its **origin**, never by its text: an exception whose message starts with `quota:` is `quota`, any other
-  dependency exception is `infra`, and a validation failure is `contract`; the message written to the store is a
+  classifies a dependency failure by its **origin**, never by its text: an exception whose message starts with
+  `quota:` is `quota`, any other dependency exception is `infra`, and a validation failure is `contract`; the message written to the store is a
   fixed template (`quota: harness <h> held`, `infra: <role> failed`, `contract: <validation>`,
   `producer blocked: prerequisite reported`), so a provider message, a secret or a path never reaches
   `execution.reason`, `quota.reason`, `problem.summary`, the selection feedback or the CLI. A producer `blocked`
