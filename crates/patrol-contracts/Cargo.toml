@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.150", features = ["preserve_order"] }
-
-[dev-dependencies]
 hex = "=0.4.3"
+patrol-kernel = { path = "../patrol-kernel" }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.150", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "=0.10.9"
+yaml-rust2 = { version = "=0.13.2", default-features = false }

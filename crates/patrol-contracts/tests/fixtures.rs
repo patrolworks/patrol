@@ -1,9 +1,8 @@
-//! Wire/schema fixture decisions for the four versioned contracts.
+//! Wire/schema and contract-semantic fixture decisions for the four versioned contracts.
 //!
-//! This card decides 30 of the 32 fixtures: 7 valid and 23 invalid. Exactly two invalid fixtures
-//! stay deferred to the kernel/rubric card: rubric-duplicate-category (semantic rubric rule) and
-//! score-result-blocking-location (score/rubric context). The decision table is intentionally
-//! fixed here: adding/removing a deferred fixture or accepting a decided invalid fixture fails.
+//! R1.3.3 closes all 32 fixtures (7 valid + 25 invalid): the contract layer responds with its
+//! schema + semantic messages, while the kernel strict parser also rejects the rubric/score
+//! semantic cases with its own messages (see kernel_responds_to_former_deferred_fixtures).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,12 +17,7 @@ use serde_json::{json, Value};
 const SCHEMA_COUNT: usize = 4;
 const VALID_COUNT: usize = 7;
 const INVALID_COUNT: usize = 25;
-const DECIDED_COUNT: usize = 30;
-
-const DEFERRED: &[&str] = &[
-    "rubric-duplicate-category.json",
-    "score-result-blocking-location.json",
-];
+const DECIDED_COUNT: usize = 32;
 
 const EXPECTED_INVALID: &[(&str, &str)] = &[
     (
@@ -38,6 +32,10 @@ const EXPECTED_INVALID: &[(&str, &str)] = &[
         "producer-result-review-stage.json",
         "stage: must be one of \"spec\", \"plan\", \"build\"",
     ),
+    (
+        "rubric-duplicate-category.json",
+        "categories: category ids must be unique",
+    ),
     ("rubric-anchors.json", "categories[0].anchors: unknown key"),
     (
         "rubric-single-category.json",
@@ -45,6 +43,10 @@ const EXPECTED_INVALID: &[(&str, &str)] = &[
     ),
     ("rubric-unknown-key.json", "unexpected: unknown key"),
     ("score-result-adjusted.json", "adjusted: unknown key"),
+    (
+        "score-result-blocking-location.json",
+        "findings[0].location: a blocking finding needs a location",
+    ),
     (
         "score-result-bad-candidate.json",
         "candidate: must match ^[A-Za-z0-9_-]{1,64}$",
@@ -226,15 +228,7 @@ fn valid_fixtures_are_accepted() {
 }
 
 #[test]
-fn invalid_fixtures_are_decided_or_explicitly_deferred() {
-    assert_eq!(
-        DEFERRED,
-        &[
-            "rubric-duplicate-category.json",
-            "score-result-blocking-location.json"
-        ],
-        "the deferred list must stay exactly the two rubric-context fixtures"
-    );
+fn invalid_fixtures_are_all_decided_by_the_contract_layer() {
     let invalid = json_files(&fixture_dir("invalid"));
     assert_eq!(invalid.len(), INVALID_COUNT);
 
@@ -246,25 +240,16 @@ fn invalid_fixtures_are_decided_or_explicitly_deferred() {
     );
     assert_eq!(
         expected.len(),
-        INVALID_COUNT - DEFERRED.len(),
-        "expected invalid table must cover all decided invalid fixtures (23)"
+        INVALID_COUNT,
+        "expected invalid table must cover all 25 invalid fixtures"
     );
 
     let mut decided_invalid = 0usize;
-    let mut deferred_seen = 0usize;
     for name in &invalid {
         let value = load_fixture("invalid", name);
         let errors = validate_fixture(name, &value);
-        if DEFERRED.contains(&name.as_str()) {
-            deferred_seen += 1;
-            assert!(
-                errors.is_empty(),
-                "deferred fixture {name} is expected to pass wire validation in this card, got {errors:?}"
-            );
-            continue;
-        }
         let identifier = expected.get(name.as_str()).unwrap_or_else(|| {
-            panic!("invalid fixture {name} is neither deferred nor in the expected reason table")
+            panic!("invalid fixture {name} is missing from the expected reason table")
         });
         assert!(
             errors.iter().any(|error| error.contains(identifier)),
@@ -272,19 +257,135 @@ fn invalid_fixtures_are_decided_or_explicitly_deferred() {
         );
         decided_invalid += 1;
     }
-    assert_eq!(deferred_seen, DEFERRED.len());
-    assert_eq!(decided_invalid, expected.len());
+    assert_eq!(decided_invalid, INVALID_COUNT);
     assert_eq!(
         VALID_COUNT + decided_invalid,
         DECIDED_COUNT,
-        "this card must decide 30 of the 32 fixtures"
+        "this card must decide all 32 fixtures"
     );
-    for deferred in DEFERRED {
-        assert!(
-            invalid.iter().any(|name| name == deferred),
-            "deferred fixture missing: {deferred}"
-        );
-    }
+    assert_eq!(
+        json_files(&fixture_dir("valid")).len() + invalid.len(),
+        DECIDED_COUNT
+    );
+}
+
+#[test]
+fn kernel_responds_to_former_deferred_fixtures_with_kernel_messages() {
+    let rubric_fixture = load_fixture("invalid", "rubric-duplicate-category.json");
+    let kernel_value = patrol_contracts::json_to_value(&rubric_fixture);
+    let error = patrol_kernel::parse_rubric(&kernel_value)
+        .expect_err("kernel must reject duplicate rubric categories");
+    assert_eq!(error.code(), "rubric");
+    assert_eq!(error.message(), "rubric.categories: duplicate id fidelity");
+
+    let score_fixture = load_fixture("invalid", "score-result-blocking-location.json");
+    let rubric = patrol_kernel::Rubric {
+        schema: "patrol.rubric.v1".to_string(),
+        stage: patrol_kernel::Phase::Build,
+        categories: vec![patrol_kernel::RubricCategory {
+            id: "correctness".to_string(),
+            weight: 4,
+            floor: 2,
+            question: "Does the change do what the plan asks without breaking existing behaviour?"
+                .to_string(),
+        }],
+        gates: vec!["contract_valid".to_string()],
+        threshold: patrol_kernel::Number::Integer(70),
+        tie_margin: patrol_kernel::Number::Integer(0),
+        required_sections: Vec::new(),
+        max_bytes: None,
+    };
+    let score_value = patrol_contracts::json_to_value(&score_fixture);
+    let expected = patrol_contracts::json_to_value(&json!({
+        "expectedCandidate": "A",
+        "expectedExecutionId": "ex-2",
+        "expectedStage": "build-review",
+        "expectedInputs": [],
+        "expectedHeadSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }));
+    let digest = "c".repeat(64);
+    let error = patrol_kernel::parse_score_result(&rubric, &digest, &score_value, &expected)
+        .expect_err("kernel must reject blocking finding without location");
+    assert_eq!(error.code(), "score");
+    assert_eq!(
+        error.message(),
+        "score.findings[0]: a blocking finding needs a location"
+    );
+}
+
+#[test]
+fn contract_semantic_rules_without_fixtures() {
+    let valid_rubric = json!({
+        "schema": "patrol.rubric.v1",
+        "stage": "Spec",
+        "threshold": 70,
+        "gates": ["contract_valid", "required_sections"],
+        "required_sections": ["Goal"],
+        "categories": [
+            {
+                "id": "clarity",
+                "weight": 3,
+                "floor": 2,
+                "question": "Is every requirement checkable by a test?"
+            },
+            {
+                "id": "scope",
+                "weight": 1,
+                "floor": 1,
+                "question": "Is the scope the smallest that solves the issue?"
+            }
+        ]
+    });
+    assert!(validate_rubric(&valid_rubric).is_empty());
+
+    let mut duplicate_gates = valid_rubric.clone();
+    duplicate_gates["gates"] = json!(["contract_valid", "required_sections", "required_sections"]);
+    let errors = validate_rubric(&duplicate_gates);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error == "gates: items must be unique"),
+        "{errors:?}"
+    );
+
+    let mut duplicate_sections = valid_rubric.clone();
+    duplicate_sections["required_sections"] = json!(["Goal", "Goal"]);
+    let errors = validate_rubric(&duplicate_sections);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error == "required_sections: items must be unique"),
+        "{errors:?}"
+    );
+
+    let mut duplicate_category = valid_rubric.clone();
+    duplicate_category["categories"][1]["id"] = json!("clarity");
+    let errors = validate_rubric(&duplicate_category);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error == "categories: category ids must be unique"),
+        "{errors:?}"
+    );
+
+    let valid_score = load_fixture("valid", "score-result.json");
+    assert!(validate_score_result(&valid_score).is_empty());
+    let mut unknown_finding_category = valid_score.clone();
+    unknown_finding_category["findings"] = json!([
+        {
+            "severity": "minor",
+            "category": "ghost",
+            "summary": "unknown category",
+            "location": "spec.md:1"
+        }
+    ]);
+    let errors = validate_score_result(&unknown_finding_category);
+    assert!(
+        errors
+            .iter()
+            .any(|error| { error == "findings[0].category: unknown category \"ghost\"" }),
+        "{errors:?}"
+    );
 }
 
 #[test]
