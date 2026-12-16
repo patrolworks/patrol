@@ -1,0 +1,16 @@
+schema: patrol.rubric.v1
+stage: Spec
+categories:
+  - id: clarity
+    weight: 3
+    floor: 2
+    question: Is every requirement checkable by a test?
+  - id: scope
+    weight: 1
+    floor: 1
+    question: Is the scope the smallest that solves the issue?
+gates: [required_sections, requirement_ids, max_size]
+threshold: 70
+tie_margin: 0
+required_sections: [Goal, Requirements, Acceptance]
+max_bytes: 4096

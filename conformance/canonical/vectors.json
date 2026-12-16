@@ -1,0 +1,475 @@
+[
+  {
+    "id": "canonical/base-rubric",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70,
+      "tie_margin": 5,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Acceptance"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":5,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "1227427eaf171829cb41cbc41e2e554b38d9fe4f183ebee3285b03d6d004b724"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "test/kernel/decision-rubrics.test.ts",
+      "detail": "the canonical digest is stable, normalized and treats omitted defaults as explicit"
+    }
+  },
+  {
+    "id": "canonical/category-order-independent",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        },
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70,
+      "tie_margin": 5,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Acceptance"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":5,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "1227427eaf171829cb41cbc41e2e554b38d9fe4f183ebee3285b03d6d004b724"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "test/kernel/decision-rubrics.test.ts",
+      "detail": "the digest does not depend on the order the categories are written in"
+    }
+  },
+  {
+    "id": "canonical/sections-case-space-order-normalized",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70,
+      "tie_margin": 5,
+      "required_sections": [
+        "  acceptance  ",
+        "GOAL",
+        "requirements"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":5,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "1227427eaf171829cb41cbc41e2e554b38d9fe4f183ebee3285b03d6d004b724"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "test/kernel/decision-rubrics.test.ts",
+      "detail": "sections are lowercased, trimmed and sorted in the canonical object"
+    }
+  },
+  {
+    "id": "canonical/omitted-defaults",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":0,\"required_sections\":[],\"max_bytes\":null}",
+      "digest": "308325a79e9ee452621994796ca5de8eaf3ccb37ac8b3b0dad2a1e151968f4de"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "test/kernel/decision-rubrics.test.ts",
+      "detail": "omitting a default produces the same normalized digest"
+    }
+  },
+  {
+    "id": "canonical/explicit-defaults",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70,
+      "tie_margin": 0,
+      "required_sections": [],
+      "max_bytes": null
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":0,\"required_sections\":[],\"max_bytes\":null}",
+      "digest": "308325a79e9ee452621994796ca5de8eaf3ccb37ac8b3b0dad2a1e151968f4de"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "test/kernel/decision-rubrics.test.ts",
+      "detail": "writing the default explicitly produces the same normalized digest"
+    }
+  },
+  {
+    "id": "canonical/gates-sorted",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "max_size",
+        "required_sections",
+        "requirement_ids"
+      ],
+      "threshold": 70,
+      "tie_margin": 5,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Acceptance"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":5,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "1227427eaf171829cb41cbc41e2e554b38d9fe4f183ebee3285b03d6d004b724"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "canonical digest over normalized rubric object (gates sorted)"
+    }
+  },
+  {
+    "id": "canonical/unicode-question-trimmed",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "  Café — is every requirement checkable by a test?  "
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70,
+      "tie_margin": 5,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Acceptance"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Café — is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":5,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "6ed4f9913ce2cb19e3304a7feb9502a07c880e40d76f0de809025d64cacdfe0e"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "question trimmed, unicode preserved in canonical JSON and digest"
+    }
+  },
+  {
+    "id": "canonical/r2.0a1-spec-yaml",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "threshold": 70,
+      "tie_margin": 0,
+      "max_bytes": 200000,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Out of scope",
+        "Acceptance"
+      ],
+      "gates": [
+        "contract_valid",
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "categories": [
+        {
+          "id": "fidelity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Does the spec solve what the issue (and its telemetry, when given) asks, without inventing needs?"
+        },
+        {
+          "id": "completeness",
+          "weight": 2,
+          "floor": 2,
+          "question": "Are behaviour, edge cases and constraints covered well enough to plan without guessing?"
+        },
+        {
+          "id": "testability",
+          "weight": 2,
+          "floor": 2,
+          "question": "Can every requirement be checked by a concrete acceptance test?"
+        },
+        {
+          "id": "clarity",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is it unambiguous and short, with one meaning per requirement?"
+        },
+        {
+          "id": "scope",
+          "weight": 2,
+          "floor": 2,
+          "question": "Is the scope the smallest that solves the issue, with what is out of scope written down?"
+        }
+      ]
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":1,\"floor\":1,\"question\":\"Is it unambiguous and short, with one meaning per requirement?\"},{\"id\":\"completeness\",\"weight\":2,\"floor\":2,\"question\":\"Are behaviour, edge cases and constraints covered well enough to plan without guessing?\"},{\"id\":\"fidelity\",\"weight\":3,\"floor\":2,\"question\":\"Does the spec solve what the issue (and its telemetry, when given) asks, without inventing needs?\"},{\"id\":\"scope\",\"weight\":2,\"floor\":2,\"question\":\"Is the scope the smallest that solves the issue, with what is out of scope written down?\"},{\"id\":\"testability\",\"weight\":2,\"floor\":2,\"question\":\"Can every requirement be checked by a concrete acceptance test?\"}],\"gates\":[\"contract_valid\",\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":0,\"required_sections\":[\"acceptance\",\"goal\",\"out of scope\",\"requirements\"],\"max_bytes\":200000}",
+      "digest": "9df97f6185188972ef110befc890284b44867668e2cd94791cb4d214d535c49e"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "test/fixtures/r2.0a1/rubrics/spec.yaml",
+      "detail": "rubric digest from archived YAML fixture"
+    }
+  },
+  {
+    "id": "canonical/r2.0a1-plan-yaml",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Plan",
+      "threshold": 70,
+      "tie_margin": 0,
+      "max_bytes": 300000,
+      "gates": [
+        "contract_valid",
+        "requirements_covered",
+        "tasks_have_tests",
+        "max_size"
+      ],
+      "categories": [
+        {
+          "id": "coverage",
+          "weight": 3,
+          "floor": 3,
+          "question": "Does the plan implement every requirement of the spec and nothing else?"
+        },
+        {
+          "id": "sequencing",
+          "weight": 2,
+          "floor": 2,
+          "question": "Are the tasks small, ordered by dependency, each leaving the code working?"
+        },
+        {
+          "id": "test_strategy",
+          "weight": 2,
+          "floor": 2,
+          "question": "Does each task say which test proves it, and would that test fail without the change?"
+        },
+        {
+          "id": "risk",
+          "weight": 1,
+          "floor": 1,
+          "question": "Are the risky parts named, with a way to detect and undo a mistake?"
+        },
+        {
+          "id": "fit",
+          "weight": 2,
+          "floor": 2,
+          "question": "Does it follow the repository's existing structure, tools and conventions?"
+        }
+      ]
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Plan\",\"categories\":[{\"id\":\"coverage\",\"weight\":3,\"floor\":3,\"question\":\"Does the plan implement every requirement of the spec and nothing else?\"},{\"id\":\"fit\",\"weight\":2,\"floor\":2,\"question\":\"Does it follow the repository's existing structure, tools and conventions?\"},{\"id\":\"risk\",\"weight\":1,\"floor\":1,\"question\":\"Are the risky parts named, with a way to detect and undo a mistake?\"},{\"id\":\"sequencing\",\"weight\":2,\"floor\":2,\"question\":\"Are the tasks small, ordered by dependency, each leaving the code working?\"},{\"id\":\"test_strategy\",\"weight\":2,\"floor\":2,\"question\":\"Does each task say which test proves it, and would that test fail without the change?\"}],\"gates\":[\"contract_valid\",\"max_size\",\"requirements_covered\",\"tasks_have_tests\"],\"threshold\":70,\"tie_margin\":0,\"required_sections\":[],\"max_bytes\":300000}",
+      "digest": "0def34562ac51bb1b3ec656ec7fee128a2a4d9d9c9dc3740ebf832226d6b4afe"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "test/fixtures/r2.0a1/rubrics/plan.yaml",
+      "detail": "rubric digest from archived YAML fixture"
+    }
+  },
+  {
+    "id": "canonical/input-key-order-independent",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "max_bytes": 4096,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Acceptance"
+      ],
+      "tie_margin": 5,
+      "threshold": 70,
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "stage": "Spec",
+      "schema": "patrol.rubric.v1"
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":5,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "1227427eaf171829cb41cbc41e2e554b38d9fe4f183ebee3285b03d6d004b724"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "test/fixtures/r2.0a1/rubrics/spec.yaml",
+      "detail": "canonical object uses stable key order independent of input JSON key order"
+    }
+  }
+]

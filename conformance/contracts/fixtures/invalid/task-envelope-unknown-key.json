@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "execution_id": "ex-1",
+  "card_id": "card-1",
+  "generation": 1,
+  "stage": "build",
+  "attempt": 1,
+  "candidate": "A",
+  "issue": {
+    "number": 1,
+    "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "repository": {
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expected_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "profile": {
+    "name": "patrol-developer:developer",
+    "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "inputs": [],
+  "feedback": [],
+  "limits": {
+    "deadline_seconds": 3600
+  },
+  "extra": true
+}
