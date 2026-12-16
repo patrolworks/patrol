@@ -15,6 +15,60 @@ fn read(relative: &str) -> String {
     })
 }
 
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && active == '"' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '#' => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn ci_policy_violations(workflow: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (index, raw) in workflow.lines().enumerate() {
+        let code = strip_yaml_comment(raw).trim();
+        if code.is_empty() {
+            continue;
+        }
+        let compact: String = code
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("continue-on-error") {
+            violations.push(format!(
+                "line {}: continue-on-error is forbidden in ci.yml",
+                index + 1
+            ));
+        }
+        if let Some(value) = compact.trim_start_matches('-').strip_prefix("if:") {
+            let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
+            if matches!(value, "false" | "${{false}}" | "${{!true}}") {
+                violations.push(format!(
+                    "line {}: disabled step condition is forbidden in ci.yml",
+                    index + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
 fn has_exact_run(workflow: &str, command: &str) -> bool {
     let expected = format!("run: {command}");
     workflow.lines().any(|line| line.trim() == expected)
@@ -230,6 +284,34 @@ fn ci_workflow_enforces_the_quality_matrix_and_scanners() {
             "CI workflow must contain the exact line: {required}"
         );
     }
+}
+
+#[test]
+fn ci_policy_rejects_disabled_or_soft_steps() {
+    let workflow = read(".github/workflows/ci.yml");
+    let violations = ci_policy_violations(&workflow);
+    assert!(
+        violations.is_empty(),
+        "ci.yml must not disable steps or use continue-on-error: {violations:?}"
+    );
+
+    for (synthetic, expected) in [
+        ("      - if: false\n", "disabled step condition"),
+        ("      - if: ${{ false }}\n", "disabled step condition"),
+        ("        continue-on-error: true\n", "continue-on-error"),
+        ("        continue-on-error: false\n", "continue-on-error"),
+        ("      - if: false # sneaky\n", "disabled step condition"),
+    ] {
+        let violations = ci_policy_violations(synthetic);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains(expected)),
+            "synthetic CI line must be refused ({expected}): {synthetic:?}"
+        );
+    }
+    assert!(ci_policy_violations("      - if: always()\n").is_empty());
+    assert!(ci_policy_violations("      # if: false\n").is_empty());
 }
 
 #[test]

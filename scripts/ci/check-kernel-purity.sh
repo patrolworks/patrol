@@ -17,6 +17,10 @@ fail() {
 [ -f "$LIB_RS" ] || fail "missing $LIB_RS"
 [ -f "$MANIFEST" ] || fail "missing $MANIFEST"
 
+if [ -n "$(find "$KERNEL_DIR" -type f -name 'build.rs' -print -quit)" ]; then
+    fail "build.rs is not allowed in $KERNEL_DIR"
+fi
+
 # Remove Rust line comments, nested block comments and string literals while preserving line structure.
 strip_rust_comments() {
     awk '
@@ -169,6 +173,26 @@ while IFS= read -r file; do
     fi
     if printf '%s\n' "$code" | grep -En '(^|[^[:alnum:]_])(use[[:space:]]+std|extern[[:space:]]+crate[[:space:]]+std|std::|::std::|println!|eprintln!|dbg!|print!|eprint!)' >/dev/null; then
         fail "std/I/O reference found in $file"
+    fi
+    if printf '%s\n' "$code" | grep -En '(^|[^[:alnum:]_])r#std([^[:alnum:]_]|$)' >/dev/null; then
+        fail "raw std identifier r#std found in $file"
+    fi
+    if printf '%s\n' "$code" | grep -En '(^|[^[:alnum:]_])use[[:space:]]+(::)?(r#)?std([^[:alnum:]_]|$)' >/dev/null; then
+        fail "std use import found in $file"
+    fi
+    if ! printf '%s\n' "$code" | awk '
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line ~ /(^|[^[:alnum:]_])extern[[:space:]]+crate([^[:alnum:]_]|$)/ && line != "extern crate alloc;") {
+                print "kernel purity: disallowed extern crate in source: " line > "/dev/stderr"
+                bad = 1
+            }
+        }
+        END { exit bad ? 1 : 0 }
+    '; then
+        fail "only extern crate alloc; is allowed in kernel sources: $file"
     fi
 done <<< "$source_files"
 
