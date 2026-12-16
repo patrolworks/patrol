@@ -18,9 +18,17 @@ pub use canonical::{
 };
 pub use convert::{json_to_value, parse_json_value, value_to_json};
 pub use domain::{
-    artifact_facts_from_value, candidate_evidence_from_value, decision_to_value,
-    gate_result_from_value, gate_result_to_value, problem_group_to_value, problem_row_from_value,
-    score_from_value, ConversionError,
+    artifact_facts_from_value, build_execution_from_value, build_quota_hold_from_value,
+    build_quota_hold_to_value, build_quota_view_to_value, candidate_evidence_from_value,
+    card_cursor_from_value, card_cursor_to_value, card_intent_from_value,
+    card_intent_result_to_value, card_intent_to_value, command_from_value, command_to_value,
+    comment_from_value, count_map_from_value, cursor_from_value, cursor_to_value,
+    decision_to_value, gate_result_from_value, gate_result_to_value, outcome_from_value,
+    outcome_to_value, pending_from_value, pending_to_value, phase_name, problem_group_to_value,
+    problem_row_from_value, round_execution_from_value, round_execution_to_value,
+    round_view_from_value, round_view_to_value, rules_from_value, rules_to_value, score_from_value,
+    slot_result_from_value, slot_result_to_value, workflow_decision_to_value,
+    workflow_spec_from_value, workflow_spec_to_value, ConversionError,
 };
 pub use events::{parse_events_jsonl, EventCodecError, EventRecord, EVENT_TYPES};
 pub use wire::{
