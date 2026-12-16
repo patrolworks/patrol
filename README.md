@@ -37,8 +37,7 @@ bash scripts/ci/check-machine-paths.sh
 ## CI
 
 `.github/workflows/ci.yml` runs the same format, clippy (`-D warnings`), test, build, kernel purity, machine-path and
-gitleaks checks on `ubuntu-latest` and `macos-15-intel` (`macos-latest` currently maps to capacity-constrained arm64
-runners; the Intel image keeps macOS coverage stable). Gitleaks is installed as a pinned, checksum-verified CLI, runs a
+gitleaks checks on `ubuntu-latest` and `macos-latest`. Gitleaks is installed as a pinned, checksum-verified CLI, runs a
 synthetic self-test, and scans the checked-out repository. The CLI version is smoke-tested in CI as well.
 
 ## Kernel purity

@@ -57,7 +57,7 @@ fn workspace_manifest_and_lockfile_cover_the_initial_crates() {
 fn ci_workflow_enforces_the_quality_matrix_and_scanners() {
     let workflow = read(".github/workflows/ci.yml");
     for required in [
-        "os: [ubuntu-latest, macos-15-intel]",
+        "os: [ubuntu-latest, macos-latest]",
         "cargo fmt --all -- --check",
         "cargo clippy --workspace --all-targets -- -D warnings",
         "cargo test --workspace --locked",
