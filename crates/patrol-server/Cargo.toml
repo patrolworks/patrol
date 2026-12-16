@@ -1,0 +1,15 @@
+[package]
+name = "patrol-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "patrol_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "patrol-server"
+path = "src/main.rs"
+
+[dependencies]

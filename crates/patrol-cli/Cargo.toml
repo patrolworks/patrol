@@ -1,0 +1,11 @@
+[package]
+name = "patrol-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "patrol"
+path = "src/main.rs"
+
+[dependencies]
