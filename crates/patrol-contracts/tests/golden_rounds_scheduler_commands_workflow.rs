@@ -298,7 +298,6 @@ fn execute_rounds_vector(vector: &Value) -> Value {
 }
 
 fn execute_scheduler_vector(vector: &Value) -> Value {
-    let id = id_of(vector);
     let input = input_of(vector);
     let object = input.as_object().expect("scheduler input object");
     let pending = object
@@ -323,7 +322,6 @@ fn execute_scheduler_vector(vector: &Value) -> Value {
         .map(|_| string_list(object, "blocked"))
         .unwrap_or_default();
     let planned = plan_dispatch(&pending, &running, &limits, max_active, active, &blocked);
-    let _ = id;
     Value::Array(planned.iter().map(pending_to_value).collect())
 }
 

@@ -213,6 +213,10 @@ pub struct CardCursor {
 }
 
 /// Runtime validation of a persisted cursor (`state` plus nullable `stage`) before construction.
+///
+/// The strict accept/refuse result matches the reference; error messages quote the offending value
+/// with Rust debug formatting, which matches `JSON.stringify` for ordinary identifiers but may
+/// differ for control/invisible characters (for example `\u{1}` vs `\u0001`).
 pub fn validate_card_cursor(state: &str, stage: Option<&str>) -> Option<String> {
     if !is_card_state(state) {
         return Some(format!("invalid card state {state:?}"));

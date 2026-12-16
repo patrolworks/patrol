@@ -336,6 +336,9 @@ pub fn score_from_value(
     .map_err(|error| ConversionError::new(error.message().to_string()))
 }
 
+/// Read an integer wire field strictly: JSON integer tokens are accepted, while float tokens such as
+/// `1.0` are rejected even when numerically integral (the schema layer is responsible for JS-style
+/// integral-number normalization where needed).
 fn required_i64(
     object: &Map<String, Value>,
     field: &str,

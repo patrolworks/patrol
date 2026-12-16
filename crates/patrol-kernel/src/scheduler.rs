@@ -2,7 +2,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 use crate::value::js_utf16_cmp;
 
@@ -62,6 +61,5 @@ pub fn plan_dispatch(
         }
         out.push(item);
     }
-    let _ = Ordering::Equal;
     out
 }
