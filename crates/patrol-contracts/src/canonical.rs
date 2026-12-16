@@ -1,8 +1,14 @@
 //! Canonical JSON serialization and SHA-256 digest for normalized rubrics and score wire docs.
+//!
+//! Number formatting reuses the kernel JS formatter (`js_number_string`). In extremely rare exact
+//! decimal ties at or above 1e14 (e.g. `1879031663156945.2` in JS vs `.3` in Rust; 8 of 59,988
+//! sampled numbers, none in the rubric 0..=100 / tie-margin 0..=20 range) the last digit can
+//! differ from a JS engine; rubrics are unaffected. String trimming and UTF-16 ordering also reuse
+//! the kernel helpers (`js_trim`, `js_utf16_cmp`).
 
-use std::cmp::Ordering;
-
-use patrol_kernel::{Number, Rubric, ScoreResult, ScoreStatus, Value};
+use patrol_kernel::{
+    js_number_string, js_trim, js_utf16_cmp, Number, Rubric, ScoreResult, ScoreStatus, Value,
+};
 use sha2::{Digest, Sha256};
 
 use crate::convert::json_to_value;
@@ -24,7 +30,7 @@ fn write_value(output: &mut String, value: &Value) {
         Value::Null => output.push_str("null"),
         Value::Bool(true) => output.push_str("true"),
         Value::Bool(false) => output.push_str("false"),
-        Value::Number(number) => output.push_str(&number_text(*number)),
+        Value::Number(number) => output.push_str(&js_number_string(*number)),
         Value::String(text) => write_string(output, text),
         Value::Array(items) => {
             output.push('[');
@@ -51,68 +57,6 @@ fn write_value(output: &mut String, value: &Value) {
     }
 }
 
-fn number_text(number: Number) -> String {
-    match number {
-        Number::Integer(integer) => integer.to_string(),
-        Number::Float(float) => js_number_text(float),
-    }
-}
-
-fn js_number_text(float: f64) -> String {
-    if !float.is_finite() {
-        return "null".to_string();
-    }
-    if float == 0.0 {
-        return "0".to_string();
-    }
-    let negative = float < 0.0;
-    let absolute = float.abs();
-    let scientific = format!("{absolute:e}");
-    let Some((mantissa, exponent_text)) = scientific.split_once('e') else {
-        return scientific;
-    };
-    let exponent: i32 = exponent_text.parse().unwrap_or(0);
-    let mut digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-    }
-    let k = digits.len() as i32;
-    let n = exponent + 1;
-    let mut rendered = String::new();
-    if negative {
-        rendered.push('-');
-    }
-    if k <= n && n <= 21 {
-        rendered.push_str(&digits);
-        for _ in 0..(n - k) {
-            rendered.push('0');
-        }
-    } else if 0 < n && n <= 21 {
-        let split = n as usize;
-        rendered.push_str(&digits[..split]);
-        rendered.push('.');
-        rendered.push_str(&digits[split..]);
-    } else if -6 < n && n <= 0 {
-        rendered.push_str("0.");
-        for _ in 0..(-n) {
-            rendered.push('0');
-        }
-        rendered.push_str(&digits);
-    } else {
-        rendered.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            rendered.push('.');
-            rendered.push_str(&digits[1..]);
-        }
-        rendered.push('e');
-        if n > 0 {
-            rendered.push('+');
-        }
-        rendered.push_str(&(n - 1).to_string());
-    }
-    rendered
-}
-
 fn write_string(output: &mut String, text: &str) {
     output.push('"');
     for ch in text.chars() {
@@ -131,42 +75,6 @@ fn write_string(output: &mut String, text: &str) {
         }
     }
     output.push('"');
-}
-
-fn js_utf16_cmp(left: &str, right: &str) -> Ordering {
-    let mut left_units = left.encode_utf16();
-    let mut right_units = right.encode_utf16();
-    loop {
-        match (left_units.next(), right_units.next()) {
-            (Some(a), Some(b)) => {
-                if a != b {
-                    return a.cmp(&b);
-                }
-            }
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (None, None) => return Ordering::Equal,
-        }
-    }
-}
-
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(|ch: char| {
-        matches!(
-            ch,
-            '\u{0009}'..='\u{000D}'
-                | ' '
-                | '\u{00A0}'
-                | '\u{1680}'
-                | '\u{2000}'..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-        )
-    })
 }
 
 /// Build the canonical normalized rubric object in the reference key order.

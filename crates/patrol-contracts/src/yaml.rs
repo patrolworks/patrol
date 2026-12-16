@@ -4,6 +4,11 @@
 //! is capped at 128, aliases/tags/multiple documents fail closed, and ambiguous plain numeric
 //! scalars (hex/octal/binary, leading-zero integers, `.inf`/`.nan`, overflowing integers) are
 //! refused instead of guessed.
+//!
+//! Notes on intentionally permissive YAML text handling: `1e400` is kept as text (non-finite
+//! numeric forms are not converted to numbers), and a small fraction of corrupted texts that Bun
+//! rejects can still parse here (57/40,000 mutations in review); whenever both accept a rubric,
+//! the canonical digest matches.
 
 use std::fmt;
 

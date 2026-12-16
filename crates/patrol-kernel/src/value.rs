@@ -134,7 +134,7 @@ impl Value {
     }
 }
 
-pub(crate) fn js_number_string(number: Number) -> String {
+pub fn js_number_string(number: Number) -> String {
     match number {
         Number::Integer(integer) => alloc::format!("{integer}"),
         Number::Float(float) => js_float_string(float),
@@ -197,7 +197,26 @@ fn js_float_string(float: f64) -> String {
 }
 
 /// ECMAScript `String.prototype.trim` whitespace set (includes U+FEFF, excludes U+0085).
-pub(crate) fn is_js_trim_whitespace(ch: char) -> bool {
+/// Cut text to at most `max_units` UTF-16 code units; when the boundary falls inside a
+/// surrogate pair, cut before the pair (Rust `String` cannot hold a lone surrogate).
+pub fn slice_utf16_prefix(text: &str, max_units: usize) -> String {
+    let mut units = 0usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            break;
+        }
+        out.push(ch);
+        units += width;
+        if units == max_units {
+            break;
+        }
+    }
+    out
+}
+
+pub fn is_js_whitespace(ch: char) -> bool {
     matches!(
         ch,
         '\u{0009}'..='\u{000D}'
@@ -214,15 +233,15 @@ pub(crate) fn is_js_trim_whitespace(ch: char) -> bool {
     )
 }
 
-pub(crate) fn js_trim(text: &str) -> &str {
-    text.trim_matches(is_js_trim_whitespace)
+pub fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_js_whitespace)
 }
 
 pub(crate) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-pub(crate) fn js_utf16_cmp(left: &str, right: &str) -> Ordering {
+pub fn js_utf16_cmp(left: &str, right: &str) -> Ordering {
     let mut left_units = left.encode_utf16();
     let mut right_units = right.encode_utf16();
     loop {

@@ -7,6 +7,7 @@
 
 mod canonical;
 mod convert;
+mod domain;
 mod events;
 mod wire;
 mod yaml;
@@ -16,6 +17,11 @@ pub use canonical::{
     rubric_from_yaml, rubric_sha256, score_wire_value, sha256_hex,
 };
 pub use convert::{json_to_value, parse_json_value, value_to_json};
+pub use domain::{
+    artifact_facts_from_value, candidate_evidence_from_value, decision_to_value,
+    gate_result_from_value, gate_result_to_value, problem_group_to_value, problem_row_from_value,
+    score_from_value, ConversionError,
+};
 pub use events::{parse_events_jsonl, EventCodecError, EventRecord, EVENT_TYPES};
 pub use wire::{
     validate_producer_result, validate_rubric, validate_score_result, validate_task_envelope,

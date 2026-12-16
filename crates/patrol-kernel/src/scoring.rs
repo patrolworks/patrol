@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use crate::rubric::{category_by_id, total_weight, Rubric, RubricError};
 use crate::stage::{ReviewStage, Stage};
 use crate::value::{
-    is_candidate, is_filename, is_git_sha, is_js_trim_whitespace, is_sha256_hex, js_trim,
-    js_utf16_cmp, utf16_len, Value,
+    is_candidate, is_filename, is_git_sha, is_js_whitespace, is_sha256_hex, js_trim, js_utf16_cmp,
+    utf16_len, Value,
 };
 
 /// Score error (`code = "score"`).
@@ -350,7 +350,7 @@ fn is_location(text: &str) -> bool {
         return false;
     }
     let path = parts[0];
-    if path.is_empty() || path.chars().any(is_js_trim_whitespace) {
+    if path.is_empty() || path.chars().any(is_js_whitespace) {
         return false;
     }
     for part in &parts[1..] {

@@ -137,6 +137,38 @@ fn yaml_duplicate_keys_are_rejected_not_last_wins() {
 }
 
 #[test]
+fn shared_js_helpers_are_reused_without_duplicates() {
+    use patrol_kernel::{js_number_string, js_trim, js_utf16_cmp, Number, Value as KernelValue};
+    let number = KernelValue::Number(Number::Float(1e-7));
+    assert_eq!(
+        patrol_contracts::canonical_json(&number),
+        js_number_string(Number::Float(1e-7))
+    );
+    assert_eq!(js_number_string(Number::Float(1e6)), "1000000");
+    assert_eq!(js_number_string(Number::Float(1e21)), "1e+21");
+    assert_eq!(js_trim("\u{FEFF} x \u{0085}"), "x \u{0085}");
+    assert_eq!(js_trim("\u{0085}x"), "\u{0085}x");
+    assert!(js_utf16_cmp("😀", "～") == std::cmp::Ordering::Less);
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for relative in ["src/canonical.rs", "src/wire.rs"] {
+        let text = fs::read_to_string(root.join(relative)).expect("contracts source");
+        for duplicate in [
+            "fn js_trim(",
+            "fn js_utf16_cmp(",
+            "fn js_number_text(",
+            "fn number_text(",
+            "fn is_js_regex_whitespace(",
+        ] {
+            assert!(
+                !text.contains(duplicate),
+                "{relative} must reuse kernel JS helpers, found duplicate {duplicate}"
+            );
+        }
+    }
+}
+
+#[test]
 fn yaml_deep_nesting_is_rejected_without_abort() {
     for depth in [1000usize, 30_000usize] {
         let deep = format!("{}1\n", "- ".repeat(depth));

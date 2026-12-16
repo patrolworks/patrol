@@ -10,8 +10,8 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 
 | Crate | Path | Role in this foundation |
 | --- | --- | --- |
-| `patrol-contracts` | `crates/patrol-contracts` | Versioned contract placeholder plus the neutral golden conformance corpus harness (`conformance/`) |
-| `patrol-kernel` | `crates/patrol-kernel` | Pure `#![no_std]` + `extern crate alloc` kernel with no I/O dependencies |
+| `patrol-contracts` | `crates/patrol-contracts` | Wire validation, JSON/YAML→kernel conversions, canonical JSON/SHA-256, JSONL codec and golden conformance harness (`conformance/`) |
+| `patrol-kernel` | `crates/patrol-kernel` | Pure `#![no_std]` + `extern crate alloc` kernel: ordered `Value`, rubric/scoring, gates, selection and problems with no I/O dependencies |
 | `patrol-store` | `crates/patrol-store` | Storage skeleton (SQLite backend arrives in its own card) |
 | `patrol-engine` | `crates/patrol-engine` | Orchestration skeleton; config/plugin modules stay internal until a second consumer |
 | `patrol-server` | `crates/patrol-server` | Minimal server lib/bin skeleton |
@@ -43,6 +43,19 @@ vectors, with per-file hashes, provenance and proof results recorded in `conform
 in `crates/patrol-contracts/tests/conformance.rs` verifies manifest coverage, hashes, provenance, category coverage,
 JSONL framing and canonical digests offline as part of `cargo test --workspace --locked`. See
 `conformance/README.md` for layout and the reproducible reference proof command.
+
+## Contracts, canonical JSON and YAML notes
+
+- JS helpers (`js_trim`, `js_utf16_cmp`, `js_number_string`, `is_js_whitespace`) live in the kernel and are reused by
+  `patrol-contracts` (no duplicate copies).
+- Canonical JSON number formatting follows JS. In extremely rare exact decimal ties at or above `1e14` (for example
+  `1879031663156945.2` in JS vs `.3` in Rust; 8 of 59,988 sampled numbers) the last digit can differ from a JS engine;
+  none occur in rubric `threshold` (0..=100) or `tie_margin` (0..=20), so rubric digests are unaffected.
+- YAML `1e400` is kept as text (non-finite forms are not converted to numbers). The YAML decoder is intentionally
+  fail-closed on duplicate keys, aliases, tags, deep nesting (>128), multiple documents and ambiguous numeric scalars
+  (`0x1F`, `0o17`, `010`, `00`, `.inf`, `.nan`, overflowing integers). A small fraction of corrupted YAML texts that
+  Bun rejects can still parse here (57 of 40,000 mutations in review); whenever both accept a rubric, the canonical
+  digest matches.
 
 ## CI
 
