@@ -56,11 +56,15 @@ fn ci_policy_violations(workflow: &str) -> Vec<String> {
                 index + 1
             ));
         }
-        if let Some(value) = compact.trim_start_matches('-').strip_prefix("if:") {
-            let value = value.trim_matches(|ch| ch == '"' || ch == '\'');
-            if matches!(value, "false" | "${{false}}" | "${{!true}}") {
+        let key_candidate = compact.trim_start_matches('-');
+        let unquoted = key_candidate
+            .strip_prefix("\"if\"")
+            .or_else(|| key_candidate.strip_prefix("'if'"))
+            .or_else(|| key_candidate.strip_prefix("if"));
+        if let Some(rest) = unquoted {
+            if rest.trim_start().starts_with(':') {
                 violations.push(format!(
-                    "line {}: disabled step condition is forbidden in ci.yml",
+                    "line {}: any if condition is forbidden in ci.yml",
                     index + 1
                 ));
             }
@@ -296,11 +300,16 @@ fn ci_policy_rejects_disabled_or_soft_steps() {
     );
 
     for (synthetic, expected) in [
-        ("      - if: false\n", "disabled step condition"),
-        ("      - if: ${{ false }}\n", "disabled step condition"),
+        ("      - if: false\n", "any if condition"),
+        ("      - \"if\": false\n", "any if condition"),
+        ("      - 'if': 0\n", "any if condition"),
+        ("        if: ${{ 1 == 2 }}\n", "any if condition"),
+        ("        if: ${{ false && true }}\n", "any if condition"),
+        ("        if: github.ref == 'x'\n", "any if condition"),
+        ("        if: >-\n          false\n", "any if condition"),
         ("        continue-on-error: true\n", "continue-on-error"),
         ("        continue-on-error: false\n", "continue-on-error"),
-        ("      - if: false # sneaky\n", "disabled step condition"),
+        ("      - if: false # sneaky\n", "any if condition"),
     ] {
         let violations = ci_policy_violations(synthetic);
         assert!(
@@ -310,8 +319,10 @@ fn ci_policy_rejects_disabled_or_soft_steps() {
             "synthetic CI line must be refused ({expected}): {synthetic:?}"
         );
     }
-    assert!(ci_policy_violations("      - if: always()\n").is_empty());
     assert!(ci_policy_violations("      # if: false\n").is_empty());
+    assert!(
+        ci_policy_violations("      run: |\n        if [ -z x ]; then echo y; fi\n").is_empty()
+    );
 }
 
 #[test]

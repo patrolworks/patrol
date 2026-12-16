@@ -76,20 +76,104 @@ pub fn validate_producer_result(value: &Value) -> Vec<String> {
     errors
 }
 
-/// Validate a `Rubric` wire document against its schema.
-///
-/// Rubric normalization and semantic duplicate-category validation belong to the kernel/rubric
-/// card; this layer intentionally checks only the wire shape.
+/// Validate a `Rubric` wire document against its schema and contract semantic uniqueness rules.
 pub fn validate_rubric(value: &Value) -> Vec<String> {
-    validate_with_schema(&schema_value(SchemaName::Rubric), value)
+    let mut errors = validate_with_schema(&schema_value(SchemaName::Rubric), value);
+    if !errors.is_empty() {
+        return errors;
+    }
+    let Some(object) = value.as_object() else {
+        return errors;
+    };
+    if let Some(categories) = object.get("categories").and_then(Value::as_array) {
+        let mut ids: Vec<&str> = Vec::new();
+        for category in categories {
+            if let Some(id) = category.get("id").and_then(Value::as_str) {
+                if ids.contains(&id) {
+                    errors.push("categories: category ids must be unique".to_string());
+                    break;
+                }
+                ids.push(id);
+            }
+        }
+    }
+    for field in ["required_sections", "gates"] {
+        if let Some(items) = object.get(field).and_then(Value::as_array) {
+            let mut seen: Vec<&str> = Vec::new();
+            let mut duplicate = false;
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    if seen.contains(&text) {
+                        duplicate = true;
+                        break;
+                    }
+                    seen.push(text);
+                }
+            }
+            if duplicate {
+                errors.push(format!("{field}: items must be unique"));
+            }
+        }
+    }
+    errors
 }
 
-/// Validate a `ScoreResult` wire document against its closed `scored`/`blocked` schema union.
-///
-/// Score semantics that require rubric/kernel context are checked by the kernel parser in a
-/// later card; this layer intentionally checks the wire shape only.
+/// Validate a `ScoreResult` wire document against its closed `scored`/`blocked` schema union and
+/// contract semantic rules (blocked prerequisite, finding category membership, blocking location).
 pub fn validate_score_result(value: &Value) -> Vec<String> {
-    validate_with_schema(&schema_value(SchemaName::ScoreResult), value)
+    let mut errors = validate_with_schema(&schema_value(SchemaName::ScoreResult), value);
+    if !errors.is_empty() {
+        return errors;
+    }
+    let Some(object) = value.as_object() else {
+        return errors;
+    };
+    let status = object.get("status").and_then(Value::as_str).unwrap_or("");
+    if status == "blocked" {
+        let prerequisite = object
+            .get("prerequisite")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if js_trim(prerequisite).is_empty() {
+            errors.push("prerequisite: blocked needs a concrete prerequisite".to_string());
+        }
+        return errors;
+    }
+    let categories = object.get("categories").and_then(Value::as_object);
+    if let Some(findings) = object.get("findings").and_then(Value::as_array) {
+        for (index, finding) in findings.iter().enumerate() {
+            let category = finding
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let known = categories
+                .map(|entries| entries.contains_key(category))
+                .unwrap_or(false);
+            if !known {
+                let quoted =
+                    serde_json::to_string(category).unwrap_or_else(|_| format!("\"{}\"", category));
+                errors.push(format!(
+                    "findings[{index}].category: unknown category {quoted}"
+                ));
+            }
+            if finding.get("severity").and_then(Value::as_str) == Some("blocking") {
+                let has_location = match finding.get("location") {
+                    Some(Value::String(location)) => !location.is_empty(),
+                    _ => false,
+                };
+                if !has_location {
+                    errors.push(format!(
+                        "findings[{index}].location: a blocking finding needs a location"
+                    ));
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_js_regex_whitespace)
 }
 
 fn producer_semantics(value: &Value, errors: &mut Vec<String>) {

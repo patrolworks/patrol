@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Event types present in the frozen core event stream.
@@ -16,7 +17,7 @@ pub const EVENT_TYPES: &[&str] = &[
 ];
 
 /// One decoded JSONL event line.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
     pub seq: u64,
     pub id: String,
