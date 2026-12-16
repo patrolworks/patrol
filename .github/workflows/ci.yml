@@ -21,8 +21,10 @@ jobs:
     name: check (${{ matrix.os }})
     strategy:
       fail-fast: false
+      # macos-latest currently targets arm64 runners, which are capacity-constrained and were not acquired
+      # after the queue window; macos-15-intel is the published Intel macOS image (same platform support).
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
