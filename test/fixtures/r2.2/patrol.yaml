@@ -1,0 +1,97 @@
+version: 1
+workflows:
+  default:
+    default: true
+    description: Fixture workflow for the R2.2 multi-candidate Spec vertical.
+    handoff: automatic
+    max_review_attempts: 3
+    max_infra_retries: 2
+    enabled_through: Spec
+    stages:
+      Spec:
+        candidates:
+          - agent: patrol-analyst:analyst
+            harness: fake
+            model: fake-model
+          - agent: patrol-analyst:analyst
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-spec-reviewer:spec-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: spec.rubric.yaml
+      Plan:
+        candidates:
+          - agent: patrol-architect:architect
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-architecture-reviewer:architecture-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: spec.rubric.yaml
+      Build:
+        candidates:
+          - agent: patrol-developer:developer
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-code-reviewer:code-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: spec.rubric.yaml
+  fast:
+    default: false
+    description: Fixture workflow for the R2.2 single-candidate Spec vertical.
+    handoff: manual
+    max_review_attempts: 2
+    max_infra_retries: 1
+    enabled_through: Spec
+    stages:
+      Spec:
+        candidates:
+          - agent: patrol-analyst:analyst
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-spec-reviewer:spec-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: spec.rubric.yaml
+      Plan:
+        candidates:
+          - agent: patrol-architect:architect
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-architecture-reviewer:architecture-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: spec.rubric.yaml
+      Build:
+        candidates:
+          - agent: patrol-developer:developer
+            harness: fake
+            model: fake-model
+        reviewer:
+          agent: patrol-code-reviewer:code-reviewer
+          harness: http
+          model: fake-review-model
+        rubric: spec.rubric.yaml
+workflow_limits:
+  fake: 1
+  http: 1
+runtime:
+  poll_seconds: 30
+  max_active: 2
+  standard_timeout_seconds: 60
+  build_timeout_seconds: 120
+repos:
+  acme/web:
+    backend:
+      kind: local
+      path: ./repo
+      branch: main
+      checks:
+        test: [bun, test]

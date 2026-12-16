@@ -1,4 +1,13 @@
 export {
+  BLIND_KEY_FILE,
+  blindKeyPath,
+  ensureBlindKey,
+  loadBlindKey,
+  type OpaqueIdInput,
+  opaqueCandidateId,
+  opaqueIdsFor,
+} from "./blind.ts";
+export {
   type AddCardOptions,
   addCard,
   type StopCardOptions,
@@ -32,5 +41,6 @@ export {
   runSpec,
   type SpecHarnessDeps,
   type SpecSetup,
+  sortReviewOrder,
   validateSpecScore,
 } from "./spec.ts";

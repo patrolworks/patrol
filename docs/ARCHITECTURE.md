@@ -125,28 +125,43 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   derived from the card key, repository, title, slot and artifact. The reviewer emits the canonical score wire
   using the reviewer TaskEnvelope from the blind request (`execution_id`, `stage`, `inputs`, `observed_head_sha`
   from `expected_head_sha`) and the receipt-owned rubric digest, never the old `patrol.score.v1` shape or producer
-  details; an empty artifact produces a blocked result with a prerequisite. No spawn or network is used in this
-  slice.
+  details; an empty artifact produces a blocked result with a prerequisite. Scores are label-free: they derive
+  only from the artifact digest and the category id, never from the candidate id, so the same artifact earns the
+  same score under any opaque label (the identity echo and cited evidence may still name the opaque id). No spawn
+  or network is used in this slice.
 - `packages/engine`: the vertical runner. It opens the store at `<state>/patrol.db`, loads strict config, plugins
-  and the rubric YAML, validates the rubric once through the kernel `parseRubric` path, resolves the
-  candidate/reviewer personas, runs the single fake Spec candidate, stores the immutable spec artifact and
-  receipts, and reads the rubric digest back from the producer receipt. Every card change is computed through
+  and the rubric YAML, validates the rubric once through the kernel `parseRubric` path, resolves the one to three
+  candidate/reviewer personas, runs the fake Spec candidates sequentially, stores the immutable spec artifacts and
+  receipts, and reads the rubric digest back from each producer receipt. Every card change is computed through
   kernel `applyIntent` calls chained in memory and persisted with one `transitionCard` call, so no intermediate
   cursor is observable (for example start plus `enter-stage("spec")` writes `running/spec` once). The Spec flow
   records `running/spec` on start, `running/spec-review` when review starts, and `done` or `blocked` with the
   stage preserved on the final intent. `startSpec` requires `state = backlog`/column `backlog` and refuses
   `stopped` (resuming a stopped card with dispatch, round and idempotency is R2.3), `running`, `done` and other
-  non-backlog cards; setup errors leave the card in backlog, while a producer failure before acceptance marks the
-  execution failed and applies `finish-stage("blocked")` in one card write (`blocked/spec`), and a failure after
-  acceptance blocks the card preserving `spec-review`. For review it starts the reviewer
-  execution before invoking the reviewer or parsing its score, builds a reviewer `TaskEnvelope` (`stage:
-  spec-review`, the reviewer `execution_id`, `inputs: [{kind:"spec", id: artifact.id, sha256: artifact.sha256}]`,
-  and `observed_head_sha`/`expected_head_sha` from the deterministic 40-hex repository head, never zeros), passes
-  only that reviewer envelope in the blind request, refuses identity divergence without overwriting claims, and
-  marks the reviewer execution failed on any review or score error (leaving no running execution). It runs gates
-  and selection, stores the reviewer receipt with both the raw and normalized score wire documents, writes the
-  normalized category scores (with 4→3 applied) to the store for scored results, skips scores/total for blocked
-  results, and persists the decision idempotently. The engine passes the validated-producer `contract_valid` fact
+  non-backlog cards; setup errors leave the card in backlog. A producer that fails or comes back blocked only
+  excludes its own slot; when no producer reaches the review, the card blocks as `blocked/spec` with no
+  spec-review stage, no reviewer rows and no selection, and the motives stay in the failed producer executions.
+  Reviews run sequentially in opaque order with one reviewer execution per eligible candidate
+  (`dispatch_key <card>/<gen>/spec-review/<opaqueId>/1`, reviewer slot, `candidate = <opaqueId>`); a review or
+  score error only excludes its own slot and leaves no running execution. Gate failures never exclude: gates run
+  after the review and their feedback is persisted in the single round-1 selection. Persisted receipts and scores
+  keep the opaque id; the kernel receives an internal copy of each score with `candidate` set back to the slot
+  after the parser validates it against the expected opaque id, so a divergent claim is refused without
+  overwriting it, and the final A<B<C tiebreak is an engine-documented decision.
+- Blind identity: producer slots never reach the reviewer. Each state directory holds one installation-local
+  `blind.key` (32 random bytes, regular file, owner-only `0600`, created once race-safely; a missing, corrupt,
+  unreadable or loosely-permissioned key fails closed without ever exposing the value). Opaque ids are
+  `c-` plus 64 bits of HMAC-SHA256 over card, generation, round, rubric digest and slot, so the same key
+  recomputes the same mapping after a restart while another state directory (or key) yields different ids, and a
+  public hash over the envelope material cannot recover the slot. The audit trail links each review back through
+  its artifact inputs, never through a persisted slot on the reviewer side. Threat model is local-trusted: the
+  blindness holds against recomputation from the envelope, not against the disk — a real reviewer process with
+  state-directory access could read the key, and the engine never hands it the key path; strong isolation against
+  that reader (OS sandboxing, an isolated runtime) belongs to a later phase.
+- Spec-only rounds: the `default` workflow runs two Spec candidates and `fast` runs one, both
+  `enabled_through: Spec` and selectable via `--workflow`; any other `enabled_through` stays fail-closed.
+  Producer and reviewer executions run sequentially in the foreground loop (one running row at a time); the
+  global slot limit stays a later phase. The engine passes the validated-producer `contract_valid` fact
   to `runGates`; gates without facts fail closed. It also provides `add`/`stop` and the read-only board/card
   projections. State databases older than schema version 2 are not supported beyond migration `0002`, and
   receipts from the earlier pre-canonical score contract are not migrated or read for compatibility: `show`
@@ -161,19 +176,22 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
 The implemented workflow is one card through the Spec phase:
 
 1. `add` writes a card to the backlog column with canonical state `backlog` and `stage = null`.
-2. `start` validates the workflow (`enabled_through: Spec`, one candidate), loads plugins/rubric, runs the fake
-   producer, validates `TaskEnvelope`/`ProducerResult` with the contracts and stores the spec artifact and
-   producer receipt. In one store transition the card enters `running` with stage `spec`; a pre-accept producer
-   failure marks the execution failed and blocks the card as `blocked/spec`.
-3. The engine starts the reviewer execution, enters stage `spec-review`, builds the reviewer TaskEnvelope and
-   gives the blind fake reviewer only the artifact, the parsed rubric, the candidate id, the receipt's rubric
-   digest and that reviewer envelope. The kernel validates the canonical `ScoreResult` shape and identity
-   context.
-4. Kernel gates + selection decide the winner (or blocked with no eligible candidate / `review blocked:
-   <prerequisite>`); the engine passes the `contract_valid` fact from its producer-result validation and persists
-   scores (normalized, none for blocked), the reviewer receipt (raw and normalized wire score, no internal
-   `adjusted` field), selection (`winner`, `reason`, `digests`) and transitions the card to `done` or `blocked`
-   with stage `spec-review` preserved.
+2. `start` validates the workflow (`enabled_through: Spec`, one to three candidates), installs or loads the
+   installation-local `blind.key`, loads plugins/rubric, runs the fake producers sequentially, validates
+   `TaskEnvelope`/`ProducerResult` with the contracts and stores each spec artifact and producer receipt. In one
+   store transition the card enters `running` with stage `spec`; a producer that fails or comes back blocked only
+   excludes its slot, and with zero producers reaching the review the card blocks as `blocked/spec` with no
+   further rows.
+3. The engine enters stage `spec-review` and reviews every eligible candidate once in opaque order, giving the
+   blind fake reviewer only the artifact, the parsed rubric, the opaque candidate id, the receipt's rubric
+   digest and that reviewer's envelope. The kernel validates the canonical `ScoreResult` shape and identity
+   context against the expected opaque id.
+4. Kernel gates run after the review and one `select` call decides the winner (or blocked with no eligible
+   candidate / `review blocked: <prerequisite>` / per-slot motives); the engine passes the `contract_valid` fact
+   from its producer-result validation and persists scores (normalized, none for blocked), each reviewer receipt
+   (raw and normalized wire score, no internal `adjusted` field), one round-1 selection (`winnerExecution`,
+   `reason`, audit `digests`) and transitions the card to `done` or `blocked` with stage `spec-review`
+   preserved.
 5. Repeating `start` on a card with a persisted decision returns the same execution/artifact/selection without
    writing duplicates; reopening the state reads the same rows from SQLite.
 

@@ -3,7 +3,7 @@
 import { MAX_RESULT_BYTES } from "./results.ts";
 import { GATE_IDS, RUBRIC_SCHEMA } from "./rubric.ts";
 import type { JsonSchema } from "./schema.ts";
-import { PHASES, REVIEW_STAGES, SLOTS, STAGES } from "./stages.ts";
+import { PHASES, REVIEW_STAGES, STAGES } from "./stages.ts";
 
 const DRAFT = "https://json-schema.org/draft/2020-12/schema";
 const SHA256 = "^[0-9a-f]{64}$";
@@ -85,7 +85,7 @@ export const taskEnvelopeSchema: JsonSchema = {
     generation: { type: "integer", minimum: 0 },
     stage: { type: "string", enum: [...STAGES] },
     attempt: { type: "integer", minimum: 1 },
-    candidate: { type: "string", enum: [...SLOTS] },
+    candidate: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" },
     issue: { $ref: "#/$defs/issue" },
     repository: { $ref: "#/$defs/repository" },
     profile: { $ref: "#/$defs/profile" },

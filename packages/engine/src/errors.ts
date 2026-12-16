@@ -2,6 +2,7 @@
 
 export type EngineErrorCode =
   | "input"
+  | "blind"
   | "card"
   | "state"
   | "config"
