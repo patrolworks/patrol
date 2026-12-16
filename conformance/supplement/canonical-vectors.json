@@ -1,0 +1,137 @@
+[
+  {
+    "id": "supplement/canonical/threshold-70.0-and-tie-margin-5.0-format",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70.0,
+      "tie_margin": 5.0,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Acceptance"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70,\"tie_margin\":5,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "1227427eaf171829cb41cbc41e2e554b38d9fe4f183ebee3285b03d6d004b724"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "70.0 and 5.0 JSON number literals canonicalize as 70 and 5 (same bytes/digest as integer input)"
+    }
+  },
+  {
+    "id": "supplement/canonical/threshold-70.5-and-tie-margin-4.5",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70.5,
+      "tie_margin": 4.5,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Acceptance"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70.5,\"tie_margin\":4.5,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "8135721678bd8d3abadb2abc951d966dab2bdeac0a1cc12cff08e3e800fdc459"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "fractional threshold 70.5 and tie_margin 4.5 canonical JSON bytes and digest"
+    }
+  },
+  {
+    "id": "supplement/canonical/threshold-70.25-and-tie-margin-0.75",
+    "category": "canonical-json",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections",
+        "requirement_ids",
+        "max_size"
+      ],
+      "threshold": 70.25,
+      "tie_margin": 0.75,
+      "required_sections": [
+        "Goal",
+        "Requirements",
+        "Acceptance"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "canonical": "{\"schema\":\"patrol.rubric.v1\",\"stage\":\"Spec\",\"categories\":[{\"id\":\"clarity\",\"weight\":3,\"floor\":2,\"question\":\"Is every requirement checkable by a test?\"},{\"id\":\"scope\",\"weight\":1,\"floor\":1,\"question\":\"Is the scope the smallest that solves the issue?\"}],\"gates\":[\"max_size\",\"required_sections\",\"requirement_ids\"],\"threshold\":70.25,\"tie_margin\":0.75,\"required_sections\":[\"acceptance\",\"goal\",\"requirements\"],\"max_bytes\":4096}",
+      "digest": "a05d18cf46516040c12c4e3e81c4ef831bf333016bc577e037ed622d11354055"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "fractional threshold 70.25 and tie_margin 0.75 canonical JSON bytes and digest"
+    }
+  }
+]

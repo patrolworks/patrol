@@ -1,0 +1,679 @@
+[
+  {
+    "id": "supplement/edge/commands/parse-start-argument-u0085",
+    "category": "commands",
+    "outcome": "ok",
+    "input": {
+      "op": "parse-many",
+      "bodies": [
+        "/start ab"
+      ]
+    },
+    "expected": {
+      "commands": [
+        {
+          "kind": "start",
+          "arg": "ab"
+        }
+      ]
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/commands.ts",
+      "detail": "start argument whitespace regex (JS \\\\s) accepts U+0085 inside the workflow name"
+    }
+  },
+  {
+    "id": "supplement/edge/commands/parse-start-argument-feFF",
+    "category": "commands",
+    "outcome": "error",
+    "input": {
+      "op": "parse-many",
+      "bodies": [
+        "/start a﻿b"
+      ]
+    },
+    "expected": {
+      "commands": [
+        null
+      ],
+      "error": "not-a-command"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/commands.ts",
+      "detail": "start argument whitespace regex (JS \\\\s) rejects U+FEFF inside the workflow name"
+    }
+  },
+  {
+    "id": "supplement/edge/commands/parse-approve-argument-u0085",
+    "category": "commands",
+    "outcome": "ok",
+    "input": {
+      "op": "parse-many",
+      "bodies": [
+        "/approve r1"
+      ]
+    },
+    "expected": {
+      "commands": [
+        {
+          "kind": "approve",
+          "arg": "r1"
+        }
+      ]
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/commands.ts",
+      "detail": "approve argument whitespace regex (JS \\\\s) accepts U+0085 inside the selection id"
+    }
+  },
+  {
+    "id": "supplement/edge/commands/parse-approve-argument-feFF",
+    "category": "commands",
+    "outcome": "error",
+    "input": {
+      "op": "parse-many",
+      "bodies": [
+        "/approve r﻿1"
+      ]
+    },
+    "expected": {
+      "commands": [
+        null
+      ],
+      "error": "not-a-command"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/commands.ts",
+      "detail": "approve argument whitespace regex (JS \\\\s) rejects U+FEFF inside the selection id"
+    }
+  },
+  {
+    "id": "supplement/edge/commands/parse-feFF-unknown-command",
+    "category": "commands",
+    "outcome": "error",
+    "input": {
+      "op": "parse-many",
+      "bodies": [
+        "/start﻿fast",
+        "/revise﻿x"
+      ]
+    },
+    "expected": {
+      "commands": [
+        null,
+        null
+      ],
+      "error": "not-a-command"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/commands.ts",
+      "detail": "U+FEFF inside the command word with no literal space yields an unknown command (not a whitespace-regex test)"
+    }
+  },
+  {
+    "id": "supplement/edge/rubric-parse/trim-feFF-edges",
+    "category": "rubric-parse",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "﻿Is every requirement checkable by a test?﻿"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections"
+      ],
+      "threshold": 70,
+      "tie_margin": 4,
+      "required_sections": [
+        "﻿Goal",
+        "﻿Requirements"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "stage": "Spec",
+      "tieMargin": 4,
+      "requiredSections": [
+        "goal",
+        "requirements"
+      ],
+      "questions": [
+        "Is every requirement checkable by a test?",
+        "Is the scope the smallest that solves the issue?"
+      ],
+      "maxBytes": 4096,
+      "totalWeight": 4,
+      "categoryIds": [
+        "clarity",
+        "scope"
+      ],
+      "scopeWeight": 1,
+      "threshold": 70,
+      "digest": "10ff9f6b8d23c76ee57c1c1d63882ffb8ea78bb4f6a21fd268470c7ef546544b"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "JS trim strips U+FEFF at required_sections/question edges"
+    }
+  },
+  {
+    "id": "supplement/edge/rubric-parse/trim-nel-edges",
+    "category": "rubric-parse",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections"
+      ],
+      "threshold": 70,
+      "tie_margin": 4,
+      "required_sections": [
+        "Goal",
+        "Requirements"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "stage": "Spec",
+      "tieMargin": 4,
+      "requiredSections": [
+        "goal",
+        "requirements"
+      ],
+      "questions": [
+        "Is every requirement checkable by a test?",
+        "Is the scope the smallest that solves the issue?"
+      ],
+      "maxBytes": 4096,
+      "totalWeight": 4,
+      "categoryIds": [
+        "clarity",
+        "scope"
+      ],
+      "scopeWeight": 1,
+      "threshold": 70,
+      "digest": "fcfb2a9ed7a8bcfbed3b2c8a29f61cb4115177651bca0c2ca74bb6d99fa2ab4e"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "JS trim preserves U+0085 at required_sections/question edges"
+    }
+  },
+  {
+    "id": "supplement/edge/rubric-parse/sort-sections-utf16-surrogate",
+    "category": "rubric-parse",
+    "outcome": "ok",
+    "input": {
+      "schema": "patrol.rubric.v1",
+      "stage": "Spec",
+      "categories": [
+        {
+          "id": "clarity",
+          "weight": 3,
+          "floor": 2,
+          "question": "Is every requirement checkable by a test?"
+        },
+        {
+          "id": "scope",
+          "weight": 1,
+          "floor": 1,
+          "question": "Is the scope the smallest that solves the issue?"
+        }
+      ],
+      "gates": [
+        "required_sections"
+      ],
+      "threshold": 70,
+      "tie_margin": 4,
+      "required_sections": [
+        "～",
+        "😀"
+      ],
+      "max_bytes": 4096
+    },
+    "expected": {
+      "stage": "Spec",
+      "tieMargin": 4,
+      "requiredSections": [
+        "～",
+        "😀"
+      ],
+      "questions": [
+        "Is every requirement checkable by a test?",
+        "Is the scope the smallest that solves the issue?"
+      ],
+      "maxBytes": 4096,
+      "totalWeight": 4,
+      "categoryIds": [
+        "clarity",
+        "scope"
+      ],
+      "scopeWeight": 1,
+      "threshold": 70,
+      "digest": "d63b0de1e2a4c5a338c99c50438cdf03bea1cabebee2a48bc61eb9b8974476db"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/rubrics.ts",
+      "detail": "required_sections JS UTF-16 compareText sorts emoji before fullwidth tilde"
+    }
+  },
+  {
+    "id": "supplement/edge/scoring/sort-sections-utf16-surrogate",
+    "category": "scoring",
+    "outcome": "ok",
+    "input": {
+      "op": "parse-and-total",
+      "rubric": {
+        "schema": "patrol.rubric.v1",
+        "stage": "Spec",
+        "categories": [
+          {
+            "id": "clarity",
+            "weight": 3,
+            "floor": 2,
+            "question": "Is every requirement checkable by a test?"
+          },
+          {
+            "id": "scope",
+            "weight": 1,
+            "floor": 1,
+            "question": "Is the scope the smallest that solves the issue?"
+          }
+        ],
+        "gates": [
+          "required_sections"
+        ],
+        "threshold": 70,
+        "tie_margin": 4,
+        "required_sections": [
+          "～",
+          "😀"
+        ],
+        "max_bytes": 4096
+      },
+      "score": {
+        "schema_version": 1,
+        "execution_id": "exec-1",
+        "stage": "spec-review",
+        "summary": "Reviewed candidate against the rubric.",
+        "observed_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "inputs": [
+          {
+            "kind": "spec",
+            "id": "spec-1",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ],
+        "prerequisite": null,
+        "status": "scored",
+        "candidate": "candidate-a",
+        "rubric_sha256": "d63b0de1e2a4c5a338c99c50438cdf03bea1cabebee2a48bc61eb9b8974476db",
+        "categories": {
+          "clarity": {
+            "score": 3,
+            "evidence": "checked the requirements"
+          },
+          "scope": {
+            "score": 2,
+            "evidence": "checked the scope"
+          }
+        },
+        "findings": [
+          {
+            "category": "scope",
+            "severity": "major",
+            "summary": "drops the migration path",
+            "location": "spec.md:12"
+          }
+        ]
+      },
+      "context": {
+        "expectedCandidate": "candidate-a",
+        "expectedExecutionId": "exec-1",
+        "expectedStage": "spec-review",
+        "expectedInputs": [
+          {
+            "kind": "spec",
+            "id": "spec-1",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ],
+        "expectedHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "digest": "d63b0de1e2a4c5a338c99c50438cdf03bea1cabebee2a48bc61eb9b8974476db"
+      }
+    },
+    "expected": {
+      "total": 68.8,
+      "adjusted": [],
+      "threshold": 70,
+      "tieMargin": 4,
+      "requiredSections": [
+        "～",
+        "😀"
+      ],
+      "digest": "d63b0de1e2a4c5a338c99c50438cdf03bea1cabebee2a48bc61eb9b8974476db"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/scoring.ts",
+      "detail": "rubric with UTF-16 sorted required_sections and matching digest"
+    }
+  },
+  {
+    "id": "supplement/edge/scoring/blocked-prerequisite-feFF-only",
+    "category": "scoring",
+    "outcome": "error",
+    "input": {
+      "op": "parse-and-total",
+      "rubric": {
+        "schema": "patrol.rubric.v1",
+        "stage": "Spec",
+        "categories": [
+          {
+            "id": "clarity",
+            "weight": 3,
+            "floor": 2,
+            "question": "Is every requirement checkable by a test?"
+          },
+          {
+            "id": "scope",
+            "weight": 1,
+            "floor": 1,
+            "question": "Is the scope the smallest that solves the issue?"
+          }
+        ],
+        "gates": [
+          "required_sections"
+        ],
+        "threshold": 70,
+        "tie_margin": 4,
+        "required_sections": [
+          "Goal"
+        ],
+        "max_bytes": 4096
+      },
+      "score": {
+        "schema_version": 1,
+        "execution_id": "exec-1",
+        "stage": "spec-review",
+        "summary": "Blocked review: prerequisite is only U+FEFF.",
+        "observed_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "inputs": [
+          {
+            "kind": "spec",
+            "id": "spec-1",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ],
+        "prerequisite": "﻿",
+        "status": "blocked",
+        "candidate": "candidate-a",
+        "rubric_sha256": "7af6ecc29e52f4b3e6fb255a037e9089e614ee9f6d13d9633522e3b4858c75e0"
+      },
+      "context": {
+        "expectedCandidate": "candidate-a",
+        "expectedExecutionId": "exec-1",
+        "expectedStage": "spec-review",
+        "expectedInputs": [
+          {
+            "kind": "spec",
+            "id": "spec-1",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ],
+        "expectedHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "digest": "7af6ecc29e52f4b3e6fb255a037e9089e614ee9f6d13d9633522e3b4858c75e0"
+      }
+    },
+    "expected": {
+      "error": "score",
+      "message": "score.prerequisite: blocked result needs a non-empty prerequisite"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/scoring.ts",
+      "detail": "blocked prerequisite containing only U+FEFF is empty under JS trim and refused"
+    }
+  },
+  {
+    "id": "supplement/edge/problems/signature-url-replacement",
+    "category": "problems",
+    "outcome": "ok",
+    "input": {
+      "op": "signature",
+      "summaries": [
+        "see https://example.test/path?q=1 now",
+        "see http://other.test/x now"
+      ]
+    },
+    "expected": {
+      "a": "see <url> now",
+      "b": "see <url> now",
+      "equal": true
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/problems.ts",
+      "detail": "signature replaces http(s) URLs with <url>"
+    }
+  },
+  {
+    "id": "supplement/edge/problems/signature-ascii-word-boundary",
+    "category": "problems",
+    "outcome": "ok",
+    "input": {
+      "op": "signature",
+      "summaries": [
+        "é0a1b2c3d failed",
+        "é99887766aabb failed"
+      ]
+    },
+    "expected": {
+      "a": "é<id> failed",
+      "b": "é<id> failed",
+      "equal": true
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/problems.ts",
+      "detail": "signature \\\\b is ASCII: accented letter does not block hex id replacement"
+    }
+  },
+  {
+    "id": "supplement/edge/problems/signature-ascii-digits",
+    "category": "problems",
+    "outcome": "ok",
+    "input": {
+      "op": "signature",
+      "summaries": [
+        "step ٣ done",
+        "step 123 done"
+      ]
+    },
+    "expected": {
+      "a": "step ٣ done",
+      "b": "step # done",
+      "equal": false
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/problems.ts",
+      "detail": "signature \\\\d matches ASCII digits only; Arabic-Indic digit U+0663 is preserved"
+    }
+  },
+  {
+    "id": "supplement/edge/problems/group-sort-issues-utf16-surrogate",
+    "category": "problems",
+    "outcome": "ok",
+    "input": {
+      "op": "group",
+      "rows": [
+        {
+          "card_id": "P-1",
+          "issue": "～",
+          "execution_id": "e-1",
+          "kind": "quota",
+          "signature": "q",
+          "summary": "first",
+          "at": 10
+        },
+        {
+          "card_id": "P-2",
+          "issue": "😀",
+          "execution_id": "e-2",
+          "kind": "quota",
+          "signature": "q",
+          "summary": "second",
+          "at": 20
+        }
+      ]
+    },
+    "expected": [
+      {
+        "kind": "quota",
+        "signature": "q",
+        "count": 2,
+        "issues": [
+          "😀",
+          "～"
+        ],
+        "last": 20,
+        "example": "second"
+      }
+    ],
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/problems.ts",
+      "detail": "group issues JS UTF-16 default sort places emoji before fullwidth tilde"
+    }
+  },
+  {
+    "id": "supplement/edge/gates/requirement-ids-non-ascii-digit",
+    "category": "gates",
+    "outcome": "ok",
+    "input": {
+      "op": "requirementIds",
+      "text": "R٣: thing\nR1: ok\n"
+    },
+    "expected": {
+      "ids": [
+        "R1"
+      ],
+      "gate": {
+        "id": "requirement_ids",
+        "passed": true,
+        "detail": ""
+      }
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/gates.ts",
+      "detail": "requirement R\\\\d matches ASCII digits only; Arabic-Indic digit U+0663 does not match"
+    }
+  },
+  {
+    "id": "supplement/edge/gates/max-size-multibyte-bytes",
+    "category": "gates",
+    "outcome": "ok",
+    "input": {
+      "op": "maxSizeGate",
+      "text": "éééééééééé",
+      "maxBytes": 19
+    },
+    "expected": {
+      "id": "max_size",
+      "passed": false,
+      "detail": "20 bytes > 19"
+    },
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/gates.ts",
+      "detail": "max_size counts UTF-8 bytes (10 accented chars = 20 bytes > 19)"
+    }
+  },
+  {
+    "id": "supplement/edge/gates/no-tests-deleted-six-files-caps-five",
+    "category": "gates",
+    "outcome": "ok",
+    "input": {
+      "op": "runGates",
+      "rubric": {
+        "schema": "patrol.rubric.v1",
+        "stage": "Spec",
+        "categories": [
+          {
+            "id": "clarity",
+            "weight": 3,
+            "floor": 2,
+            "question": "Is every requirement checkable by a test?"
+          },
+          {
+            "id": "scope",
+            "weight": 1,
+            "floor": 1,
+            "question": "Is the scope the smallest that solves the issue?"
+          }
+        ],
+        "gates": [
+          "no_tests_deleted"
+        ],
+        "threshold": 70,
+        "tie_margin": 4,
+        "required_sections": [
+          "Goal"
+        ],
+        "max_bytes": 4096
+      },
+      "facts": {
+        "text": "diff --git a/tests/t1.py b/tests/t1.py\ndeleted file mode 100644\ndiff --git a/tests/t2.py b/tests/t2.py\ndeleted file mode 100644\ndiff --git a/tests/t3.py b/tests/t3.py\ndeleted file mode 100644\ndiff --git a/tests/t4.py b/tests/t4.py\ndeleted file mode 100644\ndiff --git a/tests/t5.py b/tests/t5.py\ndeleted file mode 100644\ndiff --git a/tests/t6.py b/tests/t6.py\ndeleted file mode 100644"
+      }
+    },
+    "expected": [
+      {
+        "id": "no_tests_deleted",
+        "passed": false,
+        "detail": "deletes tests/t1.py, tests/t2.py, tests/t3.py, tests/t4.py, tests/t5.py"
+      }
+    ],
+    "source": {
+      "archive_commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+      "path": "packages/kernel/src/gates.ts",
+      "detail": "no_tests_deleted lists at most the first five deleted test paths"
+    }
+  }
+]

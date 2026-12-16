@@ -21,18 +21,96 @@ const EVENT_TYPES: &[&str] = &[
     "problem-classify",
     "problem-signature",
 ];
-const REQUIRED_CATEGORIES: &[(&str, usize)] = &[
-    ("rubric-parse", 3),
-    ("scoring", 5),
-    ("canonical-json", 6),
-    ("gates", 4),
-    ("rounds", 4),
-    ("commands", 5),
-    ("selection", 5),
-    ("workflow", 6),
-    ("problems", 4),
-    ("scheduler", 2),
-    ("events", 8),
+const FINAL_CATEGORY_COUNTS: &[(&str, usize)] = &[
+    ("rubric-parse", 12),
+    ("scoring", 17),
+    ("canonical-json", 17),
+    ("gates", 22),
+    ("rounds", 10),
+    ("commands", 26),
+    ("selection", 20),
+    ("workflow", 24),
+    ("problems", 14),
+    ("scheduler", 4),
+    ("events", 15),
+];
+const REQUIRED_SUPPLEMENT_IDS: &[&str] = &[
+    "supplement/commands/parse-trim-feFF-trailing-space-and-tabs",
+    "supplement/commands/parse-nel-not-trimmed",
+    "supplement/commands/parse-nel-preserved-inside-argument",
+    "supplement/commands/parse-trim-multibyte-and-crlf",
+    "supplement/commands/validate-discard-utf8-500-ok",
+    "supplement/commands/validate-discard-utf8-500-over",
+    "supplement/commands/validate-feedback-16k-utf8-ok",
+    "supplement/commands/validate-feedback-16k-utf8-over",
+    "supplement/commands/parse-feedback-16k-utf8-ok",
+    "supplement/commands/parse-feedback-16k-utf8-over",
+    "supplement/rubric-parse/threshold-70.0-and-tie-margin-5.0-format",
+    "supplement/rubric-parse/threshold-70.5-and-tie-margin-4.5",
+    "supplement/scoring/fractional-threshold-and-tie-margin",
+    "supplement/scoring/threshold-70.0-and-tie-margin-5.0-format",
+    "supplement/selection/fractional-threshold-equality",
+    "supplement/gates/heading-feFF-whitespace",
+    "supplement/gates/heading-nel-not-whitespace",
+    "supplement/gates/heading-depth-and-leading-space",
+    "supplement/gates/heading-multibyte-case",
+    "supplement/gates/requirement-ids-feFF-and-bold",
+    "supplement/gates/requirement-ids-nel-not-whitespace",
+    "supplement/gates/deleted-tests-old-new-mode",
+    "supplement/gates/deleted-tests-path-patterns",
+    "supplement/problems/signature-feFF-and-nel-whitespace",
+    "supplement/problems/signature-feFF-nel-internal-text",
+    "supplement/problems/signature-cut-200-ascii",
+    "supplement/problems/signature-cut-200-bmp-multibyte",
+    "supplement/problems/signature-cut-200-astral-pair-boundary",
+    "supplement/problems/classify-feFF-nel-boundaries",
+    "supplement/edge/commands/parse-start-argument-u0085",
+    "supplement/edge/commands/parse-start-argument-feFF",
+    "supplement/edge/commands/parse-approve-argument-u0085",
+    "supplement/edge/commands/parse-approve-argument-feFF",
+    "supplement/edge/commands/parse-feFF-unknown-command",
+    "supplement/edge/rubric-parse/trim-feFF-edges",
+    "supplement/edge/rubric-parse/trim-nel-edges",
+    "supplement/edge/rubric-parse/sort-sections-utf16-surrogate",
+    "supplement/edge/scoring/sort-sections-utf16-surrogate",
+    "supplement/edge/scoring/blocked-prerequisite-feFF-only",
+    "supplement/edge/problems/signature-url-replacement",
+    "supplement/edge/problems/signature-ascii-word-boundary",
+    "supplement/edge/problems/signature-ascii-digits",
+    "supplement/edge/problems/group-sort-issues-utf16-surrogate",
+    "supplement/edge/gates/requirement-ids-non-ascii-digit",
+    "supplement/edge/gates/max-size-multibyte-bytes",
+    "supplement/edge/gates/no-tests-deleted-six-files-caps-five",
+    "supplement/canonical/threshold-70.0-and-tie-margin-5.0-format",
+    "supplement/canonical/threshold-70.5-and-tie-margin-4.5",
+    "supplement/canonical/threshold-70.25-and-tie-margin-0.75",
+    "supplement/edge/canonical/trim-feFF-edges",
+    "supplement/edge/canonical/trim-nel-edges",
+    "supplement/edge/canonical/sort-sections-utf16-surrogate",
+];
+const EXPECTED_FILE_COUNTS: &[(&str, usize)] = &[
+    ("contracts-schemas", 4),
+    ("contracts-fixtures-valid", 7),
+    ("contracts-fixtures-invalid", 25),
+    ("rubric-fixtures", 7),
+    ("supplement-kernel-vectors", 1),
+    ("supplement-canonical-vectors", 1),
+    ("supplement-edge-kernel-vectors", 1),
+    ("supplement-edge-canonical-vectors", 1),
+];
+const OLD_VECTOR_SHA256: &[(&str, &str)] = &[
+    (
+        "kernel/vectors.json",
+        "ed3e49ca749d8d275e18b1430049aadfefd409d15a41f81636078676b4a62b2f",
+    ),
+    (
+        "canonical/vectors.json",
+        "8292a783de9b73f870054bbd5d67cce65a248afa2da7ae9c9322bdbd91c3aa04",
+    ),
+    (
+        "events/vectors.jsonl",
+        "24bc2f99160065c3912a46a5042cd6f992231ccba7a88dd63461a2f66e46e0df",
+    ),
 ];
 const REQUIRED_HALF_EVEN: &[(&str, f64)] = &[
     ("kernel/scoring/half-even-56.25-to-56.2", 56.2),
@@ -276,6 +354,65 @@ fn validate_vector(
     );
 }
 
+fn is_js_trim_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | ' '
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_js_trim_whitespace)
+}
+
+fn js_utf16_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut left_units = left.encode_utf16();
+    let mut right_units = right.encode_utf16();
+    loop {
+        match (left_units.next(), right_units.next()) {
+            (Some(a), Some(b)) => {
+                if a != b {
+                    return a.cmp(&b);
+                }
+            }
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+fn js_number(value: &Value) -> String {
+    let number = value.as_number().expect("canonical number");
+    if let Some(integer) = number.as_i64() {
+        return integer.to_string();
+    }
+    if let Some(integer) = number.as_u64() {
+        return integer.to_string();
+    }
+    let float = number.as_f64().expect("finite number");
+    if float.is_finite() && float.fract() == 0.0 && float.abs() < 1.0e15 {
+        return format!("{float:.0}");
+    }
+    let text = number.to_string();
+    text.strip_suffix(".0").unwrap_or(&text).to_string()
+}
+
 fn canonical_rubric_json(input: &Value) -> String {
     let rubric = input
         .as_object()
@@ -287,12 +424,7 @@ fn canonical_rubric_json(input: &Value) -> String {
             .unwrap_or_else(|| panic!("canonical input missing string {key}"))
             .to_string()
     };
-    let number = |value: &Value| -> String {
-        value
-            .as_number()
-            .map(ToString::to_string)
-            .expect("canonical number")
-    };
+    let number = |value: &Value| -> String { js_number(value) };
     let categories = rubric
         .get("categories")
         .and_then(Value::as_array)
@@ -308,16 +440,17 @@ fn canonical_rubric_json(input: &Value) -> String {
                 .to_string();
             let weight = number(entry.get("weight").expect("weight"));
             let floor = number(entry.get("floor").expect("floor"));
-            let question = entry
-                .get("question")
-                .and_then(Value::as_str)
-                .expect("question")
-                .trim()
-                .to_string();
+            let question = js_trim(
+                entry
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .expect("question"),
+            )
+            .to_string();
             (id, weight, floor, question)
         })
         .collect();
-    normalized_categories.sort_by(|left, right| left.0.cmp(&right.0));
+    normalized_categories.sort_by(|left, right| js_utf16_cmp(&left.0, &right.0));
     let mut gates: Vec<String> = rubric
         .get("gates")
         .and_then(Value::as_array)
@@ -325,24 +458,18 @@ fn canonical_rubric_json(input: &Value) -> String {
         .iter()
         .map(|gate| gate.as_str().expect("gate string").to_string())
         .collect();
-    gates.sort();
+    gates.sort_by(|left, right| js_utf16_cmp(left, right));
     let mut sections: Vec<String> = rubric
         .get("required_sections")
         .and_then(Value::as_array)
         .map(|entries| {
             entries
                 .iter()
-                .map(|entry| {
-                    entry
-                        .as_str()
-                        .expect("section string")
-                        .trim()
-                        .to_lowercase()
-                })
+                .map(|entry| js_trim(entry.as_str().expect("section string")).to_lowercase())
                 .collect()
         })
         .unwrap_or_default();
-    sections.sort();
+    sections.sort_by(|left, right| js_utf16_cmp(left, right));
     let tie_margin = rubric
         .get("tie_margin")
         .filter(|value| !value.is_null())
@@ -538,6 +665,23 @@ fn manifest_hashes_cover_the_whole_corpus() {
             "file count mismatch for category {category}"
         );
     }
+    assert_eq!(
+        expected_counts.len(),
+        EXPECTED_FILE_COUNTS.len(),
+        "manifest expected_file_counts has unexpected keys"
+    );
+    for (category, expected) in EXPECTED_FILE_COUNTS {
+        assert_eq!(
+            expected_counts.get(*category).and_then(Value::as_u64),
+            Some(*expected as u64),
+            "file count manifest entry {category}"
+        );
+        assert_eq!(
+            category_counts.get(*category).copied().unwrap_or(0),
+            *expected,
+            "file count category {category}"
+        );
+    }
 }
 
 #[test]
@@ -610,8 +754,22 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
 
     let kernel = read_json(&root.join("kernel/vectors.json"));
     let kernel_vectors = kernel.as_array().expect("kernel vectors array");
+    let supplement_kernel = read_json(&root.join("supplement/kernel-vectors.json"));
+    let supplement_kernel_vectors = supplement_kernel
+        .as_array()
+        .expect("supplement kernel vectors array");
+    let edge_kernel = read_json(&root.join("supplement/edge-kernel-vectors.json"));
+    let edge_kernel_vectors = edge_kernel.as_array().expect("edge kernel vectors array");
     let canonical = read_json(&root.join("canonical/vectors.json"));
     let canonical_vectors = canonical.as_array().expect("canonical vectors array");
+    let supplement_canonical = read_json(&root.join("supplement/canonical-vectors.json"));
+    let supplement_canonical_vectors = supplement_canonical
+        .as_array()
+        .expect("supplement canonical vectors array");
+    let edge_canonical = read_json(&root.join("supplement/edge-canonical-vectors.json"));
+    let edge_canonical_vectors = edge_canonical
+        .as_array()
+        .expect("edge canonical vectors array");
     let event_text = read_text(&root.join("events/vectors.jsonl"));
     assert!(
         !event_text.contains('\u{1b}'),
@@ -638,12 +796,48 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
             &mut seen_ids,
         );
     }
+    for vector in supplement_kernel_vectors {
+        validate_vector(
+            vector,
+            &manifest_commit,
+            &inventory,
+            "supplement-kernel",
+            &mut seen_ids,
+        );
+    }
+    for vector in edge_kernel_vectors {
+        validate_vector(
+            vector,
+            &manifest_commit,
+            &inventory,
+            "edge-kernel",
+            &mut seen_ids,
+        );
+    }
     for vector in canonical_vectors {
         validate_vector(
             vector,
             &manifest_commit,
             &inventory,
             "canonical",
+            &mut seen_ids,
+        );
+    }
+    for vector in supplement_canonical_vectors {
+        validate_vector(
+            vector,
+            &manifest_commit,
+            &inventory,
+            "supplement-canonical",
+            &mut seen_ids,
+        );
+    }
+    for vector in edge_canonical_vectors {
+        validate_vector(
+            vector,
+            &manifest_commit,
+            &inventory,
+            "edge-canonical",
             &mut seen_ids,
         );
     }
@@ -681,17 +875,30 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
     }
 
     let mut counts = vector_categories(kernel_vectors, "kernel");
+    for (category, count) in vector_categories(supplement_kernel_vectors, "supplement-kernel") {
+        *counts.entry(category).or_insert(0) += count;
+    }
+    for (category, count) in vector_categories(edge_kernel_vectors, "edge-kernel") {
+        *counts.entry(category).or_insert(0) += count;
+    }
     for (category, count) in vector_categories(canonical_vectors, "canonical") {
+        *counts.entry(category).or_insert(0) += count;
+    }
+    for (category, count) in vector_categories(supplement_canonical_vectors, "supplement-canonical")
+    {
+        *counts.entry(category).or_insert(0) += count;
+    }
+    for (category, count) in vector_categories(edge_canonical_vectors, "edge-canonical") {
         *counts.entry(category).or_insert(0) += count;
     }
     for (category, count) in vector_categories(&event_vectors, "events") {
         *counts.entry(category).or_insert(0) += count;
     }
-    for (category, minimum) in REQUIRED_CATEGORIES {
+    for (category, expected) in FINAL_CATEGORY_COUNTS {
         let actual = counts.get(*category).copied().unwrap_or(0);
-        assert!(
-            actual >= *minimum,
-            "coverage: category {category} has {actual} vectors, expected at least {minimum}"
+        assert_eq!(
+            actual, *expected,
+            "coverage: category {category} has {actual} vectors, expected exactly {expected}"
         );
         let manifest_minimum = required
             .get(*category)
@@ -699,10 +906,181 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
             .unwrap_or_else(|| {
                 panic!("coverage: manifest required_categories is missing {category}")
             }) as usize;
-        assert!(
-            manifest_minimum >= *minimum,
-            "coverage: manifest minimum for {category} ({manifest_minimum}) weakens the fixed minimum ({minimum})"
+        assert_eq!(
+            manifest_minimum, *expected,
+            "coverage: manifest minimum for {category} ({manifest_minimum}) does not match fixed final count ({expected})"
         );
+    }
+    assert_eq!(
+        counts.len(),
+        FINAL_CATEGORY_COUNTS.len(),
+        "coverage: unexpected vector category present"
+    );
+    assert_eq!(
+        required.len(),
+        FINAL_CATEGORY_COUNTS.len(),
+        "coverage: manifest required_categories has unexpected keys"
+    );
+    let supplement_all: Vec<&Value> = supplement_kernel_vectors
+        .iter()
+        .chain(edge_kernel_vectors.iter())
+        .chain(supplement_canonical_vectors.iter())
+        .chain(edge_canonical_vectors.iter())
+        .collect();
+    assert_eq!(
+        supplement_all.len(),
+        REQUIRED_SUPPLEMENT_IDS.len(),
+        "coverage: supplement vector count"
+    );
+    let supplement_ids: BTreeSet<&str> = supplement_all
+        .iter()
+        .map(|vector| {
+            vector
+                .get("id")
+                .and_then(Value::as_str)
+                .expect("supplement id")
+        })
+        .collect();
+    let expected_supplement_ids: BTreeSet<&str> = REQUIRED_SUPPLEMENT_IDS.iter().copied().collect();
+    assert_eq!(
+        supplement_ids, expected_supplement_ids,
+        "coverage: supplement ids"
+    );
+    let manifest_supplement_ids: Vec<&str> = manifest
+        .get("supplement_ids")
+        .and_then(Value::as_array)
+        .expect("manifest supplement_ids")
+        .iter()
+        .map(|item| item.as_str().expect("supplement id string"))
+        .collect();
+    assert_eq!(
+        manifest_supplement_ids.len(),
+        REQUIRED_SUPPLEMENT_IDS.len(),
+        "coverage: manifest supplement_ids count"
+    );
+    assert_eq!(
+        manifest_supplement_ids
+            .into_iter()
+            .collect::<BTreeSet<&str>>(),
+        expected_supplement_ids,
+        "coverage: manifest supplement_ids list"
+    );
+    let supplement_counts = manifest
+        .get("supplement")
+        .and_then(|supplement| supplement.get("counts_by_category"))
+        .and_then(Value::as_object)
+        .expect("manifest supplement counts_by_category");
+    let mut actual_supplement_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for vector in &supplement_all {
+        let category = vector
+            .get("category")
+            .and_then(Value::as_str)
+            .expect("supplement category");
+        *actual_supplement_counts
+            .entry(category.to_string())
+            .or_insert(0) += 1;
+    }
+    let recorded_supplement_counts: BTreeMap<String, usize> = supplement_counts
+        .iter()
+        .map(|(key, value)| (key.clone(), value.as_u64().expect("count") as usize))
+        .collect();
+    assert_eq!(
+        actual_supplement_counts, recorded_supplement_counts,
+        "coverage: manifest supplement counts_by_category"
+    );
+    assert_eq!(
+        manifest
+            .get("supplement")
+            .and_then(|supplement| supplement.get("total"))
+            .and_then(Value::as_u64),
+        Some(supplement_all.len() as u64),
+        "totals: manifest supplement total"
+    );
+    let totals = manifest.get("totals").expect("manifest totals");
+    assert_eq!(
+        totals
+            .get("kernel_vectors")
+            .and_then(|value| value.get("total"))
+            .and_then(Value::as_u64),
+        Some(
+            (kernel_vectors.len() + supplement_kernel_vectors.len() + edge_kernel_vectors.len())
+                as u64,
+        ),
+        "totals: kernel_vectors.total"
+    );
+    assert_eq!(
+        totals.get("canonical_vectors").and_then(Value::as_u64),
+        Some(
+            (canonical_vectors.len()
+                + supplement_canonical_vectors.len()
+                + edge_canonical_vectors.len()) as u64,
+        ),
+        "totals: canonical_vectors"
+    );
+    assert_eq!(
+        totals.get("event_vectors").and_then(Value::as_u64),
+        Some(event_vectors.len() as u64),
+        "totals: event_vectors"
+    );
+    assert_eq!(
+        totals.get("all_vectors").and_then(Value::as_u64),
+        Some((counts.values().sum::<usize>()) as u64),
+        "totals: all_vectors"
+    );
+    assert_eq!(
+        totals.get("supplement_vectors").and_then(Value::as_u64),
+        Some(supplement_all.len() as u64),
+        "totals: supplement_vectors"
+    );
+    for vector in supplement_kernel_vectors
+        .iter()
+        .chain(edge_kernel_vectors.iter())
+    {
+        let id = vector.get("id").and_then(Value::as_str).expect("id");
+        if id.contains("/problems/signature-") {
+            let expected = vector.get("expected").expect("expected");
+            for key in ["a", "b"] {
+                let text = expected
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{id}: expected.{key}"));
+                let units = text.encode_utf16().count();
+                assert!(units <= 200, "{id}: signature cut exceeds 200 UTF-16 units");
+                if id.contains("signature-cut-200") {
+                    assert_eq!(
+                        units, 200,
+                        "{id}: signature cut must be exactly 200 UTF-16 units"
+                    );
+                }
+                assert!(
+                    !text.contains('\u{fffd}'),
+                    "{id}: signature contains replacement character from a split surrogate pair"
+                );
+            }
+        }
+        if id == "supplement/edge/problems/group-sort-issues-utf16-surrogate" {
+            let issues: Vec<String> = vector
+                .get("expected")
+                .and_then(Value::as_array)
+                .and_then(|groups| groups.first())
+                .and_then(|group| group.get("issues"))
+                .and_then(Value::as_array)
+                .expect("group issues")
+                .iter()
+                .map(|issue| issue.as_str().expect("issue string").to_string())
+                .collect();
+            let mut sorted = issues.clone();
+            sorted.sort_by(|left, right| js_utf16_cmp(left, right));
+            assert_eq!(
+                issues, sorted,
+                "{id}: issues must be sorted by JS UTF-16 units"
+            );
+            assert_eq!(
+                issues,
+                vec!["😀".to_string(), "～".to_string()],
+                "{id}: issues order"
+            );
+        }
     }
     for (id, expected_total) in REQUIRED_HALF_EVEN {
         let found = kernel_vectors
@@ -735,7 +1113,19 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
         if let Some(recorded) = entry.get("categories").and_then(Value::as_object) {
             let actual: BTreeMap<String, usize> = match path {
                 "kernel/vectors.json" => vector_categories(kernel_vectors, "kernel"),
+                "supplement/kernel-vectors.json" => {
+                    vector_categories(supplement_kernel_vectors, "supplement-kernel")
+                }
+                "supplement/edge-kernel-vectors.json" => {
+                    vector_categories(edge_kernel_vectors, "edge-kernel")
+                }
                 "canonical/vectors.json" => vector_categories(canonical_vectors, "canonical"),
+                "supplement/canonical-vectors.json" => {
+                    vector_categories(supplement_canonical_vectors, "supplement-canonical")
+                }
+                "supplement/edge-canonical-vectors.json" => {
+                    vector_categories(edge_canonical_vectors, "edge-canonical")
+                }
                 "events/vectors.jsonl" => vector_categories(&event_vectors, "events"),
                 other => panic!("unexpected vector manifest path {other}"),
             };
@@ -747,7 +1137,15 @@ fn corpus_vectors_are_well_formed_with_unique_ids_and_provenance() {
         }
         match path {
             "kernel/vectors.json" => assert_eq!(count, kernel_vectors.len()),
+            "supplement/kernel-vectors.json" => assert_eq!(count, supplement_kernel_vectors.len()),
+            "supplement/edge-kernel-vectors.json" => assert_eq!(count, edge_kernel_vectors.len()),
             "canonical/vectors.json" => assert_eq!(count, canonical_vectors.len()),
+            "supplement/canonical-vectors.json" => {
+                assert_eq!(count, supplement_canonical_vectors.len())
+            }
+            "supplement/edge-canonical-vectors.json" => {
+                assert_eq!(count, edge_canonical_vectors.len())
+            }
             "events/vectors.jsonl" => assert_eq!(count, event_vectors.len()),
             _ => {}
         }
@@ -819,10 +1217,25 @@ fn contract_fixtures_and_schemas_are_classified_and_well_formed() {
 
 #[test]
 fn canonical_vectors_match_their_digests_and_canonical_form() {
-    let canonical = read_json(&conformance_root().join("canonical/vectors.json"));
-    let vectors = canonical.as_array().expect("canonical vectors");
+    let root = conformance_root();
+    let canonical = read_json(&root.join("canonical/vectors.json"));
+    let supplement = read_json(&root.join("supplement/canonical-vectors.json"));
+    let edge = read_json(&root.join("supplement/edge-canonical-vectors.json"));
+    let vectors: Vec<Value> = canonical
+        .as_array()
+        .expect("canonical vectors")
+        .iter()
+        .chain(
+            supplement
+                .as_array()
+                .expect("supplement canonical vectors")
+                .iter(),
+        )
+        .chain(edge.as_array().expect("edge canonical vectors").iter())
+        .cloned()
+        .collect();
     assert!(!vectors.is_empty());
-    for vector in vectors {
+    for vector in &vectors {
         let id = vector.get("id").and_then(Value::as_str).expect("id");
         assert_eq!(
             vector.get("category").and_then(Value::as_str),
@@ -853,6 +1266,41 @@ fn canonical_vectors_match_their_digests_and_canonical_form() {
         serde_json::from_str::<Value>(canonical_text)
             .unwrap_or_else(|error| panic!("{id}: canonical JSON is not valid JSON: {error}"));
     }
+}
+
+#[test]
+fn old_vector_data_files_remain_byte_identical() {
+    let root = conformance_root();
+    for (relative, expected_hash) in OLD_VECTOR_SHA256 {
+        let bytes = fs::read(root.join(relative))
+            .unwrap_or_else(|error| panic!("cannot read old data file {relative}: {error}"));
+        assert_eq!(
+            sha256_hex(&bytes),
+            *expected_hash,
+            "regression: old data file {relative} must stay byte-identical to R1.2"
+        );
+    }
+    let old_kernel = read_json(&root.join("kernel/vectors.json"));
+    assert_eq!(
+        old_kernel.as_array().expect("old kernel").len(),
+        103,
+        "regression: old kernel vector count"
+    );
+    let old_canonical = read_json(&root.join("canonical/vectors.json"));
+    assert_eq!(
+        old_canonical.as_array().expect("old canonical").len(),
+        11,
+        "regression: old canonical vector count"
+    );
+    let old_events = read_text(&root.join("events/vectors.jsonl"));
+    assert_eq!(
+        old_events
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+        15,
+        "regression: old event line count"
+    );
 }
 
 #[test]
