@@ -5,14 +5,20 @@ import { readFileSync } from "node:fs";
 import {
   addCard,
   type CardView,
+  type CommandDrainResult,
+  drainCommandRequests,
   type ExecutionView,
+  enqueueCommandRequest,
   readBoardByColumn,
   readCardView,
   runSpec,
   type SelectionView,
   stateDbPath,
-  stopCard,
 } from "../../../packages/engine/src/index.ts";
+import {
+  type Command,
+  validate as validateCommand,
+} from "../../../packages/kernel/src/commands.ts";
 import { CARD_COLUMNS, type CardColumn, type CardRow } from "../../../packages/store/src/index.ts";
 
 class CliUsageError extends Error {
@@ -33,6 +39,9 @@ interface ParsedArgs {
   description: string | undefined;
   workflow: string | undefined;
   key: string | undefined;
+  selection: string | undefined;
+  feedback: string | undefined;
+  reason: string | undefined;
   json: boolean;
   help: boolean;
   version: boolean;
@@ -47,6 +56,9 @@ const VALUE_FLAGS = new Set([
   "--description",
   "--workflow",
   "--key",
+  "--selection",
+  "--feedback",
+  "--reason",
 ]);
 const BOOLEAN_FLAGS = new Set(["--json", "--help", "-h", "--version", "-v"]);
 
@@ -60,23 +72,31 @@ Usage:
 Commands:
   add      Add a card to the board: --repo <owner/name> --title <text> --key <key>
            [--description <text>] [--workflow <name>]
+  approve  Approve a manual-handoff card: <key> --selection <id>
+  retry    Retry a blocked or stopped card in a new Spec round: <key>
+  revise   Revise a card in a new Spec round: <key> --feedback <text>
+  restart  Restart a card's Spec round: <key> <spec|plan|build>
+  discard  Discard a non-terminal card: <key> [--reason <text>]
+  stop     Stop a non-terminal card (blocked/stopped; preserves artifacts and selections): <key>
   board    Show all board columns
-  show     Show one card, its executions, artifact, receipts, scores and selections
+  show     Show one card, its executions, artifact, receipts, scores, selections and requests
   start    Run the fake Spec vertical for one card: <key> --config <file> [--plugins <dir>]...
   status   Show a short status for one card
-  stop     Stop a non-terminal card (blocked/stopped; preserves artifacts and selections)
   help     Show this help
   version  Print the CLI version
 
 Options:
   --state <dir>        State directory (default: $PATROL_STATE or .patrol)
-  --config <file>      Strict patrol.yaml configuration (start; default: patrol.yaml)
-  --plugins <dir>      Plugin root to load (start; repeatable; default: plugins)
+  --config <file>      Strict patrol.yaml configuration (start/retry/revise/restart; default: patrol.yaml)
+  --plugins <dir>      Plugin root to load (start/retry/revise/restart; repeatable; default: plugins)
   --repo <owner/name>  Repository for add
   --title <text>       Card title for add
   --description <text> Card description for add
-  --workflow <name>    Workflow name for add/start
+  --workflow <name>    Workflow name for add/start/retry/revise/restart
   --key <key>          Card key for add
+  --selection <id>     Winning selection id for approve
+  --feedback <text>    Feedback for revise (up to 16 KiB)
+  --reason <text>      Optional single-line reason for discard (up to 500 bytes)
   --json               Print machine-readable JSON where supported
   -h, --help           Show this help
   -v, --version        Print the CLI version
@@ -96,6 +116,9 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     description: undefined,
     workflow: undefined,
     key: undefined,
+    selection: undefined,
+    feedback: undefined,
+    reason: undefined,
     json: false,
     help: false,
     version: false,
@@ -153,6 +176,15 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
           case "--key":
             parsed.key = value;
             break;
+          case "--selection":
+            parsed.selection = value;
+            break;
+          case "--feedback":
+            parsed.feedback = value;
+            break;
+          case "--reason":
+            parsed.reason = value;
+            break;
         }
         continue;
       }
@@ -207,6 +239,94 @@ function requireOption(command: string, name: string, value: string | undefined)
     throw new CliUsageError(`${command} requires ${name}`);
   }
   return value;
+}
+
+function requireNoExtraPositionals(command: string, parsed: ParsedArgs): void {
+  if (parsed.positionals.length !== 1) {
+    throw new CliUsageError(`usage: patrol ${command} <key> [options]`);
+  }
+}
+
+function requireRestartTarget(parsed: ParsedArgs): { key: string; phase: string } {
+  if (parsed.positionals.length !== 2) {
+    throw new CliUsageError("usage: patrol restart <key> <spec|plan|build> [options]");
+  }
+  const key = parsed.positionals[0];
+  const phase = parsed.positionals[1];
+  if (key === undefined || key.length === 0 || phase === undefined) {
+    throw new CliUsageError("usage: patrol restart <key> <spec|plan|build> [options]");
+  }
+  if (phase !== "spec" && phase !== "plan" && phase !== "build") {
+    throw new CliUsageError("restart needs spec, plan or build");
+  }
+  return { key, phase };
+}
+
+function commandExecutionOptions(parsed: ParsedArgs): {
+  configPath: string;
+  pluginDirs: string[];
+  workflowName?: string;
+} {
+  return {
+    configPath: parsed.config ?? "patrol.yaml",
+    pluginDirs: parsed.plugins.length > 0 ? parsed.plugins : ["plugins"],
+    ...(parsed.workflow === undefined ? {} : { workflowName: parsed.workflow }),
+  };
+}
+
+function runQueuedCommand(
+  stateDir: string,
+  cardKey: string,
+  command: Command,
+  options: { configPath?: string; pluginDirs?: string[]; workflowName?: string } = {},
+): CommandDrainResult {
+  const invalid = validateCommand(command);
+  if (invalid !== null) throw new CliUsageError(invalid);
+  const requestId = enqueueCommandRequest({ stateDir, cardKey, command, ...options });
+  const results = drainCommandRequests({ stateDir });
+  const result = results.find((entry) => entry.requestId === requestId);
+  if (result === undefined) {
+    throw new Error(`command request ${requestId} was not consumed`);
+  }
+  if (!result.ok) {
+    throw new Error(result.error ?? result.outcome);
+  }
+  return result;
+}
+
+function renderCommandResult(result: CommandDrainResult, command: Command): string {
+  const card = result.card;
+  const view = result.view;
+  if (card === undefined || view === undefined) {
+    throw new Error("command result has no card view");
+  }
+  const selection = view.selections.at(-1) ?? null;
+  const lines = [
+    `card ${card.key}: ${titleCase(card.columnName)}/${card.state}${card.stage === null ? "" : ` stage=${card.stage}`}${selection === null ? "" : ` round=${selection.round}`}`,
+  ];
+  if (command.kind !== "discard" && selection !== null) {
+    lines.push(
+      `  selection: ${selection.id} winner=${winnerSlot(view, selection)} reason=${selection.reason}`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function outputCommandResult(
+  parsed: ParsedArgs,
+  result: CommandDrainResult,
+  command: Command,
+): void {
+  if (parsed.json) {
+    const body = {
+      ...(result.view ?? { card: result.card }),
+      request: { id: result.requestId, outcome: result.outcome },
+      cancelled_executions: result.cancelledExecutions ?? [],
+    };
+    outputJson(body);
+  } else {
+    process.stdout.write(renderCommandResult(result, command));
+  }
 }
 
 function renderBoard(columns: Record<CardColumn, CardRow[]>): string {
@@ -275,6 +395,13 @@ function renderShow(view: CardView): string {
     );
     lines.push(`    digests=${JSON.stringify(selection.digests)}`);
   }
+  lines.push("Requests:");
+  if (view.requests.length === 0) lines.push("  (none)");
+  for (const request of view.requests) {
+    lines.push(
+      `  #${request.id} kind=${request.kind} requested=${request.requestedAt} claimed=${request.claimedAt ?? "none"} handled=${request.handledAt ?? "none"} outcome=${request.outcome ?? "none"} payload=${JSON.stringify(request.payload)}`,
+    );
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -283,14 +410,18 @@ function renderStatus(view: CardView): string {
   const execution = latestExecution(view);
   const selection = view.selections.at(-1) ?? null;
   const artifact = view.artifacts.at(-1) ?? null;
+  const latestRequest = view.requests.at(-1) ?? null;
   const lines = [
     `${card.key}: ${card.columnName}/${card.state} stage=${card.stage ?? "none"} (workflow ${card.workflow})`,
     execution === null
       ? "execution: none"
-      : `execution: ${execution.id} dispatch=${execution.dispatchKey} slot=${execution.slot} status=${execution.status} reason=${execution.reason}`,
+      : `execution: ${execution.id} dispatch=${execution.dispatchKey} slot=${execution.slot} status=${execution.status} reason=${execution.reason} round=${execution.round}`,
     selection === null
       ? "selection: none"
-      : `selection: ${selection.id} winner=${winnerSlot(view, selection)} reason=${selection.reason}`,
+      : `selection: ${selection.id} round=${selection.round} winner=${winnerSlot(view, selection)} reason=${selection.reason}`,
+    latestRequest === null
+      ? "requests: none"
+      : `requests: ${view.requests.length} latest=#${latestRequest.id} kind=${latestRequest.kind} outcome=${latestRequest.outcome ?? "none"}`,
     artifact === null
       ? "artifact: none"
       : `artifact: ${artifact.kind} sha256=${artifact.sha256} size=${artifact.size}`,
@@ -306,6 +437,9 @@ function statusPayload(view: CardView): unknown {
     selection: view.selections.at(-1) ?? null,
     artifact: view.artifacts.at(-1) ?? null,
     scores: view.scores,
+    executions: view.executions,
+    selections: view.selections,
+    requests: view.requests,
   };
 }
 
@@ -411,18 +545,66 @@ function execute(parsed: ParsedArgs): number {
       }
       return 0;
     }
+    case "approve": {
+      requireNoExtraPositionals("approve", parsed);
+      const key = requireTarget("approve", parsed);
+      const selection = requireOption("approve", "--selection", parsed.selection);
+      const result = runQueuedCommand(stateDir, key, { kind: "approve", arg: selection });
+      outputCommandResult(parsed, result, { kind: "approve", arg: selection });
+      return 0;
+    }
+    case "retry": {
+      requireNoExtraPositionals("retry", parsed);
+      const key = requireTarget("retry", parsed);
+      const command: Command = { kind: "retry", arg: null };
+      const result = runQueuedCommand(stateDir, key, command, commandExecutionOptions(parsed));
+      outputCommandResult(parsed, result, command);
+      return 0;
+    }
+    case "revise": {
+      requireNoExtraPositionals("revise", parsed);
+      const key = requireTarget("revise", parsed);
+      const feedback = requireOption("revise", "--feedback", parsed.feedback);
+      const command: Command = { kind: "revise", arg: feedback };
+      const result = runQueuedCommand(stateDir, key, command, commandExecutionOptions(parsed));
+      outputCommandResult(parsed, result, command);
+      return 0;
+    }
+    case "restart": {
+      const { key, phase } = requireRestartTarget(parsed);
+      const command: Command = { kind: "restart", arg: phase };
+      const result = runQueuedCommand(stateDir, key, command, commandExecutionOptions(parsed));
+      outputCommandResult(parsed, result, command);
+      return 0;
+    }
+    case "discard": {
+      requireNoExtraPositionals("discard", parsed);
+      const key = requireTarget("discard", parsed);
+      const reason =
+        parsed.reason === undefined || parsed.reason.trim().length === 0 ? null : parsed.reason;
+      const command: Command = { kind: "discard", arg: reason };
+      const result = runQueuedCommand(stateDir, key, command);
+      outputCommandResult(parsed, result, command);
+      return 0;
+    }
     case "stop": {
       const key = requireTarget("stop", parsed);
-      const result = stopCard({ stateDir, cardKey: key });
+      const result = runQueuedCommand(stateDir, key, { kind: "stop", arg: null });
       if (parsed.json) {
         outputJson({
           card: result.card,
-          cancelled_executions: result.cancelledExecutions,
+          cancelled_executions: result.cancelledExecutions ?? [],
           view: result.view,
+          request: { id: result.requestId, outcome: result.outcome },
         });
       } else {
+        const card = result.card;
+        const view = result.view;
+        if (card === undefined || view === undefined) {
+          throw new Error("stop result has no card view");
+        }
         process.stdout.write(
-          `card ${result.card.key}: ${titleCase(result.card.columnName)}/${result.card.state}${result.cancelledExecutions.length > 0 ? ` (cancelled ${result.cancelledExecutions.length} running execution(s))` : ""}\n`,
+          `card ${card.key}: ${titleCase(card.columnName)}/${card.state}${(result.cancelledExecutions ?? []).length > 0 ? ` (cancelled ${(result.cancelledExecutions ?? []).length} running execution(s))` : ""}\n`,
         );
       }
       return 0;

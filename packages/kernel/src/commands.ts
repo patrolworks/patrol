@@ -102,7 +102,8 @@ export function validateCardCursor(cursor: CardCursor): string | null {
 export type CardIntent =
   | Command
   | { kind: "enter-stage"; stage: Stage }
-  | { kind: "finish-stage"; outcome: "done" | "blocked" };
+  | { kind: "finish-stage"; outcome: "done" | "blocked" }
+  | { kind: "await-approval" };
 
 export type CardIntentResult =
   | { ok: true; intent: CardIntent; from: CardCursor; to: CardCursor }
@@ -268,7 +269,8 @@ function copyCursor(cursor: CardCursor): CardCursor {
  * The single card-state/stage transition function for operator commands and workflow stage intents.
  * Commands keep their syntax/state rules (D1: `stop` is allowed from backlog and ready as well);
  * `enter-stage` only runs while the card is running and replaces the stage; `finish-stage` only runs while
- * running with a non-null stage and moves to done/blocked preserving that stage.
+ * running with a non-null stage and moves to done/blocked preserving that stage; `await-approval` only runs
+ * while running with a non-null stage and moves to awaiting-approval preserving that stage (manual handoff).
  */
 export function applyIntent(intent: CardIntent, card: CardCursor): CardIntentResult {
   const from = copyCursor(card);
@@ -301,6 +303,28 @@ export function applyIntent(intent: CardIntent, card: CardCursor): CardIntentRes
       intent,
       from,
       to: { state: intent.outcome, stage: card.stage },
+    };
+  }
+  if (intent.kind === "await-approval") {
+    if (card.state !== "running") {
+      return {
+        ok: false,
+        intent,
+        reason: `await-approval is not allowed in state ${card.state}`,
+      };
+    }
+    if (card.stage === null) {
+      return {
+        ok: false,
+        intent,
+        reason: "await-approval requires a stage in state running",
+      };
+    }
+    return {
+      ok: true,
+      intent,
+      from,
+      to: { state: "awaiting-approval", stage: card.stage },
     };
   }
   const invalid = validate(intent);

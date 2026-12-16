@@ -52,6 +52,17 @@ export interface SelectionView extends Omit<SelectionRow, "digests"> {
   digests: unknown;
 }
 
+export interface RequestView {
+  id: number;
+  kind: string;
+  cardKey: string | null;
+  payload: unknown;
+  requestedAt: number;
+  claimedAt: number | null;
+  handledAt: number | null;
+  outcome: string | null;
+}
+
 export interface CardView {
   card: CardRow;
   executions: ExecutionView[];
@@ -59,6 +70,7 @@ export interface CardView {
   receipts: ReceiptView[];
   scores: ScoreView[];
   selections: SelectionView[];
+  requests: RequestView[];
 }
 
 /** Row shapes as SQLite returns them; they never leave this module. */
@@ -127,6 +139,17 @@ export interface SelectionRecord {
   reason: string;
   digests: string;
   created_at: number;
+}
+
+export interface RequestRecord {
+  id: number;
+  kind: string;
+  card_key: string | null;
+  payload: string;
+  requested_at: number;
+  claimed_at: number | null;
+  handled_at: number | null;
+  outcome: string | null;
 }
 
 export function cardOf(record: CardRecord): CardRow {
@@ -208,6 +231,19 @@ export function selectionOf(record: SelectionRecord): SelectionView {
   };
 }
 
+export function requestOf(record: RequestRecord): RequestView {
+  return {
+    id: record.id,
+    kind: record.kind,
+    cardKey: record.card_key,
+    payload: parseJsonOrNull(record.payload),
+    requestedAt: record.requested_at,
+    claimedAt: record.claimed_at,
+    handledAt: record.handled_at,
+    outcome: record.outcome,
+  };
+}
+
 /** A payload or digest that does not parse is `null`, never an exception: the row is still readable. */
 function parseJsonOrNull(text: string): unknown {
   try {
@@ -224,6 +260,7 @@ export const ARTIFACT_ORDER = "order by artifacts.created_at, artifacts.id";
 export const RECEIPT_ORDER = "order by receipts.created_at, receipts.id";
 export const SCORE_ORDER = "order by scores.id";
 export const SELECTION_ORDER = "order by selections.round, selections.created_at, selections.id";
+export const REQUEST_ORDER = "order by requests.id";
 
 export function emptyBoardByColumn(): Record<CardColumn, CardRow[]> {
   return { backlog: [], ready: [], running: [], review: [], done: [], blocked: [], discarded: [] };

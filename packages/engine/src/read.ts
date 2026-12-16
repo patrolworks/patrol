@@ -18,6 +18,7 @@ export type {
   CardView,
   ExecutionView,
   ReceiptView,
+  RequestView,
   ScoreView,
   SelectionView,
 } from "../../store/src/index.ts";

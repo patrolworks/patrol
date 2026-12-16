@@ -27,6 +27,7 @@ export type {
   CardView,
   ExecutionView,
   ReceiptView,
+  RequestView,
   ScoreView,
   SelectionView,
 } from "./views.ts";

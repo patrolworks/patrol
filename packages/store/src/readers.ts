@@ -17,9 +17,12 @@ import {
   executionOf,
   groupByColumn,
   RECEIPT_ORDER,
+  REQUEST_ORDER,
   type ReceiptRecord,
   type ReceiptView,
+  type RequestRecord,
   receiptOf,
+  requestOf,
   SCORE_ORDER,
   type ScoreRecord,
   SELECTION_ORDER,
@@ -131,7 +134,20 @@ export class StoreReader {
         .query(`select * from selections where card_key = ? ${SELECTION_ORDER}`)
         .all(key) as SelectionRecord[]
     ).map(selectionOf);
-    return { card: cardOf(cardRecord), executions, artifacts, receipts, scores, selections };
+    const requests = (
+      this.database
+        .query(`select * from requests where card_key = ? ${REQUEST_ORDER}`)
+        .all(key) as RequestRecord[]
+    ).map(requestOf);
+    return {
+      card: cardOf(cardRecord),
+      executions,
+      artifacts,
+      receipts,
+      scores,
+      selections,
+      requests,
+    };
   }
 
   private receiptInside(executionId: string): ReceiptView | null {

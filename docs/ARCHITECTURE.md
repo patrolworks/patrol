@@ -48,11 +48,17 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   state-to-column map (`COLUMN_OF_STATE`/`columnOf`, with `deploying` projected to `running` and `stopped` to
   `blocked`), and `CardCursor = {state, stage}` where `stage` is the canonical contracts `Stage` or `null`. The
   unified `applyIntent(intent, cursor)` accepts operator `Command`s plus `enter-stage` (running only; replaces the
-  stage) and `finish-stage` (`running` with a non-null stage; `done`/`blocked`, preserves the stage), returns
-  `{ok, intent, from, to}` or `{ok:false, intent, reason}`, and preserves the stage for commands except `discard`,
-  which clears it to `null`. Stop commands are allowed from any non-terminal state (`backlog`, `ready`, `running`,
-  `awaiting-approval`, `blocked`, `deploying`) and refused from `done`, `stopped` and `discarded`; every other
-  command keeps its original state rules. The older `checkState`/`transition` helpers are internal and not exported.
+  stage), `finish-stage` (`running` with a non-null stage; `done`/`blocked`, preserves the stage) and
+  `await-approval` (`running` with a non-null stage; `awaiting-approval`, preserves the stage for manual handoff),
+  returns `{ok, intent, from, to}` or `{ok:false, intent, reason}`, and preserves the stage for commands except
+  `discard`, which clears it to `null`. Stop commands are allowed from any non-terminal state (`backlog`, `ready`,
+  `running`, `awaiting-approval`, `blocked`, `deploying`) and refused from `done`, `stopped` and `discarded`;
+  `approve` moves `awaiting-approval` to `running`, `retry` moves `blocked`/`stopped` to `running`, `revise` moves
+  `awaiting-approval`/`blocked`/`ready`/`stopped` to `running`, and `restart` moves
+  `running`/`awaiting-approval`/`blocked`/`ready`/`stopped`/`deploying` to `running`; `discard` moves any
+  non-terminal card to `discarded`. Every other command keeps its original state rules. The older
+  `checkState`/`transition` helpers are internal and not exported. The engine has no `moveCard` and no direct card
+  `UPDATE`: every state/stage change is computed through `applyIntent` and written by one `transitionCard` call.
   Rubric defaults are applied when omitted (`tie_margin=0`, `required_sections=[]`, `max_bytes=null`); unknown
   fields are refused and `null` is accepted only for `max_bytes`. The rubric digest is canonical over the
   normalized object (stable key order, lowercased/sorted sections, defaults applied), not over the YAML bytes, so
@@ -134,20 +140,44 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   candidate/reviewer personas, runs the fake Spec candidates sequentially, stores the immutable spec artifacts and
   receipts, and reads the rubric digest back from each producer receipt. Every card change is computed through
   kernel `applyIntent` calls chained in memory and persisted with one `transitionCard` call, so no intermediate
-  cursor is observable (for example start plus `enter-stage("spec")` writes `running/spec` once). The Spec flow
-  records `running/spec` on start, `running/spec-review` when review starts, and `done` or `blocked` with the
-  stage preserved on the final intent. `startSpec` requires `state = backlog`/column `backlog` and refuses
-  `stopped` (resuming a stopped card with dispatch, round and idempotency is R2.3), `running`, `done` and other
-  non-backlog cards; setup errors leave the card in backlog. A producer that fails or comes back blocked only
-  excludes its own slot; when no producer reaches the review, the card blocks as `blocked/spec` with no
-  spec-review stage, no reviewer rows and no selection, and the motives stay in the failed producer executions.
-  Reviews run sequentially in opaque order with one reviewer execution per eligible candidate
-  (`dispatch_key <card>/<gen>/spec-review/<opaqueId>/1`, reviewer slot, `candidate = <opaqueId>`); a review or
-  score error only excludes its own slot and leaves no running execution. Gate failures never exclude: gates run
-  after the review and their feedback is persisted in the single round-1 selection. Persisted receipts and scores
-  keep the opaque id; the kernel receives an internal copy of each score with `candidate` set back to the slot
-  after the parser validates it against the expected opaque id, so a divergent claim is refused without
-  overwriting it, and the final A<B<C tiebreak is an engine-documented decision.
+  cursor is observable (for example start plus `enter-stage("spec")` writes `running/spec` once; a command plus
+  `enter-stage("spec")` writes one final cursor). The Spec flow records `running/spec` on start/restart,
+  `running/spec-review` when review starts, and on the final intent `done` (automatic handoff) or
+  `awaiting-approval` (manual handoff, stage `spec-review` preserved) for a winner, or `blocked` with the stage
+  preserved when there is no eligible winner. `startSpec` requires `state = backlog`/column `backlog`; repeated
+  `start` with an existing selection is idempotent, while resuming stopped, blocked or running cards uses the
+  `retry`/`restart`/`revise` commands (clear refusal messages point there); setup errors leave the card in
+  backlog. The CLI writes one `kind: "command"` request (card key and payload `{command, configPath?,
+  pluginDirs?, workflowName?}`) and calls the engine drain; `drainCommandRequests` claims each request atomically
+  once, executes the command and completes it with `outcome: "ok"` or `outcome: "error: <reason>"` and
+  `handled_at`, so replaying the drain never reapplies an effect. Invalid payloads/usage errors never stay
+  pending (usage errors do not enqueue) and a claimed row left without outcome by a crashed consumer is closed as
+  interrupted rather than reapplied. `approve` requires the existing selection id of the card with a non-null
+  winner and keeps the stage; no Plan dispatch happens before R3. `retry`, `revise` and `restart spec` execute a new
+  Spec round `N+1`: the round is taken from the max persisted round, dispatch keys are unique per round/attempt
+  (round 1 attempt 1 keeps the replay-compatible suffix `1`, later rounds use `<round>.<attempt>`), and old
+  executions, artifacts, receipts, scores and selections are preserved. `revise` copies its feedback into
+  producer and reviewer `TaskEnvelope.feedback` and receipt payloads; `restart plan|build` fails closed with a
+  phase error and leaves the card unchanged. Before executing a new round, running executions orphaned by a crash
+  are finished as `failed` with a stale-round reason and the card transitions in the same `store.transaction`. A
+  producer that fails or comes back blocked only excludes its own slot; when no producer reaches the review, one
+  transaction finishes every failed producer execution and blocks the card as `blocked/spec` with no spec-review
+  stage, no reviewer rows and no selection, and the motives stay in the failed producer executions. Reviews run
+  sequentially in opaque order with one reviewer execution per eligible candidate (`dispatch_key
+  <card>/<gen>/spec-review/<opaqueId>/<round suffix>`, reviewer slot, `candidate = <opaqueId>`); a review or score
+  error only excludes its own slot and leaves no running execution. Gate failures never exclude: gates run after
+  the review and their feedback is persisted in the round selection. Persisted receipts and scores keep the opaque
+  id; the kernel receives an internal copy of each score with `candidate` set back to the slot after the parser
+  validates it against the expected opaque id, so a divergent claim is refused without overwriting it, and the
+  final A<B<C tiebreak is an engine-documented decision. `stop` and `discard` cancel running executions and
+  transition the card (`stopped` with stage preserved, or `discarded` with stage null) in one transaction; every
+  owner transition that combines `finishExecution` and `transitionCard` is atomic. The N1 test seam exposes
+  `SPEC_CHECKPOINTS` and `SimulatedCrash`: a crash at any write-ahead point (before/after producer artifact,
+  receipt, execution accept, reviewer start, review/score, selection and transition) leaves the exact partial
+  state, and reopening the state directory followed by `restart spec` or `retry` completes with no stale running
+  execution and no duplicate dispatch key, receipt, score or selection round. N2 is enforced for producer and
+  reviewer turns in single/multi-candidate runs and new rounds: `startExecution` is always called before
+  dispatching `deps.produce`/`deps.review`.
 - Blind identity: producer slots never reach the reviewer. Each state directory holds one installation-local
   `blind.key` (32 random bytes, regular file, owner-only `0600`, created once race-safely; a missing, corrupt,
   unreadable or loosely-permissioned key fails closed without ever exposing the value). Opaque ids are
@@ -166,10 +196,18 @@ refuses at `start`. No extension calls another extension, and the operator UI ta
   projections. State databases older than schema version 2 are not supported beyond migration `0002`, and
   receipts from the earlier pre-canonical score contract are not migrated or read for compatibility: `show`
   operates on a database in this contract generation.
-- `apps/cli`: the `patrol` binary (`apps/cli/src/main.ts`, `bin.patrol` in `package.json`) with `add`, `board`,
-  `show`, `start`, `status`, `stop`, `help` and `version`, `--state`, `--config`, `--plugins`, card flags,
-  `--json` and non-zero exit codes with human errors. `board`, `show` and `status` render `stage` in their text
-  output and in their JSON payloads (for example `C-1: done/done stage=spec-review`).
+- `apps/cli`: the `patrol` binary (`apps/cli/src/main.ts`, `bin.patrol` in `package.json`) with `add`, `approve`,
+  `retry`, `revise`, `restart`, `discard`, `stop`, `board`, `show`, `start`, `status`, `help` and `version`,
+  `--state`, `--config`, `--plugins`, `--selection`, `--feedback`, `--reason`, card flags, `--json` and non-zero
+  exit codes with human errors. The operator commands `approve` (`--selection <id>`), `retry`, `revise`
+  (`--feedback <text>`), `restart` (`<spec|plan|build>`), `discard` (`[--reason <text>]`) and `stop` enqueue a
+  `command` request through the engine and drain it, printing the resulting card/round/selection or the error;
+  `--config`/`--plugins` (and `--workflow`) apply to `start`/`retry`/`revise`/`restart`. `MAX_FEEDBACK` (16 KiB) and
+  `MAX_DISCARD_REASON` (500 bytes, single line) are enforced before enqueueing, and `--json` prints the view plus
+  the request id/outcome and cancelled execution ids. `board`, `show` and `status` render `state`, `stage`,
+  executions, selections and the newest round in text and JSON; `show` includes a `Requests` section and
+  `show --json`/`status --json` expose the card's requests with their payload/outcome/handled status, executions and
+  selections with rounds (for example `C-1: done/done stage=spec-review`).
 
 ## Current vertical slice
 
@@ -180,24 +218,43 @@ The implemented workflow is one card through the Spec phase:
    installation-local `blind.key`, loads plugins/rubric, runs the fake producers sequentially, validates
    `TaskEnvelope`/`ProducerResult` with the contracts and stores each spec artifact and producer receipt. In one
    store transition the card enters `running` with stage `spec`; a producer that fails or comes back blocked only
-   excludes its slot, and with zero producers reaching the review the card blocks as `blocked/spec` with no
-   further rows.
+   excludes its slot, and with zero producers reaching the review one transaction finishes the failed producer
+   executions and blocks the card as `blocked/spec` with no further rows.
 3. The engine enters stage `spec-review` and reviews every eligible candidate once in opaque order, giving the
    blind fake reviewer only the artifact, the parsed rubric, the opaque candidate id, the receipt's rubric
    digest and that reviewer's envelope. The kernel validates the canonical `ScoreResult` shape and identity
-   context against the expected opaque id.
+   context against the expected opaque id. Producer and reviewer executions are registered with
+   `startExecution` before their turn is dispatched (N2).
 4. Kernel gates run after the review and one `select` call decides the winner (or blocked with no eligible
    candidate / `review blocked: <prerequisite>` / per-slot motives); the engine passes the `contract_valid` fact
    from its producer-result validation and persists scores (normalized, none for blocked), each reviewer receipt
-   (raw and normalized wire score, no internal `adjusted` field), one round-1 selection (`winnerExecution`,
-   `reason`, audit `digests`) and transitions the card to `done` or `blocked` with stage `spec-review`
-   preserved.
+   (raw and normalized wire score, no internal `adjusted` field), one round selection (`winnerExecution`,
+   `reason`, audit `digests`) and transitions the card: `done` for automatic handoff, `awaiting-approval` for
+   manual handoff (both with stage `spec-review` preserved), or `blocked` when there is no winner.
 5. Repeating `start` on a card with a persisted decision returns the same execution/artifact/selection without
    writing duplicates; reopening the state reads the same rows from SQLite.
-
-`stop` moves any non-terminal card (`backlog`, `ready`, `running`, `awaiting-approval`, `blocked`, `deploying`)
-to state `stopped` in the `blocked` column, preserves the last stage, cancels a running execution if present and
-preserves artifacts and selections; terminal `done`, `stopped` and `discarded` cards are refused.
+6. Operator commands flow through `kind: "command"` requests consumed once by the engine drain:
+   - `approve <key> --selection <id>` validates the winning selection of an `awaiting-approval` card and moves it to
+     `running` with the stage preserved (Plan dispatch is R3); invalid or missing selections and wrong states are
+     refused without mutation.
+   - `retry <key>`, `revise <key> --feedback <text>` and `restart <key> spec` start a new Spec round `N+1` from the
+     allowed states (`blocked`/`stopped`, `awaiting-approval`/`blocked`/`ready`/`stopped`, and
+     `running`/`awaiting-approval`/`blocked`/`ready`/`stopped`/`deploying` respectively). Old executions/artifacts/
+     receipts/scores/selections stay intact, stale running executions from a crash are finished failed in the same
+     transaction as the new round's transition, dispatch keys include round/attempt, the new selection has round
+     `N+1`, and `show`/`status` read the latest selection. `revise` carries its feedback into the new round's
+     producer/reviewer envelopes and receipts. `restart plan|build` fails closed with a phase error and changes
+     nothing.
+   - `discard <key> [--reason <text>]` moves any non-terminal card to `discarded` with stage null; `stop <key>` moves
+     any non-terminal card (`backlog`, `ready`, `running`, `awaiting-approval`, `blocked`, `deploying`) to
+     `stopped` in the `blocked` column with the last stage preserved. Both cancel running executions and transition
+     the card in one transaction and preserve artifacts and selections; `stop` refuses `done`/`stopped`/`discarded`
+     cards and `discard` refuses `done`/`discarded` cards as their kernel rules require.
+   - Requests are completed with `ok` or `error: <reason>` and handled timestamps; invalid/error requests never stay
+     pending, usage errors do not enqueue, and replaying the drain does not reapply an effect. A crash at any
+     write-ahead point (`SPEC_CHECKPOINTS`/`SimulatedCrash`) leaves a recoverable state: reopening and running
+     `restart spec` or `retry` completes without duplicate dispatch keys, receipts, scores or selection rounds and
+     without stale running executions.
 
 Contracts (interfaces and JSON schemas for the ports, tasks, results, rubrics and module manifests) are a versioned
 package in this repository; extensions consume it without copied contract trees or SHA pins. See
