@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::rubric::{Rubric, GATE_IDS};
+use crate::rubric::Rubric;
 use crate::value::is_js_whitespace;
 
 /// Check state vocabulary for `required_checks_pass`.
@@ -121,40 +121,46 @@ fn match_heading(chars: &[char], start: usize) -> Option<(usize, String)> {
     if hashes == 0 || index >= chars.len() || !is_js_whitespace(chars[index]) {
         return None;
     }
+    let whitespace_start = index;
     while index < chars.len() && is_js_whitespace(chars[index]) {
         index += 1;
     }
-    let capture_start = index;
-    let mut capture_end = capture_start;
-    while capture_end < chars.len() {
-        let ch = chars[capture_end];
-        if is_line_terminator(ch) {
-            break;
-        }
-        capture_end += 1;
-        if capture_end <= capture_start {
-            continue;
-        }
-        // `(.+?)` lazy: try \s*$ with greedy whitespace and backtracking.
-        let mut whitespace_end = capture_end;
-        while whitespace_end < chars.len() && is_js_whitespace(chars[whitespace_end]) {
-            whitespace_end += 1;
-        }
-        let mut end = whitespace_end;
-        loop {
-            let dollar =
-                end == chars.len() || (end < chars.len() && is_line_terminator(chars[end]));
-            if dollar {
-                let capture: String = chars[capture_start..capture_end].iter().collect();
-                return Some((end, capture));
-            }
-            if end == capture_end {
+    let whitespace_len = index - whitespace_start;
+    // `\s+` is greedy but may give back whitespace so `(.+?)` can capture trailing spaces
+    // (reference `"#  "` captures one space).
+    for kept in (1..=whitespace_len).rev() {
+        let capture_start = whitespace_start + kept;
+        let mut capture_end = capture_start;
+        while capture_end < chars.len() {
+            let ch = chars[capture_end];
+            if is_line_terminator(ch) {
                 break;
             }
-            end -= 1;
-            // Only positions inside the whitespace run are valid backtracking points.
-            if end < capture_start {
-                break;
+            capture_end += 1;
+            if capture_end <= capture_start {
+                continue;
+            }
+            // `(.+?)` lazy: try \s*$ with greedy whitespace and backtracking.
+            let mut whitespace_end = capture_end;
+            while whitespace_end < chars.len() && is_js_whitespace(chars[whitespace_end]) {
+                whitespace_end += 1;
+            }
+            let mut end = whitespace_end;
+            loop {
+                let dollar =
+                    end == chars.len() || (end < chars.len() && is_line_terminator(chars[end]));
+                if dollar {
+                    let capture: String = chars[capture_start..capture_end].iter().collect();
+                    return Some((end, capture));
+                }
+                if end == capture_end {
+                    break;
+                }
+                end -= 1;
+                // Only positions inside the whitespace run are valid backtracking points.
+                if end < capture_start {
+                    break;
+                }
             }
         }
     }
@@ -504,9 +510,6 @@ pub fn run_gates(rubric: &Rubric, facts: &ArtifactFacts<'_>) -> Result<Vec<GateR
             },
             "no_tests_deleted" => deleted_tests_gate(facts.text),
             other => {
-                if !GATE_IDS.contains(&other) {
-                    return Err(GateError::new(format!("unknown gate {other}")));
-                }
                 return Err(GateError::new(format!("unknown gate {other}")));
             }
         };

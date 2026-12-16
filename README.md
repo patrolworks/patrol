@@ -56,6 +56,9 @@ JSONL framing and canonical digests offline as part of `cargo test --workspace -
   (`0x1F`, `0o17`, `010`, `00`, `.inf`, `.nan`, overflowing integers). A small fraction of corrupted YAML texts that
   Bun rejects can still parse here (57 of 40,000 mutations in review); whenever both accept a rubric, the canonical
   digest matches.
+- `requirement_ids` scans each line start like the reference global regex; pathological input with
+  tens of thousands of empty lines is quadratic (50,000 newlines ~0.33 s in release and ~2.6 s in the
+  reference JS). `max_size` is an independent gate, so callers should bound candidate text size.
 
 ## CI
 

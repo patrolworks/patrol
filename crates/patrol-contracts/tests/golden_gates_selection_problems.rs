@@ -14,10 +14,11 @@ use patrol_contracts::{
     rubric_sha256,
 };
 use patrol_kernel::{
-    classify, group, is_problem_kind, max_size_gate, problem_definition, requirement_ids,
+    checks_gate, classify, deleted_tests_gate, gate_summary, group, heading_sections,
+    is_problem_kind, max_size_gate, patch_gate, problem_definition, requirement_ids,
     requirements_gate, rubric::Rubric, run_gates, sections_gate, select as select_candidates,
-    signature, sorted_registry_keys, total_tenths, GateResult, ProblemKind, ScoreStatus,
-    PROBLEM_KINDS, PROBLEM_SCHEMA,
+    signature, sorted_registry_keys, total_tenths, ArtifactFacts, CheckState, GateResult,
+    ProblemKind, ScoreStatus, PROBLEM_KINDS, PROBLEM_SCHEMA,
 };
 use serde_json::{json, Map, Value};
 
@@ -277,7 +278,17 @@ fn execute_selection_vector(vector: &Value) -> Value {
         .expect("candidates")
         .iter()
         .map(|candidate| {
-            candidate_evidence_from_value(&rubric, digest, expectation, candidate)
+            // Golden selection vectors parse each score with a per-candidate expectation; this
+            // adaptation belongs in the test, never in the production conversion.
+            let mut candidate_expectation = expectation.clone();
+            if let Some(candidate_name) = candidate
+                .get("score")
+                .and_then(|score| score.get("candidate"))
+                .and_then(Value::as_str)
+            {
+                candidate_expectation["expectedCandidate"] = json!(candidate_name);
+            }
+            candidate_evidence_from_value(&rubric, digest, &candidate_expectation, candidate)
                 .unwrap_or_else(|error| panic!("{id}: {error}"))
         })
         .collect();
@@ -591,4 +602,319 @@ fn gate_helper_structs_compare_all_fields() {
         &json!({"id": "required_sections", "passed": false, "detail": "missing: goal"}),
         "gate result",
     );
+}
+
+#[test]
+fn candidate_evidence_enforces_caller_expectation() {
+    let vectors = all_kernel_vectors();
+    let vector = filter_category(&vectors, "selection")
+        .into_iter()
+        .find(|vector| id_of(vector) == "kernel/selection/higher-total-wins")
+        .expect("selection vector");
+    let input = input_of(vector);
+    let object = input.as_object().expect("selection input");
+    let rubric: Rubric = rubric_from_json(object.get("rubric").expect("rubric")).expect("rubric");
+    let digest = object
+        .get("rubric_digest")
+        .and_then(Value::as_str)
+        .expect("digest");
+    let candidate = object
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|candidates| candidates.first())
+        .expect("first candidate");
+    let mut wrong_expectation = object.get("expectation").expect("expectation").clone();
+    wrong_expectation["expectedCandidate"] = json!("NOBODY");
+    let error = candidate_evidence_from_value(&rubric, digest, &wrong_expectation, candidate)
+        .expect_err("wrong caller expectedCandidate must be rejected");
+    assert!(
+        error
+            .message()
+            .contains("score.candidate: belongs to another candidate"),
+        "{error}"
+    );
+    let score = candidate.get("score").expect("candidate score");
+    let score_error =
+        patrol_contracts::score_from_value(&rubric, digest, score, &wrong_expectation)
+            .expect_err("score conversion with wrong expectation must fail too");
+    assert_eq!(
+        score_error.message(),
+        "score.candidate: belongs to another candidate"
+    );
+}
+
+#[test]
+fn gate_facts_true_false_and_missing_have_exact_results() {
+    let mut rubric: Rubric = rubric_from_json(&json!({
+        "schema": "patrol.rubric.v1",
+        "stage": "Spec",
+        "categories": [
+            {"id": "clarity", "weight": 3, "floor": 2, "question": "Is every requirement checkable by a test?"},
+            {"id": "scope", "weight": 1, "floor": 1, "question": "Is the scope the smallest that solves the issue?"}
+        ],
+        "gates": [
+            "contract_valid",
+            "requirements_covered",
+            "tasks_have_tests",
+            "patch_applies",
+            "required_checks_pass"
+        ],
+        "threshold": 70
+    }))
+    .expect("rubric");
+    let expected_results = |items: &[(&str, bool, &str)]| -> Value {
+        Value::Array(
+            items
+                .iter()
+                .map(|(id, passed, detail)| {
+                    gate_result_to_value(&GateResult::new(*id, *passed, *detail))
+                })
+                .collect(),
+        )
+    };
+
+    let all_true = ArtifactFacts {
+        text: "x",
+        patch_applies: Some(true),
+        checks: Some(CheckState::Success),
+        contract_valid: Some(true),
+        requirements_covered: Some(true),
+        tasks_have_tests: Some(true),
+    };
+    let results = run_gates(&rubric, &all_true).expect("all true");
+    expect_ok(
+        Value::Array(results.iter().map(gate_result_to_value).collect()),
+        &expected_results(&[
+            ("contract_valid", true, ""),
+            ("requirements_covered", true, ""),
+            ("tasks_have_tests", true, ""),
+            ("patch_applies", true, ""),
+            ("required_checks_pass", true, ""),
+        ]),
+        "all true facts",
+    );
+
+    let all_false = ArtifactFacts {
+        text: "x",
+        patch_applies: Some(false),
+        checks: Some(CheckState::Failure),
+        contract_valid: Some(false),
+        requirements_covered: Some(false),
+        tasks_have_tests: Some(false),
+    };
+    let results = run_gates(&rubric, &all_false).expect("all false");
+    expect_ok(
+        Value::Array(results.iter().map(gate_result_to_value).collect()),
+        &expected_results(&[
+            (
+                "contract_valid",
+                false,
+                "the producer result failed the contract",
+            ),
+            (
+                "requirements_covered",
+                false,
+                "the plan does not cover every requirement",
+            ),
+            ("tasks_have_tests", false, "a task has no test"),
+            ("patch_applies", false, "the patch does not apply"),
+            ("required_checks_pass", false, "required checks: failure"),
+        ]),
+        "all false facts",
+    );
+
+    let mut rubric_all = rubric.clone();
+    rubric_all.gates = vec![
+        "contract_valid".to_string(),
+        "requirements_covered".to_string(),
+        "tasks_have_tests".to_string(),
+        "patch_applies".to_string(),
+        "required_checks_pass".to_string(),
+    ];
+    let missing_facts = ArtifactFacts::default();
+    let results = run_gates(&rubric_all, &missing_facts).expect("missing facts");
+    expect_ok(
+        Value::Array(results.iter().map(gate_result_to_value).collect()),
+        &expected_results(&[
+            (
+                "contract_valid",
+                false,
+                "the producer result was not validated",
+            ),
+            (
+                "requirements_covered",
+                false,
+                "the requirement coverage was not checked",
+            ),
+            ("tasks_have_tests", false, "the task tests were not checked"),
+            ("patch_applies", false, "the patch was not checked"),
+            (
+                "required_checks_pass",
+                false,
+                "the checks were not reported",
+            ),
+        ]),
+        "missing facts",
+    );
+
+    for (check, detail) in [
+        (CheckState::Pending, "required checks: pending"),
+        (CheckState::Infra, "required checks: infra"),
+    ] {
+        let gate = checks_gate(check);
+        expect_ok(
+            gate_result_to_value(&gate),
+            &json!({"id": "required_checks_pass", "passed": false, "detail": detail}),
+            "checks gate",
+        );
+    }
+    expect_ok(
+        gate_result_to_value(&checks_gate(CheckState::Success)),
+        &json!({"id": "required_checks_pass", "passed": true, "detail": ""}),
+        "checks success",
+    );
+    expect_ok(
+        gate_result_to_value(&patch_gate(false, "")),
+        &json!({"id": "patch_applies", "passed": false, "detail": "the patch does not apply"}),
+        "patch default detail",
+    );
+    expect_ok(
+        gate_result_to_value(&patch_gate(false, "base moved")),
+        &json!({"id": "patch_applies", "passed": false, "detail": "base moved"}),
+        "patch custom detail",
+    );
+    expect_ok(
+        gate_result_to_value(&patch_gate(true, "ignored")),
+        &json!({"id": "patch_applies", "passed": true, "detail": ""}),
+        "patch true",
+    );
+    rubric.gates = vec!["required_checks_pass".to_string()];
+    for (check, detail) in [
+        (CheckState::Pending, "required checks: pending"),
+        (CheckState::Infra, "required checks: infra"),
+    ] {
+        let facts = ArtifactFacts {
+            checks: Some(check),
+            ..ArtifactFacts::default()
+        };
+        let results = run_gates(&rubric, &facts).expect("checks run");
+        expect_ok(
+            Value::Array(results.iter().map(gate_result_to_value).collect()),
+            &expected_results(&[("required_checks_pass", false, detail)]),
+            "run gates checks state",
+        );
+    }
+}
+
+#[test]
+fn problem_group_tie_order_and_unique_issues() {
+    let rows: Vec<Value> = vec![
+        json!({"card_id":"P-1","issue":"w#2","execution_id":"e-1","kind":"quota","signature":"q","summary":"q-first","at":10}),
+        json!({"card_id":"P-2","issue":"w#1","execution_id":"e-2","kind":"quota","signature":"q","summary":"q-tie-last","at":10}),
+        json!({"card_id":"P-1","issue":"w#2","execution_id":null,"kind":"quota","signature":"q","summary":"q-old","at":5}),
+        json!({"card_id":"P-3","issue":"i1","execution_id":null,"kind":"ci","signature":"c","summary":"ci-old","at":20}),
+        json!({"card_id":"P-4","issue":"i2","execution_id":null,"kind":"infra","signature":"i","summary":"infra-new","at":30}),
+    ];
+    let parsed: Vec<_> = rows
+        .iter()
+        .map(|row| problem_row_from_value(row).expect("problem row"))
+        .collect();
+    let groups: Vec<Value> = group(&parsed).iter().map(problem_group_to_value).collect();
+    let expected = json!([
+        {
+            "kind": "quota",
+            "signature": "q",
+            "count": 3,
+            "issues": ["w#1", "w#2"],
+            "last": 10,
+            "example": "q-tie-last"
+        },
+        {
+            "kind": "infra",
+            "signature": "i",
+            "count": 1,
+            "issues": ["i2"],
+            "last": 30,
+            "example": "infra-new"
+        },
+        {
+            "kind": "ci",
+            "signature": "c",
+            "count": 1,
+            "issues": ["i1"],
+            "last": 20,
+            "example": "ci-old"
+        }
+    ]);
+    expect_ok(Value::Array(groups), &expected, "problem groups");
+}
+
+#[test]
+fn classify_result_observed_and_ineligible_standalone() {
+    assert_eq!(classify("result observed").as_str(), "contract");
+    assert_eq!(classify("ineligible").as_str(), "ineligible");
+    assert_eq!(classify("something ineligible here").as_str(), "ineligible");
+}
+
+#[test]
+fn signature_hex_id_limits_are_exact() {
+    for (length, expected) in [
+        (6usize, "a".repeat(6)),
+        (7usize, "<id>".to_string()),
+        (64usize, "<id>".to_string()),
+        (65usize, "a".repeat(65)),
+    ] {
+        let input = "a".repeat(length);
+        assert_eq!(signature(&input), expected, "hex id length {length}");
+    }
+}
+
+#[test]
+fn gate_line_starts_suffixes_unknown_gate_and_summary() {
+    for separator in ["\r", "\u{2028}", "\u{2029}"] {
+        let text = format!("# Goal{separator}## Requirements");
+        let gate = sections_gate(&text, &["goal".to_string(), "requirements".to_string()]);
+        assert!(gate.passed, "separator {:?}: {:?}", separator, gate);
+    }
+    let ids = requirement_ids("R1: a\rR2: b\u{2028}R3: c\u{2029}R4: d");
+    assert_eq!(ids, vec!["R1", "R2", "R3", "R4"]);
+
+    let spec_tsx = "diff --git a/a/b.spec.tsx b/a/b.spec.tsx\ndeleted file mode 100644\n";
+    let gate = deleted_tests_gate(spec_tsx);
+    expect_ok(
+        gate_result_to_value(&gate),
+        &json!({"id": "no_tests_deleted", "passed": false, "detail": "deletes a/b.spec.tsx"}),
+        "spec.tsx deletion",
+    );
+
+    let mut rubric: Rubric = rubric_from_json(&json!({
+        "schema": "patrol.rubric.v1",
+        "stage": "Spec",
+        "categories": [
+            {"id": "clarity", "weight": 3, "floor": 2, "question": "Is every requirement checkable by a test?"},
+            {"id": "scope", "weight": 1, "floor": 1, "question": "Is the scope the smallest that solves the issue?"}
+        ],
+        "gates": ["contract_valid"],
+        "threshold": 70
+    }))
+    .expect("rubric");
+    rubric.gates = vec!["bogus".to_string()];
+    let error = run_gates(&rubric, &ArtifactFacts::default()).expect_err("unknown gate must fail");
+    assert_eq!(error.message(), "unknown gate bogus");
+
+    let summary = gate_summary(&[
+        GateResult::new("required_sections", false, "missing: goal"),
+        GateResult::new("required_checks_pass", true, ""),
+        GateResult::new("max_size", false, ""),
+    ]);
+    assert_eq!(summary, "required_sections: missing: goal; max_size");
+
+    assert_eq!(heading_sections("#  "), vec![" ".to_string()]);
+}
+
+#[test]
+fn artifact_facts_unknown_check_state_message() {
+    let error = artifact_facts_from_value(&json!({"text": "x", "checks": "bogus"}))
+        .expect_err("unknown check state must fail");
+    assert_eq!(error.message(), "facts.checks: unknown check state bogus");
 }

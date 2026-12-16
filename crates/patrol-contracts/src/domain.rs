@@ -129,9 +129,9 @@ pub fn artifact_facts_from_value(value: &Value) -> Result<ArtifactFacts<'_>, Con
 
 /// Parse one candidate evidence wire object, including its optional raw score.
 ///
-/// Selection golden vectors parse each candidate score against the score's own candidate claim so
-/// that a score written for another slot reaches `select` and is rejected there as a selection
-/// error (matching the reference selection test).
+/// The caller-provided `expectation` is enforced as-is: the score candidate must match the
+/// caller's `expectedCandidate`. Tests that need a per-candidate expectation (for example the
+/// reference selection vectors) build it in the test, never in production.
 pub fn candidate_evidence_from_value(
     rubric: &Rubric,
     digest: &str,
@@ -154,21 +154,16 @@ pub fn candidate_evidence_from_value(
     let score = match object.get("score") {
         None | Some(Value::Null) => None,
         Some(Value::Object(score_object)) => {
-            let mut context = expectation
-                .as_object()
-                .ok_or_else(|| ConversionError::new("candidate expectation must be an object"))?
-                .clone();
-            if let Some(candidate) = score_object.get("candidate").and_then(Value::as_str) {
-                context.insert(
-                    "expectedCandidate".to_string(),
-                    Value::String(candidate.to_string()),
-                );
+            if expectation.as_object().is_none() {
+                return Err(ConversionError::new(
+                    "candidate expectation must be an object",
+                ));
             }
             let parsed = parse_score_result(
                 rubric,
                 digest,
                 &json_to_value(&Value::Object(score_object.clone())),
-                &json_to_value(&Value::Object(context)),
+                &json_to_value(expectation),
             )
             .map_err(|error| {
                 ConversionError::new(format!("candidate score: {}", error.message()))
