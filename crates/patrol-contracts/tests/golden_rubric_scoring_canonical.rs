@@ -14,8 +14,8 @@ use patrol_contracts::{
 };
 use patrol_kernel::{
     below_floor, blocking_findings, category_by_id, major_findings, parse_rubric,
-    parse_score_result, total_tenths, total_weight, Number, Rubric, ScoreStatus,
-    Value as KernelValue,
+    parse_score_result, total_tenths, total_weight, Number, Phase, ReviewStage, Rubric,
+    ScoreResult, ScoreStatus, Value as KernelValue,
 };
 use serde_json::{json, Value};
 
@@ -536,4 +536,218 @@ fn kernel_rejects_unknown_finding_category_and_duplicate_gates() {
         error.message(),
         "rubric.required_sections: duplicate section"
     );
+}
+
+fn sample_rubric_value() -> Value {
+    json!({
+        "schema": "patrol.rubric.v1",
+        "stage": "Spec",
+        "categories": [
+            {
+                "id": "clarity",
+                "weight": 3,
+                "floor": 2,
+                "question": "Is every requirement checkable by a test?"
+            },
+            {
+                "id": "scope",
+                "weight": 1,
+                "floor": 1,
+                "question": "Is the scope the smallest that solves the issue?"
+            }
+        ],
+        "gates": ["required_sections"],
+        "threshold": 70,
+        "tie_margin": 4,
+        "required_sections": ["Goal"],
+        "max_bytes": 4096
+    })
+}
+
+fn sample_scoring_case() -> (Rubric, String, Value, Value) {
+    let rubric = parse_rubric(&json_to_value(&sample_rubric_value())).expect("sample rubric");
+    let digest = rubric_sha256(&rubric);
+    let head = "a".repeat(40);
+    let input = json!({"kind": "spec", "id": "spec-1", "sha256": "e".repeat(64)});
+    let context = json!({
+        "expectedCandidate": "candidate-a",
+        "expectedExecutionId": "exec-1",
+        "expectedStage": "spec-review",
+        "expectedInputs": [input],
+        "expectedHeadSha": head
+    });
+    let score = json!({
+        "schema_version": 1,
+        "execution_id": "exec-1",
+        "stage": "spec-review",
+        "summary": "Reviewed candidate against the rubric.",
+        "observed_head_sha": head,
+        "inputs": [input],
+        "prerequisite": null,
+        "status": "scored",
+        "candidate": "candidate-a",
+        "rubric_sha256": digest,
+        "categories": {
+            "clarity": {"score": 3, "evidence": "checked the requirements"},
+            "scope": {"score": 2, "evidence": "checked the scope"}
+        },
+        "findings": [
+            {"category": "scope", "severity": "major", "summary": "drops the path", "location": "spec.md:12"}
+        ]
+    });
+    (rubric, digest, score, context)
+}
+
+fn scoring_error_message(rubric: &Rubric, digest: &str, score: &Value, context: &Value) -> String {
+    parse_score_result(
+        rubric,
+        digest,
+        &json_to_value(score),
+        &json_to_value(context),
+    )
+    .expect_err("score must be rejected")
+    .message()
+    .to_string()
+}
+
+#[test]
+fn score_identity_checks_have_exact_messages() {
+    let (rubric, digest, score, context) = sample_scoring_case();
+    assert!(parse_score_result(
+        &rubric,
+        &digest,
+        &json_to_value(&score),
+        &json_to_value(&context)
+    )
+    .is_ok());
+
+    let mut execution = score.clone();
+    execution["execution_id"] = json!("exec-2");
+    assert_eq!(
+        scoring_error_message(&rubric, &digest, &execution, &context),
+        "score.execution_id: does not match the expected execution"
+    );
+
+    let mut stage = score.clone();
+    stage["stage"] = json!("plan-review");
+    assert_eq!(
+        scoring_error_message(&rubric, &digest, &stage, &context),
+        "score.stage: does not match the expected stage"
+    );
+
+    let mut rubric_stage = score.clone();
+    rubric_stage["stage"] = json!("plan-review");
+    let mut plan_context = context.clone();
+    plan_context["expectedStage"] = json!("plan-review");
+    assert_eq!(
+        scoring_error_message(&rubric, &digest, &rubric_stage, &plan_context),
+        "score.stage: does not match the rubric stage"
+    );
+
+    let mut inputs = score.clone();
+    inputs["inputs"][0]["id"] = json!("spec-2");
+    assert_eq!(
+        scoring_error_message(&rubric, &digest, &inputs, &context),
+        "score.inputs: do not match the expected inputs"
+    );
+
+    let mut rubric_digest = score.clone();
+    rubric_digest["rubric_sha256"] = json!("d".repeat(64));
+    assert_eq!(
+        scoring_error_message(&rubric, &digest, &rubric_digest, &context),
+        "score.rubric_sha256: does not match the rubric in this run"
+    );
+}
+
+#[test]
+fn kernel_weight_threshold_limits_and_extra_category_errors() {
+    for weight in [0, 11] {
+        let mut value = sample_rubric_value();
+        value["categories"][0]["weight"] = json!(weight);
+        let error = parse_rubric(&json_to_value(&value))
+            .expect_err("weight outside 1..=10 must be rejected");
+        assert_eq!(
+            error.message(),
+            "rubric.categories[0].weight: must be an integer between 1 and 10"
+        );
+    }
+    for weight in [1, 10] {
+        let mut value = sample_rubric_value();
+        value["categories"][0]["weight"] = json!(weight);
+        assert!(parse_rubric(&json_to_value(&value)).is_ok());
+    }
+    for threshold in [-0.1, 100.1] {
+        let mut value = sample_rubric_value();
+        value["threshold"] = json!(threshold);
+        let error = parse_rubric(&json_to_value(&value))
+            .expect_err("threshold outside 0..=100 must be rejected");
+        assert_eq!(
+            error.message(),
+            "rubric.threshold: must be a number between 0 and 100"
+        );
+    }
+    for threshold in [0, 100] {
+        let mut value = sample_rubric_value();
+        value["threshold"] = json!(threshold);
+        assert!(parse_rubric(&json_to_value(&value)).is_ok());
+    }
+
+    let (rubric, digest, mut score, context) = sample_scoring_case();
+    score["categories"]["extra"] = json!({"score": 4, "evidence": "not in rubric"});
+    assert_eq!(
+        scoring_error_message(&rubric, &digest, &score, &context),
+        "score.categories.extra: is not a category of the rubric"
+    );
+}
+
+#[test]
+fn total_tenths_empty_rubric_does_not_divide_by_zero() {
+    let rubric = Rubric {
+        schema: "patrol.rubric.v1".to_string(),
+        stage: Phase::Spec,
+        categories: Vec::new(),
+        gates: Vec::new(),
+        threshold: Number::Integer(70),
+        tie_margin: Number::Integer(0),
+        required_sections: Vec::new(),
+        max_bytes: None,
+    };
+    let score = ScoreResult {
+        execution_id: "exec-1".to_string(),
+        stage: ReviewStage::SpecReview,
+        summary: "summary".to_string(),
+        observed_head_sha: "a".repeat(40),
+        inputs: Vec::new(),
+        outputs: None,
+        skills_used: None,
+        candidate: "candidate-a".to_string(),
+        rubric_sha256: "c".repeat(64),
+        status: ScoreStatus::Scored,
+        prerequisite: None,
+        categories: Vec::new(),
+        findings: Vec::new(),
+        adjusted: Vec::new(),
+    };
+    let error = total_tenths(&rubric, &score).expect_err("empty rubric must not divide by zero");
+    assert_eq!(error.code(), "score");
+    assert_eq!(error.message(), "score: rubric has no total weight");
+}
+
+#[test]
+fn js_string_formats_numbers_like_javascript_in_gate_errors() {
+    let number = KernelValue::Number(Number::Float(1e-7));
+    assert_eq!(number.js_string(), "1e-7");
+    assert_eq!(
+        KernelValue::Number(Number::Float(1e-6)).js_string(),
+        "0.000001"
+    );
+    assert_eq!(
+        KernelValue::Number(Number::Float(1e21)).js_string(),
+        "1e+21"
+    );
+    let mut value = sample_rubric_value();
+    value["gates"] = json!([1e-7]);
+    let error = parse_rubric(&json_to_value(&value))
+        .expect_err("numeric gate must be rejected with JS number text");
+    assert_eq!(error.message(), "rubric.gates: unknown gate 1e-7");
 }

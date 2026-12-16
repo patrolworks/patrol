@@ -137,6 +137,130 @@ fn yaml_duplicate_keys_are_rejected_not_last_wins() {
 }
 
 #[test]
+fn yaml_deep_nesting_is_rejected_without_abort() {
+    for depth in [1000usize, 30_000usize] {
+        let deep = format!("{}1\n", "- ".repeat(depth));
+        let error = parse_yaml_value(&deep).expect_err("deep YAML must fail closed");
+        assert!(
+            error.message().contains("nesting depth") || error.message().contains("invalid YAML"),
+            "depth {depth}: {error}"
+        );
+        let error = patrol_contracts::rubric_from_yaml(&deep)
+            .expect_err("deep YAML rubric must fail closed");
+        assert!(matches!(error, RubricFromYamlError::Yaml(_)));
+    }
+    for flow in ["[[[", "{a: {a: 1", &"[".repeat(200)] {
+        assert!(
+            parse_yaml_value(flow).is_err(),
+            "flow input must fail closed: {flow:.20}"
+        );
+    }
+    let deep_flow = format!("{}1{}", "[".repeat(300), "]".repeat(300));
+    let error = parse_yaml_value(&deep_flow).expect_err("deep flow sequence must fail");
+    assert!(
+        error.message().contains("nesting depth")
+            || error.message().contains("recursion limit")
+            || error.message().contains("invalid YAML"),
+        "{error}"
+    );
+}
+
+#[test]
+fn yaml_alias_and_tag_are_rejected() {
+    let alias = parse_yaml_value("defaults: &d\n  a: 1\ncopy: *d\n")
+        .expect_err("YAML alias must be rejected");
+    assert!(alias.message().contains("aliases"), "{alias}");
+    let tag = parse_yaml_value("schema: !!str patrol.rubric.v1\n")
+        .expect_err("YAML tag must be rejected");
+    assert!(tag.message().contains("tags"), "{tag}");
+    let custom_tag =
+        parse_yaml_value("value: !custom x\n").expect_err("custom YAML tag must be rejected");
+    assert!(
+        custom_tag.message().contains("tags") || custom_tag.message().contains("invalid YAML"),
+        "{custom_tag}"
+    );
+}
+
+#[test]
+fn yaml_ambiguous_numeric_scalars_fail_closed() {
+    for scalar in [
+        "0x1F",
+        "0o17",
+        "0b101",
+        "010",
+        "00",
+        "-010",
+        ".inf",
+        "-.inf",
+        ".nan",
+        "9223372036854775808",
+    ] {
+        let input = format!("value: {scalar}\n");
+        let error =
+            parse_yaml_value(&input).expect_err(&format!("{scalar} must be refused as ambiguous"));
+        assert!(
+            error.message().contains("ambiguous YAML numeric scalar"),
+            "{scalar}: {error}"
+        );
+    }
+}
+
+#[test]
+fn json_and_yaml_long_fractions_have_reference_digest() {
+    let cases = [
+        (
+            "97.80808356590569",
+            "e058535af4be895e7e4513c83fb5e17a7fc6a57e28ea3c6c4714f938432dff4b",
+        ),
+        (
+            "2.867",
+            "e6e16e94495b6f793e810ac50dc8e9a70c7565f7076437ea664eec29088430ae",
+        ),
+        (
+            "29.999",
+            "b22ede287d5081cefbe2d9119b4b1191f83894ff1de0c98f4518137773173b48",
+        ),
+        (
+            "70.12345678901234",
+            "9c66d1436bc2b761f732e29878d2b5a1a882242028ffd82185c82bb5f98f0d50",
+        ),
+        (
+            "1.23456789123e-7",
+            "36d2f463e63e4fce928b773248f8f2e14bfc20e80ab6f3c40eb61a2113d739ce",
+        ),
+    ];
+    for (literal, expected_digest) in cases {
+        let json_text = format!(
+            r#"{{"schema":"patrol.rubric.v1","stage":"Spec","threshold":{literal},"tie_margin":4,"max_bytes":4096,"required_sections":["Goal"],"gates":["required_sections"],"categories":[{{"id":"clarity","weight":3,"floor":2,"question":"Is every requirement checkable by a test?"}},{{"id":"scope","weight":1,"floor":1,"question":"Is the scope the smallest that solves the issue?"}}]}}"#
+        );
+        let yaml_text = format!(
+            "schema: patrol.rubric.v1\nstage: Spec\nthreshold: {literal}\ntie_margin: 4\nmax_bytes: 4096\nrequired_sections: [Goal]\ngates: [required_sections]\ncategories:\n  - {{ id: clarity, weight: 3, floor: 2, question: \"Is every requirement checkable by a test?\" }}\n  - {{ id: scope, weight: 1, floor: 1, question: \"Is the scope the smallest that solves the issue?\" }}\n"
+        );
+        let from_json = patrol_contracts::rubric_from_json(
+            &serde_json::from_str(&json_text).expect("JSON parses"),
+        )
+        .unwrap_or_else(|error| panic!("{literal} JSON: {error}"));
+        let from_yaml = patrol_contracts::rubric_from_yaml(&yaml_text)
+            .unwrap_or_else(|error| panic!("{literal} YAML: {error}"));
+        assert_eq!(
+            canonical_rubric_json(&from_json),
+            canonical_rubric_json(&from_yaml),
+            "{literal}: JSON and YAML canonical JSON must match"
+        );
+        assert_eq!(
+            rubric_sha256(&from_json),
+            expected_digest,
+            "{literal}: JSON digest must match reference"
+        );
+        assert_eq!(
+            rubric_sha256(&from_yaml),
+            expected_digest,
+            "{literal}: YAML digest must match reference"
+        );
+    }
+}
+
+#[test]
 fn yaml_rubric_fixtures_convert_and_invalid_is_refused() {
     let fixtures = fixtures_dir();
     let mut names: Vec<String> = fs::read_dir(&fixtures)

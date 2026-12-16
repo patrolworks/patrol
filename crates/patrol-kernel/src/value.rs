@@ -119,8 +119,7 @@ impl Value {
             Value::Null => String::from("null"),
             Value::Bool(true) => String::from("true"),
             Value::Bool(false) => String::from("false"),
-            Value::Number(Number::Integer(value)) => alloc::format!("{value}"),
-            Value::Number(Number::Float(value)) => alloc::format!("{value}"),
+            Value::Number(number) => js_number_string(*number),
             Value::String(text) => text.clone(),
             Value::Array(items) => items
                 .iter()
@@ -133,6 +132,68 @@ impl Value {
             Value::Object(_) => String::from("[object Object]"),
         }
     }
+}
+
+pub(crate) fn js_number_string(number: Number) -> String {
+    match number {
+        Number::Integer(integer) => alloc::format!("{integer}"),
+        Number::Float(float) => js_float_string(float),
+    }
+}
+
+fn js_float_string(float: f64) -> String {
+    if !float.is_finite() {
+        return String::from("null");
+    }
+    if float == 0.0 {
+        return String::from("0");
+    }
+    let negative = float < 0.0;
+    let absolute = if negative { -float } else { float };
+    let scientific = alloc::format!("{absolute:e}");
+    let Some((mantissa, exponent_text)) = scientific.split_once('e') else {
+        return scientific;
+    };
+    let exponent: i32 = exponent_text.parse().unwrap_or(0);
+    let mut digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    let n = exponent + 1;
+    let mut rendered = String::new();
+    if negative {
+        rendered.push('-');
+    }
+    if k <= n && n <= 21 {
+        rendered.push_str(&digits);
+        for _ in 0..(n - k) {
+            rendered.push('0');
+        }
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        rendered.push_str(&digits[..split]);
+        rendered.push('.');
+        rendered.push_str(&digits[split..]);
+    } else if -6 < n && n <= 0 {
+        rendered.push_str("0.");
+        for _ in 0..(-n) {
+            rendered.push('0');
+        }
+        rendered.push_str(&digits);
+    } else {
+        rendered.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            rendered.push('.');
+            rendered.push_str(&digits[1..]);
+        }
+        rendered.push('e');
+        if n > 0 {
+            rendered.push('+');
+        }
+        rendered.push_str(&alloc::format!("{}", n - 1));
+    }
+    rendered
 }
 
 /// ECMAScript `String.prototype.trim` whitespace set (includes U+FEFF, excludes U+0085).

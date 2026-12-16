@@ -103,8 +103,14 @@ printf '%s\n' "$lib_code" | grep -Eq '^[[:space:]]*extern crate alloc;[[:space:]
 # Reject dependency entries in any Cargo dependency table: plain, dotted/table, quoted, target/dev/build.
 manifest_code="$(strip_toml_comment "$MANIFEST")"
 if ! printf '%s\n' "$manifest_code" | awk '
-    function is_build_key(trimmed) {
-        return trimmed ~ /^("build"|build)[[:space:]]*(=|\.)/
+    function is_build_key(trimmed, quote, single_quoted) {
+        quote = sprintf("%c", 39)
+        if (trimmed ~ /^("build"|build)[[:space:]]*(=|\.)/) return 1
+        single_quoted = quote "build" quote
+        if (substr(trimmed, 1, length(single_quoted)) == single_quoted) {
+            if (substr(trimmed, length(single_quoted) + 1) ~ /^[[:space:]]*(=|\.)/) return 1
+        }
+        return 0
     }
     BEGIN { bad = 0 }
     {

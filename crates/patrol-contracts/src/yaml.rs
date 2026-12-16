@@ -1,13 +1,18 @@
 //! Strict YAML-to-kernel-Value decoding using yaml-rust2 parser events.
 //!
-//! Keys keep document order, duplicate keys are rejected explicitly (no last-wins), and aliases,
-//! tags and multiple documents fail closed.
+//! Keys keep document order, duplicate keys are rejected explicitly (no last-wins), nesting depth
+//! is capped at 128, aliases/tags/multiple documents fail closed, and ambiguous plain numeric
+//! scalars (hex/octal/binary, leading-zero integers, `.inf`/`.nan`, overflowing integers) are
+//! refused instead of guessed.
 
 use std::fmt;
 
 use patrol_kernel::{Number, Value};
-use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
-use yaml_rust2::scanner::{Marker, TScalarStyle};
+use yaml_rust2::parser::{Event, Parser};
+use yaml_rust2::scanner::TScalarStyle;
+
+/// Maximum nesting depth accepted for sequences/mappings.
+const MAX_YAML_DEPTH: usize = 128;
 
 /// YAML conversion failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +145,10 @@ impl Builder {
             return;
         }
         let value = if style == TScalarStyle::Plain {
+            if is_ambiguous_numeric(&text) {
+                self.fail(format!("ambiguous YAML numeric scalar: {text}"));
+                return;
+            }
             plain_scalar(&text)
         } else {
             Value::String(text)
@@ -152,7 +161,12 @@ impl Builder {
             return;
         }
         match event {
-            Event::StreamStart | Event::StreamEnd | Event::DocumentEnd | Event::Nothing => {}
+            Event::StreamStart | Event::DocumentEnd | Event::Nothing => {}
+            Event::StreamEnd => {
+                if !self.stack.is_empty() {
+                    self.fail("unterminated YAML document");
+                }
+            }
             Event::DocumentStart => {
                 self.documents += 1;
                 if self.documents > 1 {
@@ -172,6 +186,10 @@ impl Builder {
                     self.fail("YAML mapping keys must be scalar strings");
                     return;
                 }
+                if self.stack.len() >= MAX_YAML_DEPTH {
+                    self.fail(format!("YAML nesting depth exceeds {MAX_YAML_DEPTH}"));
+                    return;
+                }
                 self.stack.push(Frame::Sequence(Vec::new()));
             }
             Event::SequenceEnd => match self.stack.pop() {
@@ -185,6 +203,10 @@ impl Builder {
                 }
                 if self.map_expects_key() {
                     self.fail("YAML mapping keys must be scalar strings");
+                    return;
+                }
+                if self.stack.len() >= MAX_YAML_DEPTH {
+                    self.fail(format!("YAML nesting depth exceeds {MAX_YAML_DEPTH}"));
                     return;
                 }
                 self.stack.push(Frame::Mapping {
@@ -211,10 +233,50 @@ impl Builder {
     }
 }
 
-impl MarkedEventReceiver for Builder {
-    fn on_event(&mut self, event: Event, _mark: Marker) {
-        self.handle_event(event);
+fn is_ambiguous_numeric(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".inf" | "+.inf" | "-.inf" | ".nan" | "+.nan" | "-.nan"
+    ) {
+        return true;
     }
+    let unsigned = text
+        .strip_prefix('+')
+        .or_else(|| text.strip_prefix('-'))
+        .unwrap_or(text);
+    for prefix in ["0x", "0o", "0b"] {
+        if unsigned.len() > 2
+            && unsigned
+                .get(..2)
+                .map(|start| start.eq_ignore_ascii_case(prefix))
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    let digits = unsigned;
+    if digits.len() > 1
+        && digits.starts_with('0')
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let digit_slice = if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if !digit_slice.is_empty() && digit_slice.iter().all(u8::is_ascii_digit) {
+        if digit_slice.len() > 1 && digit_slice[0] == b'0' {
+            return true;
+        }
+        if text.parse::<i64>().is_err() {
+            return true;
+        }
+    }
+    false
 }
 
 fn plain_scalar(text: &str) -> Value {
@@ -273,9 +335,16 @@ fn looks_like_float(text: &str) -> bool {
 pub fn parse_yaml_value(text: &str) -> Result<Value, YamlError> {
     let mut parser = Parser::new_from_str(text);
     let mut builder = Builder::new();
-    parser
-        .load(&mut builder, true)
-        .map_err(|error| YamlError::new(format!("invalid YAML: {error}")))?;
+    loop {
+        let (event, _mark) = parser
+            .next_token()
+            .map_err(|error| YamlError::new(format!("invalid YAML: {error}")))?;
+        let stream_end = matches!(event, Event::StreamEnd);
+        builder.handle_event(event);
+        if builder.error.is_some() || stream_end {
+            break;
+        }
+    }
     if let Some(error) = builder.error {
         return Err(YamlError::new(error));
     }

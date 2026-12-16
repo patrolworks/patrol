@@ -725,6 +725,9 @@ pub fn total_tenths(rubric: &Rubric, score: &ScoreResult) -> Result<i64, ScoreEr
         return Err(ScoreError::new("score: a blocked result has no total"));
     }
     let weights = total_weight(rubric);
+    if weights == 0 {
+        return Err(ScoreError::new("score: rubric has no total weight"));
+    }
     let mut points: i64 = 0;
     for category in &rubric.categories {
         let category_score = score.category_score(&category.id).unwrap_or(0);
