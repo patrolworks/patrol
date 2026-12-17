@@ -134,10 +134,12 @@ the HTTP layer must retry/translate it.
   account/UID or the state files can recover an admin — local-trusted is not a sandbox.
 - `patrol token create --state-dir <DIR> --user-id <ID> --label <LABEL> --token-file <PATH>` —
   issues a 90-day PAT offline, writes it via a 0600 temporary file plus atomic rename to the explicit
-  path (no home-directory default; refuses loose modes, symlinks, hardlinks and reserved Patrol state
-  names such as `patrol.db`, `patrol.lock`, `admin.key`, `blind.key`, `backups` case-insensitively;
-  an existing destination is only replaced when its whole content is one valid PAT line), prints the
-  raw token once, and never logs/stores it in audit. `token list` prints one structured metadata line
+  path (no home-directory default; refuses loose modes, symlinks, hardlinks; rejects reserved final
+  basenames and, inside the state directory, reserved internal components and non-ASCII/control
+  names; reserved names include `patrol.db`, `patrol.db-journal`, `patrol.db-wal`, `patrol.db-shm`,
+  `patrol.lock`, `admin.key`, `blind.key`, `backups`; an existing destination is only replaced when
+  its whole content is one valid PAT line), prints the raw token once, and never logs/stores it in
+  audit. `token list` prints one structured metadata line
   per token (`token-id=... | user-id=... | label=... | expires-at=... | status=...`) with control
   characters/line separators visibly escaped and no raw tabs/control bytes (never raw token/hash);
   `token revoke --token-id <ID>` and `token revoke-all --user-id <ID>` revoke offline.

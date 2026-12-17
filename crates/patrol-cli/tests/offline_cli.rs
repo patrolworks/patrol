@@ -593,6 +593,23 @@ fn token_lifecycle_writes_0600_file_shows_once_and_audits_system() {
     );
     assert!(!out.contains(&raw_token));
     assert!(!out.contains(&raw_hash));
+    // Expiry boundary: active at expiry-1, expired at exact expiry and after.
+    let expiry = NOW + PAT_DEFAULT_TTL_MS;
+    let (result, before_expiry, _) = run_cli(&list_args, uid, false, expiry - 1, &[]);
+    assert!(result.is_ok());
+    assert!(
+        before_expiry.ends_with("status=active\n"),
+        "{before_expiry:?}"
+    );
+    let (result, at_expiry, _) = run_cli(&list_args, uid, false, expiry, &[]);
+    assert!(result.is_ok());
+    assert!(at_expiry.ends_with("status=expired\n"), "{at_expiry:?}");
+    let (result, after_expiry, _) = run_cli(&list_args, uid, false, expiry + 1, &[]);
+    assert!(result.is_ok());
+    assert!(
+        after_expiry.ends_with("status=expired\n"),
+        "{after_expiry:?}"
+    );
     // Revoke one token.
     let revoke_args = strings(&[
         "token",
@@ -659,12 +676,30 @@ fn token_lifecycle_writes_0600_file_shows_once_and_audits_system() {
         .iter()
         .all(|token| token.revoked_at.is_some()));
     let audits = view.audit_entries().unwrap();
-    assert!(audits
+    let revoke_all_audit = audits
         .iter()
-        .any(|entry| entry.action == "auth.pat.revoke_all" && entry.actor_id == "system"));
-    assert!(audits
+        .find(|entry| {
+            entry.action == "auth.pat.revoke_all"
+                && entry.result == "ok"
+                && entry.target_id.as_deref() == Some("admin")
+        })
+        .expect("revoke-all success audit");
+    assert_eq!(revoke_all_audit.actor_id, "system");
+    assert_eq!(revoke_all_audit.actor_kind, StoreActorKind::System);
+    assert_eq!(revoke_all_audit.origin, Origin::System);
+    assert_eq!(revoke_all_audit.target_type, "user");
+    let revoke_audit = audits
         .iter()
-        .any(|entry| entry.action == "auth.pat.revoke" && entry.actor_id == "system"));
+        .find(|entry| {
+            entry.action == "auth.pat.revoke"
+                && entry.result == "ok"
+                && entry.target_id.as_deref() == Some(token_id.as_str())
+        })
+        .expect("revoke success audit");
+    assert_eq!(revoke_audit.actor_id, "system");
+    assert_eq!(revoke_audit.actor_kind, StoreActorKind::System);
+    assert_eq!(revoke_audit.origin, Origin::System);
+    assert_eq!(revoke_audit.target_type, "token");
     drop(view);
     drop(store);
     // List after revoke-all marks all revoked.
@@ -864,7 +899,7 @@ fn token_file_rejects_reserved_patrol_state_names_case_insensitively() {
     assert!(backups.is_dir());
     assert!(fs::read_dir(&backups).unwrap().next().is_none());
     // Nonexistent reserved names inside the state dir are refused without creating files.
-    for name in ["patrol.db-wal", "patrol.db-shm"] {
+    for name in ["patrol.db-journal", "patrol.db-wal", "patrol.db-shm"] {
         let target = state.join(name);
         let result = create_for(&target);
         assert!(matches!(result, Err(CliError::Failed(_))), "{name}");
@@ -911,6 +946,8 @@ fn token_file_rejects_reserved_patrol_state_names_case_insensitively() {
         "Backups",
         "PATROL.DB-WAL",
         "Patrol.Db-Shm",
+        "PATROL.DB-JOURNAL",
+        "Patrol.Db-Journal",
     ]
     .iter()
     .enumerate()
@@ -1207,6 +1244,16 @@ fn doctor_prints_exact_local_trusted_text_and_validates_all_permissions() {
         missing_token.to_str().unwrap(),
     ]);
     expect_fail(&missing_args, uid, "unavailable");
+    // Backups directory permissions must be 0700.
+    fs::set_permissions(&backups, Permissions::from_mode(0o755)).unwrap();
+    expect_fail(&args, uid, "backups directory");
+    fs::set_permissions(&backups, Permissions::from_mode(0o700)).unwrap();
+    // A hard-linked state file is rejected.
+    let state_hardlink = dir.path.join("state-token-hardlink");
+    fs::hard_link(&token_inside, &state_hardlink).unwrap();
+    expect_fail(&args, uid, "hard linked");
+    fs::remove_file(&state_hardlink).unwrap();
+    assert!(run_cli(&args, uid, false, NOW, &[]).0.is_ok());
     // Owner mismatch and root refusal; root produces no output and no side effect.
     expect_fail(&args, uid.wrapping_add(1), "owner mismatch");
     let root_state = dir.state("doctor-root-missing");
@@ -1554,4 +1601,108 @@ fn non_bootstrap_commands_never_create_state_directories_or_files() {
     assert!(format!("{result:?}").contains("database file is missing"));
     assert!(out.contains("runtime: local-trusted"));
     assert!(fs::read_dir(&doctor_state).unwrap().next().is_none());
+}
+
+#[test]
+fn token_file_name_rules_scope_to_state_dir_and_final_basename() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    let create_for = |target: &Path| -> (Result<(), CliError>, String) {
+        let args = strings(&[
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            "scope",
+            "--token-file",
+            target.to_str().unwrap(),
+        ]);
+        let (result, out, _) = run_cli(&args, uid, false, NOW, &[]);
+        (result, out)
+    };
+    // External parent directory named Backups (analogous to /Volumes/Backups/pat) is allowed.
+    let volumes = dir.path.join("Volumes");
+    let external_backups = volumes.join("Backups");
+    DirBuilder::new().mode(0o700).create(&volumes).unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&external_backups)
+        .unwrap();
+    let external_target = external_backups.join("pat");
+    let (result, out) = create_for(&external_target);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(is_valid_pat(out.lines().nth(2).expect("raw token")));
+    assert_eq!(
+        fs::symlink_metadata(&external_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    // Non-ASCII file names outside the state dir remain allowed.
+    let external_unicode = dir.path.join("café.token");
+    assert!(create_for(&external_unicode).0.is_ok());
+    // Reserved final basenames are refused anywhere, even outside the state dir.
+    for name in [
+        "patrol.db-journal",
+        "PATROL.DB-JOURNAL",
+        "Backups",
+        "admin.key",
+    ] {
+        let target = external_backups.join(name);
+        let (result, out) = create_for(&target);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{name}");
+        assert!(format!("{result:?}").contains("reserved"), "{result:?}");
+        assert!(out.is_empty());
+        if name != "Backups" {
+            assert!(!target.exists(), "{name}");
+        }
+    }
+    // Files inside the state dir require ASCII non-control names; macOS casefold U+017F is refused.
+    for invalid_inside in [
+        "backup\u{017f}".to_string(),
+        "Backup\u{017f}".to_string(),
+        "café.token".to_string(),
+        "bad\u{1b}.token".to_string(),
+        "new\nline".to_string(),
+    ] {
+        let target = state.join(&invalid_inside);
+        let (result, out) = create_for(&target);
+        assert!(
+            matches!(result, Err(CliError::Failed(_))),
+            "{invalid_inside:?}"
+        );
+        assert!(
+            format!("{result:?}").contains("ASCII"),
+            "{invalid_inside:?}: {result:?}"
+        );
+        assert!(out.is_empty());
+        assert!(!target.exists(), "{invalid_inside:?} must not be created");
+    }
+    // Reserved internal components are refused and state remains healthy (list + doctor).
+    let internal_reserved = state.join("patrol.db-journal");
+    assert!(matches!(
+        create_for(&internal_reserved).0,
+        Err(CliError::Failed(_))
+    ));
+    assert!(!internal_reserved.exists());
+    let list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    let (result, out, _) = run_cli(&list_args, uid, false, NOW + 1, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(out.lines().count(), 2);
+    let doctor_args = strings(&["doctor", "--state-dir", state_text]);
+    assert!(run_cli(&doctor_args, uid, false, NOW, &[]).0.is_ok());
 }

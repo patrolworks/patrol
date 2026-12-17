@@ -406,6 +406,28 @@ fn token_create_binary_refuses_reserved_state_files_without_corrupting_database(
         assert_eq!(upper_meta.ino(), fs::symlink_metadata(&db).unwrap().ino());
         assert_eq!(fs::read(&upper).unwrap(), db_before);
     }
+    // SQLite journal path is also reserved and never created/tokenized.
+    let journal = state.join("patrol.db-journal");
+    let journal_output = Command::new(env!("CARGO_BIN_EXE_patrol"))
+        .args([
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            "journal",
+            "--token-file",
+            journal.to_str().unwrap(),
+        ])
+        .output()
+        .expect("token create journal");
+    assert_eq!(journal_output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&journal_output.stderr).contains("reserved"));
+    assert!(!journal.exists());
+    assert_eq!(fs::read(&db).unwrap(), db_before);
+    assert_eq!(fs::read(&lock).unwrap(), lock_before);
     // Database is still readable/usable and no token was created.
     let list = Command::new(env!("CARGO_BIN_EXE_patrol"))
         .args([

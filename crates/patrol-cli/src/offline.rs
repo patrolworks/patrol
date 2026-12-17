@@ -18,8 +18,9 @@ use patrol_store::{
 
 const TOKEN_TMP_PREFIX: &str = ".patrol-token-tmp-";
 const PAT_FILE_LEN: usize = 11 + 64 + 1;
-const RESERVED_STATE_NAMES: [&str; 7] = [
+const RESERVED_STATE_NAMES: [&str; 8] = [
     "patrol.db",
+    "patrol.db-journal",
     "patrol.db-wal",
     "patrol.db-shm",
     "patrol.lock",
@@ -51,33 +52,83 @@ compile_error!("unsupported Linux architecture for O_NOFOLLOW");
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("unsupported target OS for offline token files");
 
-fn component_is_reserved(component: &std::ffi::OsStr) -> bool {
-    let lowered = component.to_string_lossy().to_lowercase();
-    RESERVED_STATE_NAMES.contains(&lowered.as_str())
+fn normalize_absolute_path(path: &Path) -> Result<PathBuf, CliError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| CliError::Failed("cannot resolve current directory".to_string()))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Ok(normalized)
 }
 
-fn validate_reserved_token_path(path: &Path) -> Result<(), CliError> {
-    for component in path.components() {
-        if let std::path::Component::Normal(name) = component {
-            if component_is_reserved(name) {
-                return Err(CliError::Failed(
-                    "token file path uses a reserved Patrol state name".to_string(),
-                ));
-            }
-        }
+fn relative_inside_state_dir(state_dir: &Path, path: &Path) -> Result<Option<PathBuf>, CliError> {
+    let state_abs = normalize_absolute_path(state_dir)?;
+    let path_abs = normalize_absolute_path(path)?;
+    if let Ok(relative) = path_abs.strip_prefix(&state_abs) {
+        return Ok(Some(relative.to_path_buf()));
     }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if let Ok(canonical_parent) = fs::canonicalize(parent) {
-        for component in canonical_parent.components() {
-            if let std::path::Component::Normal(name) = component {
-                if component_is_reserved(name) {
-                    return Err(CliError::Failed(
-                        "token file path uses a reserved Patrol state name".to_string(),
-                    ));
-                }
+    if let (Ok(canonical_state), Ok(canonical_parent)) =
+        (fs::canonicalize(state_dir), fs::canonicalize(parent))
+    {
+        if let Some(file_name) = path.file_name() {
+            let canonical_dest = canonical_parent.join(file_name);
+            if let Ok(relative) = canonical_dest.strip_prefix(&canonical_state) {
+                return Ok(Some(relative.to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn validate_token_destination_path(state_dir: &Path, path: &Path) -> Result<(), CliError> {
+    let Some(final_name) = path.file_name() else {
+        return Err(CliError::Failed(
+            "an explicit token file path is required".to_string(),
+        ));
+    };
+    let final_text = final_name.to_string_lossy();
+    let final_lower = final_text.to_ascii_lowercase();
+    if RESERVED_STATE_NAMES.contains(&final_lower.as_str()) {
+        return Err(CliError::Failed(
+            "token file path uses a reserved Patrol state name".to_string(),
+        ));
+    }
+    if let Some(relative) = relative_inside_state_dir(state_dir, path)? {
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(CliError::Failed(
+                    "token file path inside the state directory is invalid".to_string(),
+                ));
+            };
+            let text = name.to_string_lossy();
+            if !text.is_ascii() || text.bytes().any(|byte| byte.is_ascii_control()) {
+                return Err(CliError::Failed(
+                    "token file path inside the state directory must use ASCII names".to_string(),
+                ));
+            }
+            let lower = text.to_ascii_lowercase();
+            if RESERVED_STATE_NAMES.contains(&lower.as_str()) {
+                return Err(CliError::Failed(
+                    "token file path uses a reserved Patrol state name".to_string(),
+                ));
             }
         }
     }
@@ -522,13 +573,18 @@ struct TokenFileWrite {
 }
 
 impl TokenFileWrite {
-    fn prepare(path: &Path, raw_token: &str, expected_uid: u32) -> Result<Self, CliError> {
+    fn prepare(
+        state_dir: &Path,
+        path: &Path,
+        raw_token: &str,
+        expected_uid: u32,
+    ) -> Result<Self, CliError> {
         if path.as_os_str().is_empty() || path.file_name().is_none() {
             return Err(CliError::Failed(
                 "an explicit token file path is required".to_string(),
             ));
         }
-        validate_reserved_token_path(path)?;
+        validate_token_destination_path(state_dir, path)?;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -661,10 +717,24 @@ pub fn token_create(
     label: &str,
     token_file: &Path,
 ) -> Result<(), CliError> {
+    token_create_with_hook(ctx, state_dir, user_id, label, token_file, || {})
+}
+
+fn token_create_with_hook<AfterDbCreate>(
+    ctx: &mut CliContext<'_>,
+    state_dir: &Path,
+    user_id: &str,
+    label: &str,
+    token_file: &Path,
+    after_db_create: AfterDbCreate,
+) -> Result<(), CliError>
+where
+    AfterDbCreate: FnOnce(),
+{
     ensure_not_root(ctx.euid)?;
     validate_identifier("user-id", user_id)?;
     validate_identifier("label", label)?;
-    validate_reserved_token_path(token_file)?;
+    validate_token_destination_path(state_dir, token_file)?;
     let now = ctx.now;
     let euid = ctx.euid;
     let store = open_existing_store(state_dir, now, ctx.euid)?;
@@ -683,7 +753,7 @@ pub fn token_create(
     let raw_token = generate_pat_token().map_err(map_auth_error)?;
     let token_hash = hash_token(raw_token.expose());
     let token_id = format!("tok_{}", random_hex_bytes(16).map_err(map_auth_error)?);
-    let file_write = TokenFileWrite::prepare(token_file, raw_token.expose(), euid)?;
+    let file_write = TokenFileWrite::prepare(state_dir, token_file, raw_token.expose(), euid)?;
     let audit_id = new_audit_id("aud")?;
     let mut audit = AuditRecord::new(audit_id, "auth.pat.create", "token", "ok");
     audit.target_id = Some(token_id.clone());
@@ -706,6 +776,7 @@ pub fn token_create(
     if let Err(error) = create_result {
         return Err(map_store_error(error));
     }
+    after_db_create();
     if let Err(error) = file_write.commit() {
         // Best-effort revocation so a token that was never displayed cannot remain active.
         let revoke_audit =
@@ -810,4 +881,170 @@ pub fn token_revoke_all(
         .map_err(map_store_error)?;
     write_line(ctx.out, &format!("revoked tokens: {revoked}"))?;
     flush_out(ctx.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const NOW: i64 = 1_700_000_000_000;
+    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestState {
+        root: PathBuf,
+        state: PathBuf,
+        uid: u32,
+    }
+
+    impl TestState {
+        fn new() -> Self {
+            let counter = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "patrol-cli-offline-unit-{}-{}",
+                std::process::id(),
+                counter
+            ));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .expect("temp root");
+            let state = root.join("state");
+            let store = Store::open(StoreConfig::new(&state), NOW).expect("store");
+            let audit = AuditRecord::new("aud-unit-admin", "bootstrap.first_admin", "user", "ok");
+            let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+            store
+                .write(actor, NOW, move |txn| {
+                    txn.create_first_admin(
+                        &audit,
+                        NewFirstAdmin {
+                            id: "admin".to_string(),
+                            username: "admin".to_string(),
+                            password_hash: "phc-unused".to_string(),
+                        },
+                    )
+                })
+                .expect("first admin");
+            drop(store);
+            let uid = fs::symlink_metadata(&state).expect("state meta").uid();
+            Self { root, state, uid }
+        }
+    }
+
+    impl Drop for TestState {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn write_mode(path: &Path, mode: u32, contents: &[u8]) {
+        fs::write(path, contents).expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("mode");
+    }
+
+    fn run_token_create<F>(
+        state: &TestState,
+        target: &Path,
+        hook: F,
+    ) -> (Result<(), CliError>, String)
+    where
+        F: FnOnce(),
+    {
+        let mut output = Vec::new();
+        let mut prompt = |_label: &str| -> Result<String, CliError> {
+            Err(CliError::Failed("unexpected prompt".to_string()))
+        };
+        let result = {
+            let mut ctx = CliContext {
+                euid: state.uid,
+                tty: false,
+                now: NOW,
+                out: &mut output,
+                prompt: &mut prompt,
+            };
+            token_create_with_hook(&mut ctx, &state.state, "admin", "unit-token", target, hook)
+        };
+        (result, String::from_utf8(output).expect("utf8"))
+    }
+
+    #[test]
+    fn token_create_revokes_token_when_file_publish_fails() {
+        let env = TestState::new();
+        let target = env.root.join("publish-fail.token");
+        let target_for_hook = target.clone();
+        let (result, output) = run_token_create(&env, &target, move || {
+            write_mode(&target_for_hook, 0o600, b"swapped-non-pat\n");
+        });
+        assert!(matches!(result, Err(CliError::Failed(_))), "{result:?}");
+        assert!(format!("{result:?}").contains("valid PAT"));
+        assert!(
+            output.is_empty(),
+            "raw token must not be printed on failure"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"swapped-non-pat\n");
+        assert!(fs::read_dir(&env.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .all(|name| !name.starts_with(".patrol-token-tmp-")));
+        let store = Store::open(StoreConfig::new(&env.state), NOW).expect("reopen");
+        let view = store.read_view().expect("view");
+        let tokens = view.tokens_for_user("admin").expect("tokens");
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].revoked_at, Some(NOW));
+        assert!(view
+            .token_active_by_id(&tokens[0].id, NOW)
+            .expect("active lookup")
+            .is_none());
+        let audits = view.audit_entries().expect("audits");
+        assert!(audits
+            .iter()
+            .any(|entry| entry.action == "auth.pat.create" && entry.result == "ok"));
+        let cleanup = audits
+            .iter()
+            .find(|entry| entry.action == "auth.pat.revoke" && entry.result == "denied")
+            .expect("cleanup revocation audit");
+        assert_eq!(cleanup.target_id.as_deref(), Some(tokens[0].id.as_str()));
+    }
+
+    #[test]
+    fn token_create_rejects_destination_swapped_between_check_and_rename() {
+        let env = TestState::new();
+        let target = env.root.join("swapped.token");
+        let old_pat = format!("patrol_pat_{}\n", "a".repeat(64));
+        let new_pat = format!("patrol_pat_{}\n", "b".repeat(64));
+        write_mode(&target, 0o600, old_pat.as_bytes());
+        let target_for_hook = target.clone();
+        let new_pat_for_hook = new_pat.clone();
+        let (result, output) = run_token_create(&env, &target, move || {
+            fs::remove_file(&target_for_hook).expect("remove old target");
+            write_mode(&target_for_hook, 0o600, new_pat_for_hook.as_bytes());
+        });
+        assert!(matches!(result, Err(CliError::Failed(_))), "{result:?}");
+        assert!(
+            format!("{result:?}").contains("changed before publish"),
+            "{result:?}"
+        );
+        assert!(output.is_empty());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            new_pat,
+            "swapped destination must not be replaced"
+        );
+        let store = Store::open(StoreConfig::new(&env.state), NOW).expect("reopen");
+        let view = store.read_view().expect("view");
+        let tokens = view.tokens_for_user("admin").expect("tokens");
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].revoked_at, Some(NOW));
+        assert!(view
+            .token_active_by_id(&tokens[0].id, NOW)
+            .expect("active lookup")
+            .is_none());
+        drop(view);
+        drop(store);
+        assert!(fs::read_dir(&env.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .all(|name| !name.starts_with(".patrol-token-tmp-")));
+    }
 }
