@@ -459,15 +459,11 @@ fn handle_web_login(state: &AppState, request: &WireRequest, now: i64) -> ApiRes
     let cookie_header = login.cookie_header().to_string();
     let session_id = login.session().id.clone();
     let user_id = login.session().user_id.clone();
-    let (username, role) = match state
-        .store
-        .read_view()
-        .ok()
-        .and_then(|view| view.user_by_id(&user_id).ok().flatten())
-    {
-        Some(user) => (user.username, user.role.as_str().to_string()),
-        None => return map_auth_error(AuthError::InvalidCredentials),
-    };
+    // Username/role were captured in the same login transaction inside WebLogin; no extra
+    // read_view is performed after the session is issued (a ReaderLimit can never turn a
+    // successful login into 401 or leave an orphan active session).
+    let username = login.username().to_string();
+    let role = login.role().as_str().to_string();
     json_value(
         200,
         serde_json::json!({

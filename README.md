@@ -167,6 +167,11 @@ only by `patrol-cli`.
   releases `patrol.lock`. Logs never contain tokens, passwords, cookies or `admin.key`.
 - Fixed limits: 64 KiB request body (413), 64 headers / 16 KiB aggregate header limit (hyper 431/400),
   configured hyper timer with 2 s header-read timeout, 5 s body timeout and connection deadline;
+  a documented `MAX_CONCURRENT_CONNECTIONS = 128` connection semaphore closes excess connections
+  immediately (releasing permits as connections end); every request that can touch store/auth is
+  admitted before `spawn_blocking` by a job semaphore sized to `max_readers` (StoreConfig default 4)
+  with a bounded queue wait (30 s default) that returns 503 + `Retry-After` instead of ever letting
+  normal operations surface `ReaderLimit`; `GET /api/health` is stateless and not queued;
   explicit JSON errors map `AuthError::status_code` (401/403/404/409/429/500/503) and only the closed
   409 codes `version_mismatch`/`request_mismatch`/`invalid_transition` are emitted from typed
   pre-checks (no text matching on `StoreError::Conflict`).
@@ -174,7 +179,9 @@ only by `patrol-cli`.
   `POST /api/auth/login` (web: JSON/Host/exact Origin, rotates prior session cookie, sets
   `patrol_session_<port>` host-only HttpOnly SameSite=Strict, returns derived CSRF, never emits PAT);
   `POST /api/auth/cli/login` (JSON/Host + `X-Patrol-Client: cli`, rejects Origin/Cookie/Auth, issues a
-  90-day PAT once without cookie); `POST /api/auth/logout`, `GET /api/auth/session`,
+  90-day PAT once without cookie); web login builds its response/cookie from the `WebLogin` values
+  captured in the same transaction (no post-login `read_view`, so a successful login never becomes
+  401 or leaves an active session without a delivered cookie); `POST /api/auth/logout`, `GET /api/auth/session`,
   `POST /api/auth/change-password`, own token list/revoke/revoke-all; `POST /api/cards` (add),
   `GET /api/cards/{id}` (show: card + `executions: []` + null `selection_id`/`digest`/`revision`),
   `GET /api/board?repo=...&limit=...` (limit 1..=100, narrow rows). Bearer CLI requests require

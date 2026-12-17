@@ -14,11 +14,11 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use patrol_auth::{AdminKey, AuthService};
-use patrol_store::{Store, StoreConfig, StoreError};
+use patrol_store::{Store, StoreConfig, StoreError, DEFAULT_MAX_READERS};
 
 use crate::api::{handle_sync, ApiResponse, WireRequest};
 
@@ -36,6 +36,11 @@ pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum rows returned by `GET /api/board`.
 pub const MAX_BOARD_LIMIT: usize = 100;
+/// Maximum simultaneous HTTP connections accepted. Connections above the limit are accepted and
+/// closed immediately without spawning request work; permits are released when connections end.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Default bounded wait for an admission slot before returning 503 with `Retry-After`.
+pub const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Loopback bind family; non-loopback addresses are unrepresentable by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +77,13 @@ pub struct ServerConfig {
     pub header_read_timeout: Duration,
     pub body_timeout: Duration,
     pub connection_timeout: Duration,
+    /// Maximum concurrent store/auth jobs admitted before `spawn_blocking`; also the
+    /// `StoreConfig.max_readers` cap so normal operations never hit `ReaderLimit`.
+    pub max_readers: usize,
+    /// Maximum simultaneous accepted connections (excess connections are closed unserved).
+    pub max_connections: usize,
+    /// Bounded wait for an admission slot; exceeding it returns 503 + Retry-After.
+    pub admission_timeout: Duration,
 }
 
 impl ServerConfig {
@@ -84,6 +96,9 @@ impl ServerConfig {
             header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
             body_timeout: DEFAULT_BODY_TIMEOUT,
             connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
+            max_readers: DEFAULT_MAX_READERS,
+            max_connections: MAX_CONCURRENT_CONNECTIONS,
+            admission_timeout: DEFAULT_ADMISSION_TIMEOUT,
         }
     }
 }
@@ -135,6 +150,8 @@ pub(crate) struct AppState {
     pub body_timeout: Duration,
     pub connection_timeout: Duration,
     pub header_read_timeout: Duration,
+    pub job_semaphore: Arc<Semaphore>,
+    pub admission_timeout: Duration,
 }
 
 /// Running daemon handle. `shutdown` stops accepting, drains connections and releases
@@ -190,7 +207,9 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         return Err(ServerError::RootRefused);
     }
     let now = system_now_ms();
-    let store = Store::open(StoreConfig::new(&config.state_dir), now)?;
+    let mut store_config = StoreConfig::new(&config.state_dir);
+    store_config.max_readers = config.max_readers;
+    let store = Store::open(store_config, now)?;
     let listener = TcpListener::bind(SocketAddr::new(config.bind.ip(), config.port))
         .await
         .map_err(ServerError::Bind)?;
@@ -212,9 +231,17 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         body_timeout: config.body_timeout,
         connection_timeout: config.connection_timeout,
         header_read_timeout: config.header_read_timeout,
+        job_semaphore: Arc::new(Semaphore::new(config.max_readers)),
+        admission_timeout: config.admission_timeout,
     });
+    let connection_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let join = tokio::spawn(accept_loop(listener, state, shutdown_rx));
+    let join = tokio::spawn(accept_loop(
+        listener,
+        state,
+        shutdown_rx,
+        connection_semaphore,
+    ));
     Ok(RunningServer {
         local_addr,
         port,
@@ -227,6 +254,7 @@ async fn accept_loop(
     listener: TcpListener,
     state: Arc<AppState>,
     mut shutdown_rx: watch::Receiver<bool>,
+    connection_semaphore: Arc<Semaphore>,
 ) {
     let mut connections: JoinSet<()> = JoinSet::new();
     loop {
@@ -241,11 +269,22 @@ async fn accept_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
-                        let state = state.clone();
-                        let shutdown = shutdown_rx.clone();
-                        connections.spawn(async move {
-                            serve_connection(stream, state, shutdown).await;
-                        });
+                        match connection_semaphore.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                let state = state.clone();
+                                let shutdown = shutdown_rx.clone();
+                                connections.spawn(async move {
+                                    let _connection_permit = permit;
+                                    serve_connection(stream, state, shutdown).await;
+                                });
+                            }
+                            Err(_) => {
+                                // Above the documented connection limit: close immediately
+                                // without spawning work; the permit is released when a live
+                                // connection ends.
+                                drop(stream);
+                            }
+                        }
                     }
                     Err(_) => {
                         // Transient accept error: yield instead of spinning.
@@ -359,9 +398,41 @@ pub(crate) async fn handle_http(
         headers: parts.headers,
         body: body_bytes.to_vec(),
     };
+    // Admission semaphore before spawn_blocking for every route that can touch the store/auth
+    // service (all except stateless health). Permits equal StoreConfig.max_readers so normal
+    // operations never exhaust readers; waiting is bounded and mapped to 503 + Retry-After.
+    let is_stateless_health = wire.method == "GET" && wire.path == "/api/health";
+    let admission_permit = if is_stateless_health {
+        None
+    } else {
+        let semaphore = state.job_semaphore.clone();
+        match tokio::time::timeout(state.admission_timeout, semaphore.acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            Ok(Err(_)) => {
+                return to_hyper_response(api_error_response(
+                    503,
+                    "unavailable",
+                    "service unavailable",
+                    Some(("retry-after", "1".to_string())),
+                ));
+            }
+            Err(_) => {
+                return to_hyper_response(api_error_response(
+                    503,
+                    "unavailable",
+                    "server admission queue timed out",
+                    Some(("retry-after", "1".to_string())),
+                ));
+            }
+        }
+    };
     let now = system_now_ms();
     let blocking_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || handle_sync(&blocking_state, wire, now)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _admission_permit = admission_permit;
+        handle_sync(&blocking_state, wire, now)
+    })
+    .await;
     match result {
         Ok(response) => to_hyper_response(response),
         Err(_) => to_hyper_response(api_error_response(500, "internal", "internal error", None)),

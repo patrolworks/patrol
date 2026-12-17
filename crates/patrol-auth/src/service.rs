@@ -59,6 +59,8 @@ pub struct WebLogin {
     session: Session,
     raw_token: SecretString,
     cookie_header: String,
+    username: String,
+    role: UserRole,
 }
 
 impl WebLogin {
@@ -77,6 +79,16 @@ impl WebLogin {
     pub fn csrf_token(&self, host: &ValidatedHost) -> String {
         crate::headers::csrf_token(host, self.raw_token.expose())
     }
+
+    /// Username of the authenticated user captured in the same login transaction.
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// Role of the authenticated user captured in the same login transaction.
+    pub fn role(&self) -> UserRole {
+        self.role
+    }
 }
 
 impl fmt::Debug for WebLogin {
@@ -85,6 +97,8 @@ impl fmt::Debug for WebLogin {
             .field("session_id", &self.session.id)
             .field("raw_token", &"<redacted>")
             .field("cookie_header", &"<redacted>")
+            .field("username", &self.username)
+            .field("role", &self.role)
             .finish()
     }
 }
@@ -771,6 +785,8 @@ impl AuthService {
                         "ok",
                         None,
                     )?;
+                    let username = current_user.username.clone();
+                    let role = current_user.role;
                     let session = txn.create_session(
                         &audit,
                         NewSession {
@@ -780,7 +796,11 @@ impl AuthService {
                             expires_at: expiry,
                         },
                     )?;
-                    Ok(LoginIssuedInternal::Web(session))
+                    Ok(LoginIssuedInternal::Web {
+                        session,
+                        username,
+                        role,
+                    })
                 }
                 LoginTarget::Cli => {
                     let audit = audit_record_inner(
@@ -814,7 +834,11 @@ impl AuthService {
         port_opt: Option<u16>,
     ) -> Result<LoginIssued, AuthError> {
         match issued {
-            LoginIssuedInternal::Web(session) => {
+            LoginIssuedInternal::Web {
+                session,
+                username,
+                role,
+            } => {
                 self.throttle.record_success(account_key);
                 let port = port_opt.ok_or(AuthError::Crypto)?;
                 let cookie_header = session_cookie_header(port, raw_token.expose(), false)?;
@@ -822,6 +846,8 @@ impl AuthService {
                     session,
                     raw_token,
                     cookie_header,
+                    username,
+                    role,
                 }))
             }
             LoginIssuedInternal::Cli(token) => {
@@ -1516,7 +1542,11 @@ enum LoginTarget {
 }
 
 enum LoginIssuedInternal {
-    Web(Session),
+    Web {
+        session: Session,
+        username: String,
+        role: UserRole,
+    },
     Cli(Token),
 }
 
