@@ -1,4 +1,4 @@
-//! R1.5.1 external-crate tests: store follow-up nits 1-5 and atomic auth helpers.
+//! External-crate tests for store follow-up behaviors and atomic auth helpers.
 //! Uses only the public `patrol_store` API, including caller-caught panics and rollback checks.
 
 use std::fs::{self, DirBuilder};
@@ -28,7 +28,7 @@ impl TestDir {
         loop {
             let counter = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "patrol-store-r151-test-{}-{}",
+                "patrol-store-auth-helpers-test-{}-{}",
                 std::process::id(),
                 counter
             ));
@@ -234,7 +234,7 @@ fn bootstrap_admin(store: &Store, id: &str, username: &str, phc: &str) -> User {
 }
 
 #[test]
-fn nit1_caught_effect_panic_marks_txn_failed_and_rolls_back_request_card_audit() {
+fn caught_effect_panic_marks_txn_failed_and_rolls_back_request_card_audit() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     let actor = human("alice");
@@ -289,7 +289,7 @@ fn nit1_caught_effect_panic_marks_txn_failed_and_rolls_back_request_card_audit()
 }
 
 #[test]
-fn nit1_uncaught_effect_panic_is_writer_panic_and_rolls_back() {
+fn uncaught_effect_panic_is_writer_panic_and_rolls_back() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     let actor = human("alice");
@@ -323,7 +323,7 @@ fn nit1_uncaught_effect_panic_is_writer_panic_and_rolls_back() {
 }
 
 #[test]
-fn nit2_update_execution_rejects_terminal_exit_and_preserves_candidate_sha() {
+fn update_execution_rejects_terminal_exit_and_preserves_candidate_sha() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     let actor = human("alice");
@@ -375,6 +375,43 @@ fn nit2_update_execution_rejects_terminal_exit_and_preserves_candidate_sha() {
         let view = store.read_view().unwrap();
         let row = view.execution_by_id(id).unwrap().unwrap();
         assert_eq!(row.state, terminal);
+        assert_eq!(row.candidate_sha.as_deref(), Some("sha-keep"));
+        assert_eq!(row.result_status.as_deref(), Some("final"));
+        assert_eq!(view.audit_entries().unwrap().len(), audits_before);
+        drop(view);
+    }
+
+    // Any change from a terminal state is refused, including accepted -> failed and
+    // accepted -> accepted (candidate_sha/result_status are not rewritten).
+    let audits_before = audit_count(&store);
+    for (target, result_status, candidate_sha) in [
+        (ExecState::Failed, Some("failed-target"), Some("sha-new")),
+        (ExecState::Accepted, None, None),
+    ] {
+        let audit = make_audit(
+            &format!("audit-terminal-any-{target:?}"),
+            "execution.update",
+        );
+        let actor_clone = actor.clone();
+        let result = store.write(actor_clone, LATER, move |txn| {
+            txn.update_execution(
+                &audit,
+                ExecutionUpdate {
+                    id: "exec-accepted".to_string(),
+                    expected_state: ExecState::Accepted,
+                    state: target,
+                    result_status: result_status.map(str::to_string),
+                    candidate_sha: candidate_sha.map(str::to_string),
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(StoreError::Validation(_))),
+            "terminal change to {target:?} must be Validation: {result:?}"
+        );
+        let view = store.read_view().unwrap();
+        let row = view.execution_by_id("exec-accepted").unwrap().unwrap();
+        assert_eq!(row.state, ExecState::Accepted);
         assert_eq!(row.candidate_sha.as_deref(), Some("sha-keep"));
         assert_eq!(row.result_status.as_deref(), Some("final"));
         assert_eq!(view.audit_entries().unwrap().len(), audits_before);
@@ -498,7 +535,7 @@ fn nit2_update_execution_rejects_terminal_exit_and_preserves_candidate_sha() {
 }
 
 #[test]
-fn nit3_create_problem_validates_execution_card_link() {
+fn create_problem_validates_execution_card_link() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     let actor = human("alice");
@@ -601,7 +638,7 @@ fn nit3_create_problem_validates_execution_card_link() {
 }
 
 #[test]
-fn nit4_disable_user_preserves_existing_revoked_at_for_sessions_and_tokens() {
+fn disable_user_preserves_existing_revoked_at_for_sessions_and_tokens() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     let actor = human("system");
@@ -731,7 +768,7 @@ fn nit4_disable_user_preserves_existing_revoked_at_for_sessions_and_tokens() {
 }
 
 #[test]
-fn nit5_create_card_rejects_empty_id_and_repo_without_creating_or_auditing() {
+fn create_card_rejects_empty_id_and_repo_without_creating_or_auditing() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     let actor = human("alice");
@@ -1421,9 +1458,12 @@ fn touch_session_and_token_are_throttled_forward_only_and_never_audited() {
         UserRole::Operator,
     )
     .expect("user");
-    for id in ["s59", "s60", "s61", "s-seq", "s-past", "s-ext"] {
-        create_session(&store, &actor, NOW, id, id, "u-touch", LATER * 2).expect("session");
+    for id in ["s59", "s60", "s61", "s-seq", "s-past"] {
+        create_session(&store, &actor, NOW, id, id, "u-touch", NOW + 1_000_000_000)
+            .expect("session");
     }
+    create_session(&store, &actor, NOW, "s-ext", "s-ext", "u-touch", i64::MAX)
+        .expect("extreme session");
     for id in ["t59", "t60", "t61", "t-seq", "t-past", "t-ext"] {
         create_token(&store, &actor, NOW, id, id, "u-touch", None).expect("token");
     }
@@ -1517,13 +1557,15 @@ fn touch_session_and_token_are_throttled_forward_only_and_never_audited() {
         .expect("before created token");
     assert_eq!(past_token.last_used_at, None);
     let ext_session = store
-        .write(actor.clone(), i64::MAX, |txn| txn.touch_session("s-ext"))
+        .write(actor.clone(), i64::MAX - 1, |txn| {
+            txn.touch_session("s-ext")
+        })
         .expect("extreme forward");
-    assert_eq!(ext_session.last_seen_at, Some(i64::MAX));
+    assert_eq!(ext_session.last_seen_at, Some(i64::MAX - 1));
     let ext_back = store
         .write(actor.clone(), i64::MIN, |txn| txn.touch_session("s-ext"))
         .expect("extreme back");
-    assert_eq!(ext_back.last_seen_at, Some(i64::MAX));
+    assert_eq!(ext_back.last_seen_at, Some(i64::MAX - 1));
     let ext_token = store
         .write(actor.clone(), i64::MAX, |txn| txn.touch_token("t-ext"))
         .expect("extreme token");
@@ -2155,17 +2197,17 @@ fn auth_methods_handle_i64_extremes_without_panic_and_keep_defaults() {
     .expect("token");
     assert_eq!(token.expires_at, None);
     let touched = store
-        .write(actor.clone(), i64::MAX, |txn| {
+        .write(actor.clone(), i64::MAX - 1, |txn| {
             txn.touch_session("s-extreme")
         })
-        .expect("touch at max");
-    assert_eq!(touched.last_seen_at, Some(i64::MAX));
+        .expect("touch near max");
+    assert_eq!(touched.last_seen_at, Some(i64::MAX - 1));
     let back = store
         .write(actor.clone(), i64::MIN, |txn| {
             txn.touch_session("s-extreme")
         })
         .expect("touch at min");
-    assert_eq!(back.last_seen_at, Some(i64::MAX));
+    assert_eq!(back.last_seen_at, Some(i64::MAX - 1));
     let touched_token = store
         .write(actor, i64::MAX, |txn| txn.touch_token("t-extreme"))
         .expect("token touch max");
