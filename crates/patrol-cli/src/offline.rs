@@ -1014,11 +1014,13 @@ mod tests {
         let old_pat = format!("patrol_pat_{}\n", "a".repeat(64));
         let new_pat = format!("patrol_pat_{}\n", "b".repeat(64));
         write_mode(&target, 0o600, old_pat.as_bytes());
+        // Create the replacement while the old inode still exists so the swap file is guaranteed
+        // to have a different (dev, ino) fingerprint even on filesystems that reuse freed inodes.
+        let replacement = env.root.join("replacement.token");
+        write_mode(&replacement, 0o600, new_pat.as_bytes());
         let target_for_hook = target.clone();
-        let new_pat_for_hook = new_pat.clone();
         let (result, output) = run_token_create(&env, &target, move || {
-            fs::remove_file(&target_for_hook).expect("remove old target");
-            write_mode(&target_for_hook, 0o600, new_pat_for_hook.as_bytes());
+            fs::rename(&replacement, &target_for_hook).expect("swap destination atomically");
         });
         assert!(matches!(result, Err(CliError::Failed(_))), "{result:?}");
         assert!(
