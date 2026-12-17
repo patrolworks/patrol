@@ -4012,7 +4012,7 @@ fn make_backup(temp: &TestDir) -> PathBuf {
 }
 
 #[test]
-fn r141_nit_1a_commit_ok_when_sidecar_invalidated_during_job() {
+fn commit_ok_with_sidecar_invalidated_during_job_is_not_error() {
     let temp = TestDir::new();
     let state = temp.state_path();
     let store = open_store(&state);
@@ -4072,7 +4072,7 @@ fn r141_nit_1a_commit_ok_when_sidecar_invalidated_during_job() {
 }
 
 #[test]
-fn r141_nit_1b_restore_refuses_lockfile_with_other_file_and_loose_lockfile() {
+fn restore_refuses_lockfile_with_other_file_and_loose_lockfile() {
     let temp = TestDir::new();
     let backup_path = make_backup(&temp);
 
@@ -4116,7 +4116,7 @@ fn r141_nit_1b_restore_refuses_lockfile_with_other_file_and_loose_lockfile() {
 }
 
 #[test]
-fn r141_nit_1c_restore_cleans_staging_when_copy_fails() {
+fn restore_cleans_staging_when_copy_fails() {
     let temp = TestDir::new();
     let backup_path = make_backup(&temp);
     let target = temp.path().join("copy-fail-target");
@@ -4174,7 +4174,7 @@ fn r141_nit_1c_restore_cleans_staging_when_copy_fails() {
 }
 
 #[test]
-fn r141_nit_1c_acquire_lock_verifies_identity_when_file_is_swapped() {
+fn acquire_lock_verifies_identity_when_file_is_swapped() {
     let temp = TestDir::new();
     let state = temp.path().join("lock-identity");
     DirBuilder::new().mode(0o700).create(&state).unwrap();
@@ -4213,7 +4213,7 @@ fn r141_nit_1c_acquire_lock_verifies_identity_when_file_is_swapped() {
 }
 
 #[test]
-fn r141_nit_1d_backup_metadata_after_close_and_staging_journal_delete() {
+fn backup_metadata_after_close_and_staging_journal_delete() {
     let temp = TestDir::new();
     let state = temp.state_path();
     let store = open_store(&state);
@@ -4279,7 +4279,7 @@ fn r141_nit_1d_backup_metadata_after_close_and_staging_journal_delete() {
 }
 
 #[test]
-fn r141_nit_1d_restore_rejects_remaining_staging_sidecar_and_cleans() {
+fn restore_rejects_remaining_staging_sidecar_and_cleans() {
     let temp = TestDir::new();
     let backup_path = make_backup(&temp);
     let target = temp.path().join("staging-remnant");
@@ -4368,7 +4368,7 @@ fn r141_nit_1d_restore_rejects_remaining_staging_sidecar_and_cleans() {
 }
 
 #[test]
-fn r141_nit_1e_quota_stages_negative_fields_and_card_version_negative() {
+fn quota_stages_negative_fields_and_card_version_negative() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     create_card(
@@ -7532,4 +7532,104 @@ fn read_view_list_queries_have_deterministic_ordering() {
             .collect::<Vec<_>>(),
         vec!["aud-0", "aud-a", "aud-b", "aud-z"]
     );
+}
+
+#[test]
+fn disabled_user_created_disabled_is_rejected_by_all_four_active_credential_lookups() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("system");
+    let user_audit = unique_audit("user.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_user(
+                &user_audit,
+                NewUser {
+                    id: "u-predisabled".to_string(),
+                    username: "upredisabled".to_string(),
+                    password_hash: "phc".to_string(),
+                    role: UserRole::Viewer,
+                    disabled_at: Some(NOW),
+                },
+            )
+        })
+        .expect("create disabled user");
+    let session_hash = sha256_hex(b"s-disabled-user");
+    let token_hash = sha256_hex(b"t-disabled-user");
+    let session_hash_for_raw = session_hash.clone();
+    let token_hash_for_raw = token_hash.clone();
+    raw_write(&store, move |conn| {
+        conn.execute(
+            "INSERT INTO sessions (id, session_hash, user_id, created_at, last_seen_at, expires_at, revoked_at) VALUES ('s-disabled-user',?1,'u-predisabled',?2,NULL,?3,NULL)",
+            params![session_hash_for_raw, NOW, NOW + 100_000],
+        )
+        .map_err(map_sqlite)?;
+        conn.execute(
+            "INSERT INTO tokens (id, token_hash, user_id, label, created_at, expires_at, revoked_at, last_used_at) VALUES ('t-disabled-user',?1,'u-predisabled','pat',?2,NULL,NULL,NULL)",
+            params![token_hash_for_raw, NOW],
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    })
+    .expect("raw disabled-user credentials");
+    let view = store.read_view().unwrap();
+    assert!(view.session_by_id("s-disabled-user").unwrap().is_some());
+    assert!(view.token_by_id("t-disabled-user").unwrap().is_some());
+    assert!(view
+        .session_active_by_id("s-disabled-user", NOW + 1)
+        .unwrap()
+        .is_none());
+    assert!(view
+        .session_active_by_hash(&session_hash, NOW + 1)
+        .unwrap()
+        .is_none());
+    assert!(view
+        .token_active_by_id("t-disabled-user", NOW + 1)
+        .unwrap()
+        .is_none());
+    assert!(view
+        .token_active_by_hash(&token_hash, NOW + 1)
+        .unwrap()
+        .is_none());
+    drop(view);
+    assert!(matches!(
+        store.write(actor.clone(), NOW + 60_000, |txn| {
+            txn.touch_session("s-disabled-user")
+        }),
+        Err(StoreError::Denied(_))
+    ));
+    assert!(matches!(
+        store.write(actor.clone(), NOW + 60_000, |txn| {
+            txn.touch_token("t-disabled-user")
+        }),
+        Err(StoreError::Denied(_))
+    ));
+    // Re-enabling the user makes the same otherwise-valid credentials active again.
+    raw_write(&store, |conn| {
+        conn.execute(
+            "UPDATE users SET disabled_at = NULL WHERE id = 'u-predisabled'",
+            [],
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    })
+    .expect("re-enable raw");
+    let view = store.read_view().unwrap();
+    assert!(view
+        .session_active_by_id("s-disabled-user", NOW + 1)
+        .unwrap()
+        .is_some());
+    assert!(view
+        .session_active_by_hash(&session_hash, NOW + 1)
+        .unwrap()
+        .is_some());
+    assert!(view
+        .token_active_by_id("t-disabled-user", NOW + 1)
+        .unwrap()
+        .is_some());
+    assert!(view
+        .token_active_by_hash(&token_hash, NOW + 1)
+        .unwrap()
+        .is_some());
 }

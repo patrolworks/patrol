@@ -1437,6 +1437,9 @@ impl WriteTxn<'_> {
         validate_non_empty("user.id", user_id)?;
         let existing = fetch_user(self.conn, user_id)?
             .ok_or_else(|| StoreError::NotFound("user".to_string()))?;
+        if existing.role == new_role {
+            return Err(validation("user already has this role"));
+        }
         if existing.role == UserRole::Admin
             && existing.disabled_at.is_none()
             && new_role != UserRole::Admin
@@ -1699,6 +1702,15 @@ impl WriteTxn<'_> {
         validate_non_empty("session.id", session_id)?;
         let existing = fetch_session(self.conn, session_id)?
             .ok_or_else(|| StoreError::NotFound("session".to_string()))?;
+        if existing.revoked_at.is_some() {
+            return Err(StoreError::Denied("session is revoked".to_string()));
+        }
+        if existing.expires_at <= self.now {
+            return Err(StoreError::Denied("session is expired".to_string()));
+        }
+        if fetch_user(self.conn, &existing.user_id)?.is_none_or(|user| user.disabled_at.is_some()) {
+            return Err(StoreError::Denied("user is disabled".to_string()));
+        }
         let base = existing.last_seen_at.unwrap_or(existing.created_at);
         if self.now > base
             && self
@@ -1732,6 +1744,18 @@ impl WriteTxn<'_> {
         validate_non_empty("token.id", token_id)?;
         let existing = fetch_token(self.conn, token_id)?
             .ok_or_else(|| StoreError::NotFound("token".to_string()))?;
+        if existing.revoked_at.is_some() {
+            return Err(StoreError::Denied("token is revoked".to_string()));
+        }
+        if existing
+            .expires_at
+            .is_some_and(|deadline| deadline <= self.now)
+        {
+            return Err(StoreError::Denied("token is expired".to_string()));
+        }
+        if fetch_user(self.conn, &existing.user_id)?.is_none_or(|user| user.disabled_at.is_some()) {
+            return Err(StoreError::Denied("user is disabled".to_string()));
+        }
         let base = existing.last_used_at.unwrap_or(existing.created_at);
         if self.now > base
             && self
@@ -1830,8 +1854,10 @@ impl WriteTxn<'_> {
         update: ExecutionUpdate,
     ) -> Result<Execution, StoreError> {
         validate_non_empty("execution.id", &update.id)?;
-        if update.expected_state.is_terminal() && !update.state.is_terminal() {
-            return Err(validation("execution cannot leave a terminal state"));
+        if update.expected_state.is_terminal() {
+            return Err(validation(
+                "execution is in terminal state and cannot change",
+            ));
         }
         let changed = self
             .conn

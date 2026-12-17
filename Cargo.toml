@@ -4,6 +4,7 @@ members = [
     "crates/patrol-contracts",
     "crates/patrol-kernel",
     "crates/patrol-store",
+    "crates/patrol-auth",
     "crates/patrol-engine",
     "crates/patrol-server",
     "crates/patrol-cli",

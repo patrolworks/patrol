@@ -13,6 +13,7 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 | `patrol-contracts` | `crates/patrol-contracts` | Wire validation, JSON/YAML→kernel conversions, canonical JSON/SHA-256, JSONL codec and golden conformance harness (`conformance/`) |
 | `patrol-kernel` | `crates/patrol-kernel` | Pure `#![no_std]` + `extern crate alloc` kernel: ordered `Value`, rubric/scoring, gates, selection and problems with no I/O dependencies |
 | `patrol-store` | `crates/patrol-store` | Storage skeleton (SQLite backend arrives in its own card) |
+| `patrol-auth` | `crates/patrol-auth` | Authentication core: authorization policy, Argon2id passwords, sessions/CSRF, PAT, throttle and admin key proof |
 | `patrol-engine` | `crates/patrol-engine` | Orchestration skeleton; config/plugin modules stay internal until a second consumer |
 | `patrol-server` | `crates/patrol-server` | Minimal server lib/bin skeleton |
 | `patrol-cli` | `crates/patrol-cli` | `patrol` binary with `--version` |
@@ -102,6 +103,17 @@ transaction and refuse removing/disabling the last active admin with `StoreError
 the hash (it does not revoke sessions/tokens). `touch_session`/`touch_token` update timestamps at
 most once per `TOUCH_INTERVAL_MS`, only forward in time, and are intentionally not audited.
 `WriteTxn` exposes typed auth reads for same-transaction revalidation without raw SQL/Connection.
+
+### Auth core notes
+
+`patrol-auth` depends on `patrol-store`, keeps `#![forbid(unsafe_code)]` and uses pinned Argon2id/SHA-256/hex/
+CSPRNG/subtle/zeroize crates. `authorize(&Principal, Action, repo)` is pure and exhaustive; web operators need a
+per-session CSRF token derived from the canonical Host and raw session token; `AdminProof` is only issued by the
+server-side verifier that checks the ephemeral `admin.key` (32 CSPRNG bytes, 0600 in the state directory) and an
+active admin PAT. Web cookies are host-only `patrol_session_<port>` with absolute 12h/idle 60min expiry; PATs are
+`patrol_pat_` plus 64 lowercase hex with mandatory expiry (default 90 days). Login throttling is in-memory and bounded
+(5 failures/15min per account, 60/min global, at most 2 concurrent Argon2id hashes); login writes credentials only
+after revalidating the verified PHC in the writer transaction and denied actions are audited in a separate commit.
 
 ### Store restore hardening debt
 
