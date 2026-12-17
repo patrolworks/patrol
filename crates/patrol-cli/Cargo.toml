@@ -13,3 +13,9 @@ patrol-auth = { path = "../patrol-auth" }
 patrol-store = { path = "../patrol-store" }
 rpassword = "=7.5.5"
 rustix = { version = "=1.1.4", default-features = false, features = ["process"] }
+ureq = { version = "=3.6.0", default-features = false }
+serde_json = { version = "=1.0.150", features = ["arbitrary_precision"] }
+
+[dev-dependencies]
+patrol-server = { path = "../patrol-server" }
+tokio = { version = "=1.54.2", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "io-util", "macros"] }

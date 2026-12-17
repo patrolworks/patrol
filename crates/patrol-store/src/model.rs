@@ -483,6 +483,19 @@ pub struct RequestOutcome {
     pub replayed: bool,
 }
 
+/// Typed outcome of an atomic add-card request. `RequestMismatch` and `DuplicateCard` are typed
+/// pre-check outcomes (no writes) so callers never branch on `StoreError::Conflict` text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddCardOutcome {
+    Created {
+        request: Box<RequestRecord>,
+        card: Box<Card>,
+    },
+    Replayed(Box<RequestRecord>),
+    RequestMismatch,
+    DuplicateCard(Box<Card>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxEntry {
     pub id: String,

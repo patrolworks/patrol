@@ -136,18 +136,19 @@ fn password_real_argon2id_parameters_roundtrip_and_malformed_no_panic() {
 #[test]
 fn host_origin_content_type_sse_and_no_cors_preflight() {
     for port in [8080_u16, 65535] {
+        let suffix = if port == 8080 { "8080" } else { "65535" };
+        let input = format!("127.0.0.1:{suffix}");
         assert_eq!(
-            validate_host(&["127.0.0.1:8080"], 8080).unwrap(),
-            "127.0.0.1:8080"
+            validate_host(&[input.as_str()], port).unwrap().as_str(),
+            input
         );
-        let _ = port;
     }
     let host_local = validate_host(&["localhost:8080"], 8080).unwrap();
     let host_ipv4 = validate_host(&["127.0.0.1:8080"], 8080).unwrap();
     let host_ipv6 = validate_host(&["[::1]:8080"], 8080).unwrap();
-    assert_eq!(host_local, "localhost:8080");
-    assert_eq!(host_ipv4, "127.0.0.1:8080");
-    assert_eq!(host_ipv6, "[::1]:8080");
+    assert_eq!(host_local.as_str(), "localhost:8080");
+    assert_eq!(host_ipv4.as_str(), "127.0.0.1:8080");
+    assert_eq!(host_ipv6.as_str(), "[::1]:8080");
     for bad_hosts in [
         vec![],
         vec!["localhost:8080", "127.0.0.1:8080"],
@@ -165,11 +166,11 @@ fn host_origin_content_type_sse_and_no_cors_preflight() {
         );
     }
     assert_eq!(
-        validate_origin_required(&host_local, &["http://localhost:8080"]).unwrap(),
+        validate_origin_required(host_local.as_str(), &["http://localhost:8080"]).unwrap(),
         "http://localhost:8080"
     );
     assert_eq!(
-        validate_origin_required(&host_ipv6, &["http://[::1]:8080"]).unwrap(),
+        validate_origin_required(host_ipv6.as_str(), &["http://[::1]:8080"]).unwrap(),
         "http://[::1]:8080"
     );
     for (host, bad_origins) in [
@@ -190,19 +191,19 @@ fn host_origin_content_type_sse_and_no_cors_preflight() {
         }
     }
     // Empty values list and duplicated Origin header must be rejected for required origin.
-    assert!(validate_origin_required(&host_local, &[]).is_err());
+    assert!(validate_origin_required(host_local.as_str(), &[]).is_err());
     assert!(validate_origin_required(
-        &host_local,
+        host_local.as_str(),
         &["http://localhost:8080", "http://localhost:8080"]
     )
     .is_err());
     // SSE: absent Origin accepted; matching accepted; divergent/null/duplicate rejected.
     assert_eq!(
-        validate_origin_optional_sse(&host_local, &[]).unwrap(),
+        validate_origin_optional_sse(host_local.as_str(), &[]).unwrap(),
         None
     );
     assert_eq!(
-        validate_origin_optional_sse(&host_local, &["http://localhost:8080"]).unwrap(),
+        validate_origin_optional_sse(host_local.as_str(), &["http://localhost:8080"]).unwrap(),
         Some("http://localhost:8080".to_string())
     );
     for bad in [
@@ -211,7 +212,7 @@ fn host_origin_content_type_sse_and_no_cors_preflight() {
         vec!["https://localhost:8080"],
         vec!["http://localhost:8080", "http://localhost:8080"],
     ] {
-        assert!(validate_origin_optional_sse(&host_local, &bad).is_err());
+        assert!(validate_origin_optional_sse(host_local.as_str(), &bad).is_err());
     }
     assert_eq!(
         validate_sse_headers(&["localhost:8080"], &[], 8080).unwrap(),
@@ -225,7 +226,7 @@ fn host_origin_content_type_sse_and_no_cors_preflight() {
         8080,
     )
     .unwrap();
-    assert_eq!(host, "localhost:8080");
+    assert_eq!(host.as_str(), "localhost:8080");
     assert_eq!(origin, "http://localhost:8080");
     assert!(validate_login_headers(
         &["localhost:8080"],
@@ -244,7 +245,7 @@ fn host_origin_content_type_sse_and_no_cors_preflight() {
     }
     let (m_host, m_origin) =
         validate_mutation_headers(&["127.0.0.1:8080"], &["http://127.0.0.1:8080"], 8080).unwrap();
-    assert_eq!(m_host, "127.0.0.1:8080");
+    assert_eq!(m_host.as_str(), "127.0.0.1:8080");
     assert_eq!(m_origin, "http://127.0.0.1:8080");
     assert!(
         validate_mutation_headers(&["127.0.0.1:8080"], &["http://localhost:8080"], 8080).is_err()
@@ -254,6 +255,191 @@ fn host_origin_content_type_sse_and_no_cors_preflight() {
     assert!(reject_preflight("options").is_err());
     assert!(reject_preflight("POST").is_ok());
     assert!(reject_preflight("GET").is_ok());
+}
+
+#[test]
+fn cli_header_validators_enforce_host_json_marker_and_reject_origin_cookie() {
+    use patrol_auth::{
+        decode_admin_key_hex, validate_cli_bearer_headers, validate_cli_login_headers,
+    };
+    // CLI login: canonical Host + JSON + exactly one X-Patrol-Client: cli; no Origin/Cookie/Auth.
+    assert!(validate_cli_login_headers(
+        &["127.0.0.1:8080"],
+        &[],
+        &["application/json"],
+        &["cli"],
+        &[],
+        &[],
+        8080
+    )
+    .is_ok());
+    assert!(validate_cli_login_headers(
+        &["[::1]:8080"],
+        &[],
+        &["application/json; charset=utf-8"],
+        &["cli"],
+        &[],
+        &[],
+        8080
+    )
+    .is_ok());
+    for (hosts, origins, cts, clients, cookies, auths, label) in [
+        (
+            &["localhost:8081"][..],
+            &[][..],
+            &["application/json"][..],
+            &["cli"][..],
+            &[][..],
+            &[][..],
+            "bad host port",
+        ),
+        (
+            &["127.0.0.1:8081"][..],
+            &[][..],
+            &["application/json"][..],
+            &["cli"][..],
+            &[][..],
+            &[][..],
+            "wrong port",
+        ),
+        (
+            &["127.0.0.1:8080", "127.0.0.1:8080"][..],
+            &[][..],
+            &["application/json"][..],
+            &["cli"][..],
+            &[][..],
+            &[][..],
+            "dup host",
+        ),
+        (
+            &["127.0.0.1:8080"][..],
+            &["null"][..],
+            &["application/json"][..],
+            &["cli"][..],
+            &[][..],
+            &[][..],
+            "origin null",
+        ),
+        (
+            &["127.0.0.1:8080"][..],
+            &["http://127.0.0.1:8080"][..],
+            &["application/json"][..],
+            &["cli"][..],
+            &[][..],
+            &[][..],
+            "matching origin still rejected on cli login",
+        ),
+        (
+            &["127.0.0.1:8080"][..],
+            &[][..],
+            &["text/plain"][..],
+            &["cli"][..],
+            &[][..],
+            &[][..],
+            "bad content-type",
+        ),
+        (
+            &["127.0.0.1:8080"][..],
+            &[][..],
+            &["application/json"][..],
+            &["cli", "cli"][..],
+            &[][..],
+            &[][..],
+            "dup marker",
+        ),
+        (
+            &["127.0.0.1:8080"][..],
+            &[][..],
+            &["application/json"][..],
+            &["web"][..],
+            &[][..],
+            &[][..],
+            "wrong marker",
+        ),
+        (
+            &["127.0.0.1:8080"][..],
+            &[][..],
+            &["application/json"][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            "missing marker",
+        ),
+        (
+            &["127.0.0.1:8080"][..],
+            &[][..],
+            &["application/json"][..],
+            &["cli"][..],
+            &["x=1"][..],
+            &[][..],
+            "cookie",
+        ),
+        (
+            &["127.0.0.1:8080"][..],
+            &[][..],
+            &["application/json"][..],
+            &["cli"][..],
+            &[][..],
+            &["Bearer x"][..],
+            "authorization",
+        ),
+    ] {
+        assert!(
+            validate_cli_login_headers(hosts, origins, cts, clients, cookies, auths, 8080).is_err(),
+            "cli login accepted: {label}"
+        );
+    }
+    // CLI bearer: Host + JSON, any Origin or Cookie rejected.
+    assert!(validate_cli_bearer_headers(
+        &["127.0.0.1:8080"],
+        &[],
+        &["application/json"],
+        &[],
+        8080
+    )
+    .is_ok());
+    for (origins, cts, cookies, label) in [
+        (
+            &["http://127.0.0.1:8080"][..],
+            &["application/json"][..],
+            &[][..],
+            "matching origin present",
+        ),
+        (
+            &["null"][..],
+            &["application/json"][..],
+            &[][..],
+            "origin null",
+        ),
+        (&[][..], &["text/plain"][..], &[][..], "non-json"),
+        (
+            &[][..],
+            &["application/json"][..],
+            &["patrol_session_8080=x"][..],
+            "cookie mix",
+        ),
+    ] {
+        assert!(
+            validate_cli_bearer_headers(&["127.0.0.1:8080"], origins, cts, cookies, 8080).is_err(),
+            "cli bearer accepted: {label}"
+        );
+    }
+    // Admin key header decoding: exactly one 64-hex value into zeroized 32 bytes.
+    let key_hex = "55".repeat(32);
+    let decoded = decode_admin_key_hex(&[key_hex.as_str()]).expect("decode");
+    assert_eq!(&decoded[..], &vec![0x55u8; 32][..]);
+    let too_short = "55";
+    let bad_hex = "zz".repeat(32);
+    let long_hex = format!("{}5", "5".repeat(64));
+    for bad in [
+        vec![],
+        vec![key_hex.as_str(), key_hex.as_str()],
+        vec![too_short],
+        vec![bad_hex.as_str()],
+        vec![long_hex.as_str()],
+    ] {
+        assert!(decode_admin_key_hex(&bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

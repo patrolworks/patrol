@@ -98,12 +98,17 @@ fn relative_inside_state_dir(state_dir: &Path, path: &Path) -> Result<Option<Pat
     Ok(None)
 }
 
-fn validate_token_destination_path(state_dir: &Path, path: &Path) -> Result<(), CliError> {
+fn validate_token_final_name(path: &Path) -> Result<(), CliError> {
     let Some(final_name) = path.file_name() else {
         return Err(CliError::Failed(
             "an explicit token file path is required".to_string(),
         ));
     };
+    if path.as_os_str().is_empty() {
+        return Err(CliError::Failed(
+            "an explicit token file path is required".to_string(),
+        ));
+    }
     let final_text = final_name.to_string_lossy();
     let final_lower = final_text.to_ascii_lowercase();
     if RESERVED_STATE_NAMES.contains(&final_lower.as_str()) {
@@ -111,6 +116,16 @@ fn validate_token_destination_path(state_dir: &Path, path: &Path) -> Result<(), 
             "token file path uses a reserved Patrol state name".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// Online commands have no state directory: only the reserved final basename rule applies.
+pub(crate) fn validate_online_token_destination(path: &Path) -> Result<(), CliError> {
+    validate_token_final_name(path)
+}
+
+fn validate_token_destination_path(state_dir: &Path, path: &Path) -> Result<(), CliError> {
+    validate_token_final_name(path)?;
     if let Some(relative) = relative_inside_state_dir(state_dir, path)? {
         for component in relative.components() {
             let std::path::Component::Normal(name) = component else {
@@ -145,7 +160,7 @@ pub fn ensure_not_root(euid: u32) -> Result<(), CliError> {
     }
 }
 
-fn require_tty(tty: bool) -> Result<(), CliError> {
+pub(crate) fn require_tty(tty: bool) -> Result<(), CliError> {
     if tty {
         Ok(())
     } else {
@@ -321,6 +336,7 @@ fn escape_output_field(value: &str) -> String {
     for ch in value.chars() {
         match ch {
             '\\' => escaped.push_str("\\\\"),
+            '|' => escaped.push_str("\\|"),
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
@@ -564,7 +580,56 @@ fn read_existing_pat_target(
     Ok(Some((after.dev(), after.ino())))
 }
 
-struct TokenFileWrite {
+/// Read and validate an existing explicit PAT file: regular 0600 single-link file owned by
+/// `expected_uid` whose entire content is one `patrol_pat_` + 64 lowercase hex line.
+pub(crate) fn read_pat_file(path: &Path, expected_uid: u32) -> Result<String, CliError> {
+    let before = fs::symlink_metadata(path)
+        .map_err(|_| CliError::Failed("token file unavailable".to_string()))?;
+    validate_token_file_permissions(path, expected_uid).map_err(CliError::Failed)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| CliError::Failed("cannot open token file".to_string()))?;
+    let after = file
+        .metadata()
+        .map_err(|_| CliError::Failed("token file metadata unavailable".to_string()))?;
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || !after.is_file()
+        || after.nlink() != 1
+        || after.uid() != expected_uid
+        || after.permissions().mode() & 0o777 != 0o600
+    {
+        return Err(CliError::Failed(
+            "token file changed while opening".to_string(),
+        ));
+    }
+    if after.len() != PAT_FILE_LEN as u64 {
+        return Err(CliError::Failed(
+            "token file does not contain a valid PAT".to_string(),
+        ));
+    }
+    let mut bytes = [0u8; PAT_FILE_LEN];
+    file.read_exact(&mut bytes)
+        .map_err(|_| CliError::Failed("token file unreadable".to_string()))?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra).unwrap_or(0) != 0 {
+        return Err(CliError::Failed(
+            "token file does not contain a valid PAT".to_string(),
+        ));
+    }
+    let text = std::str::from_utf8(&bytes[..PAT_FILE_LEN - 1])
+        .map_err(|_| CliError::Failed("token file does not contain a valid PAT".to_string()))?;
+    if bytes[PAT_FILE_LEN - 1] != b'\n' || !text.starts_with(PAT_PREFIX) || !is_valid_pat(text) {
+        return Err(CliError::Failed(
+            "token file does not contain a valid PAT".to_string(),
+        ));
+    }
+    Ok(text.to_string())
+}
+
+pub(crate) struct TokenFileWrite {
     temp_path: Option<PathBuf>,
     final_path: PathBuf,
     parent: PathBuf,
@@ -573,8 +638,8 @@ struct TokenFileWrite {
 }
 
 impl TokenFileWrite {
-    fn prepare(
-        state_dir: &Path,
+    pub(crate) fn prepare(
+        state_dir: Option<&Path>,
         path: &Path,
         raw_token: &str,
         expected_uid: u32,
@@ -584,7 +649,10 @@ impl TokenFileWrite {
                 "an explicit token file path is required".to_string(),
             ));
         }
-        validate_token_destination_path(state_dir, path)?;
+        match state_dir {
+            Some(state_dir) => validate_token_destination_path(state_dir, path)?,
+            None => validate_token_final_name(path)?,
+        }
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -653,7 +721,7 @@ impl TokenFileWrite {
         ))
     }
 
-    fn commit(mut self) -> Result<(), CliError> {
+    pub(crate) fn commit(mut self) -> Result<(), CliError> {
         let temp = self
             .temp_path
             .take()
@@ -753,7 +821,8 @@ where
     let raw_token = generate_pat_token().map_err(map_auth_error)?;
     let token_hash = hash_token(raw_token.expose());
     let token_id = format!("tok_{}", random_hex_bytes(16).map_err(map_auth_error)?);
-    let file_write = TokenFileWrite::prepare(state_dir, token_file, raw_token.expose(), euid)?;
+    let file_write =
+        TokenFileWrite::prepare(Some(state_dir), token_file, raw_token.expose(), euid)?;
     let audit_id = new_audit_id("aud")?;
     let mut audit = AuditRecord::new(audit_id, "auth.pat.create", "token", "ok");
     audit.target_id = Some(token_id.clone());
@@ -1005,6 +1074,9 @@ mod tests {
             .find(|entry| entry.action == "auth.pat.revoke" && entry.result == "denied")
             .expect("cleanup revocation audit");
         assert_eq!(cleanup.target_id.as_deref(), Some(tokens[0].id.as_str()));
+        assert_eq!(cleanup.actor_id, "system");
+        assert_eq!(cleanup.actor_kind, StoreActorKind::System);
+        assert_eq!(cleanup.origin, Origin::System);
     }
 
     #[test]

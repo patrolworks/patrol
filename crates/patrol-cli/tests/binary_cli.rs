@@ -183,6 +183,7 @@ fn doctor_binary_outputs_local_trusted_text_and_permission_errors() {
     let state = dir.path.join("doctor-state");
     DirBuilder::new().mode(0o700).create(&state).unwrap();
     write_mode(&state.join("patrol.db"), 0o600, b"db");
+    write_mode(&state.join("patrol.lock"), 0o600, b"lock");
     write_mode(&state.join("admin.key"), 0o600, b"key");
     let state_text = state.to_str().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_patrol"))

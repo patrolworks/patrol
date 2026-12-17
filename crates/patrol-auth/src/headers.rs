@@ -35,11 +35,11 @@ impl AsRef<str> for ValidatedHost {
 }
 
 /// Validate the Host header values: exactly one canonical loopback authority at the daemon port.
-pub fn validate_host(values: &[&str], port: u16) -> Result<String, AuthError> {
+pub fn validate_host(values: &[&str], port: u16) -> Result<ValidatedHost, AuthError> {
     if values.len() != 1 {
         return Err(AuthError::Forbidden);
     }
-    ValidatedHost::parse(values[0], port).map(|host| host.as_str().to_string())
+    ValidatedHost::parse(values[0], port)
 }
 
 fn expected_origin(host: &str) -> String {
@@ -106,9 +106,9 @@ pub fn validate_login_headers(
     origin_values: &[&str],
     content_type_values: &[&str],
     port: u16,
-) -> Result<(String, String), AuthError> {
+) -> Result<(ValidatedHost, String), AuthError> {
     let host = validate_host(host_values, port)?;
-    let origin = validate_origin_required(&host, origin_values)?;
+    let origin = validate_origin_required(host.as_str(), origin_values)?;
     validate_content_type_json(content_type_values)?;
     Ok((host, origin))
 }
@@ -118,9 +118,9 @@ pub fn validate_mutation_headers(
     host_values: &[&str],
     origin_values: &[&str],
     port: u16,
-) -> Result<(String, String), AuthError> {
+) -> Result<(ValidatedHost, String), AuthError> {
     let host = validate_host(host_values, port)?;
-    let origin = validate_origin_required(&host, origin_values)?;
+    let origin = validate_origin_required(host.as_str(), origin_values)?;
     Ok((host, origin))
 }
 
@@ -129,9 +129,48 @@ pub fn validate_sse_headers(
     host_values: &[&str],
     origin_values: &[&str],
     port: u16,
-) -> Result<String, AuthError> {
+) -> Result<ValidatedHost, AuthError> {
     let host = validate_host(host_values, port)?;
-    let _ = validate_origin_optional_sse(&host, origin_values)?;
+    let _ = validate_origin_optional_sse(host.as_str(), origin_values)?;
+    Ok(host)
+}
+
+/// CLI bearer headers: Host canonical + JSON Content-Type, with any Origin or Cookie header
+/// rejected (Origin absent only). The caller must also reject Cookie+Bearer mixing.
+pub fn validate_cli_bearer_headers(
+    host_values: &[&str],
+    origin_values: &[&str],
+    content_type_values: &[&str],
+    cookie_values: &[&str],
+    port: u16,
+) -> Result<ValidatedHost, AuthError> {
+    let host = validate_host(host_values, port)?;
+    if !origin_values.is_empty() || !cookie_values.is_empty() {
+        return Err(AuthError::Forbidden);
+    }
+    validate_content_type_json(content_type_values)?;
+    Ok(host)
+}
+
+/// CLI login headers: Host canonical + JSON Content-Type + exactly one `X-Patrol-Client: cli`;
+/// any Origin, Cookie or Authorization header is rejected.
+pub fn validate_cli_login_headers(
+    host_values: &[&str],
+    origin_values: &[&str],
+    content_type_values: &[&str],
+    client_values: &[&str],
+    cookie_values: &[&str],
+    authorization_values: &[&str],
+    port: u16,
+) -> Result<ValidatedHost, AuthError> {
+    let host = validate_host(host_values, port)?;
+    if !origin_values.is_empty() || !cookie_values.is_empty() || !authorization_values.is_empty() {
+        return Err(AuthError::Forbidden);
+    }
+    validate_content_type_json(content_type_values)?;
+    if client_values != ["cli"] {
+        return Err(AuthError::Forbidden);
+    }
     Ok(host)
 }
 

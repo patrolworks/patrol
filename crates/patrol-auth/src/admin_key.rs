@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AuthError;
 
 pub const ADMIN_KEY_FILENAME: &str = "admin.key";
+pub const ADMIN_KEY_HEADER: &str = "x-patrol-admin-key";
 pub const ADMIN_KEY_BYTES: usize = 32;
 
 #[cfg(target_os = "macos")]
@@ -37,6 +38,29 @@ const O_NOFOLLOW: i32 = 0x8000;
 compile_error!("unsupported Linux architecture for O_NOFOLLOW");
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("unsupported target OS for admin.key");
+
+/// Decode exactly one `X-Patrol-Admin-Key: <64 hex>` header value into zeroized 32-byte key
+/// material. Duplicates, wrong length or non-hex are rejected with a generic `Forbidden`; the
+/// bytes are never logged or exposed and are wiped on drop.
+pub fn decode_admin_key_hex(
+    values: &[&str],
+) -> Result<Zeroizing<[u8; ADMIN_KEY_BYTES]>, AuthError> {
+    if values.len() != 1 {
+        return Err(AuthError::Forbidden);
+    }
+    let value = values[0];
+    if value.len() != ADMIN_KEY_BYTES * 2 || !value.bytes().all(|byte: u8| byte.is_ascii_hexdigit())
+    {
+        return Err(AuthError::Forbidden);
+    }
+    let decoded = hex::decode(value).map_err(|_| AuthError::Forbidden)?;
+    let mut bytes = [0u8; ADMIN_KEY_BYTES];
+    if decoded.len() != ADMIN_KEY_BYTES {
+        return Err(AuthError::Forbidden);
+    }
+    bytes.copy_from_slice(&decoded);
+    Ok(Zeroizing::new(bytes))
+}
 
 pub(crate) fn admin_key_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ADMIN_KEY_FILENAME)
