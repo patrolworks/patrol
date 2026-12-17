@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy --target thumbv7em-none-eabi
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
           rustup default 1.95.0
           rustc --version
           cargo --version
@@ -58,13 +58,20 @@ jobs:
             "patrol "*) ;;
             *) echo "unexpected patrol --version output: $out"; exit 1 ;;
           esac
+      - name: Install kernel target
+        if: runner.os == 'Linux'
+        run: rustup target add thumbv7em-none-eabi --toolchain 1.95.0
       - name: Kernel purity
+        if: runner.os == 'Linux'
         run: bash scripts/ci/check-kernel-purity.sh
       - name: Kernel no_std check
+        if: runner.os == 'Linux'
         run: cargo check -p patrol-kernel --target thumbv7em-none-eabi --locked
       - name: Machine paths
+        if: runner.os == 'Linux'
         run: bash scripts/ci/check-machine-paths.sh
       - name: Install gitleaks (pinned, checksum verified)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -76,14 +83,6 @@ jobs:
             Linux-aarch64)
               asset="gitleaks_${GITLEAKS_VERSION}_linux_arm64.tar.gz"
               sum="e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
-              ;;
-            Darwin-arm64)
-              asset="gitleaks_${GITLEAKS_VERSION}_darwin_arm64.tar.gz"
-              sum="b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5"
-              ;;
-            Darwin-x86_64)
-              asset="gitleaks_${GITLEAKS_VERSION}_darwin_x64.tar.gz"
-              sum="dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709"
               ;;
             *)
               echo "unsupported platform: $(uname -s)-$(uname -m)" >&2
@@ -101,6 +100,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/gitleaks/$asset" -C "$RUNNER_TEMP/gitleaks" gitleaks
           "$RUNNER_TEMP/gitleaks/gitleaks" version
       - name: Gitleaks self-test
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -123,9 +123,11 @@ jobs:
           fi
           echo "gitleaks self-test: synthetic secret detected (exit 1)"
       - name: Gitleaks tree
+        if: runner.os == 'Linux'
         run: >-
           "$RUNNER_TEMP/gitleaks/gitleaks" dir . --config .gitleaks.toml --redact --no-banner --exit-code 1
       - name: Gitleaks range
+        if: runner.os == 'Linux'
         shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
