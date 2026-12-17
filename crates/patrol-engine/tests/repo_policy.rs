@@ -38,9 +38,13 @@ fn strip_yaml_comment(line: &str) -> &str {
     line
 }
 
+const ALLOWED_PLATFORM_GUARD: &str = "if: runner.os == 'Linux'";
+const ALLOWED_PLATFORM_GUARD_LINE: &str = "        if: runner.os == 'Linux'";
+
 fn ci_policy_violations(workflow: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for (index, raw) in workflow.lines().enumerate() {
+        let raw_trimmed = raw.trim();
         let code = strip_yaml_comment(raw).trim();
         if code.is_empty() {
             continue;
@@ -56,15 +60,21 @@ fn ci_policy_violations(workflow: &str) -> Vec<String> {
                 index + 1
             ));
         }
+        if compact.contains("self-hosted") {
+            violations.push(format!(
+                "line {}: self-hosted runners are forbidden in ci.yml",
+                index + 1
+            ));
+        }
         let key_candidate = compact.trim_start_matches('-');
         let unquoted = key_candidate
             .strip_prefix("\"if\"")
             .or_else(|| key_candidate.strip_prefix("'if'"))
             .or_else(|| key_candidate.strip_prefix("if"));
         if let Some(rest) = unquoted {
-            if rest.trim_start().starts_with(':') {
+            if rest.trim_start().starts_with(':') && raw != ALLOWED_PLATFORM_GUARD_LINE {
                 violations.push(format!(
-                    "line {}: any if condition is forbidden in ci.yml",
+                    "line {}: any if condition is forbidden in ci.yml except the exact 8-space step-level platform guard (found: {raw_trimmed})",
                     index + 1
                 ));
             }
@@ -80,6 +90,110 @@ fn has_exact_run(workflow: &str, command: &str) -> bool {
 
 fn has_exact_line(workflow: &str, expected: &str) -> bool {
     workflow.lines().any(|line| line.trim() == expected)
+}
+
+fn ci_matrix_violations(workflow: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for required in [
+        "os: [ubuntu-latest, macos-latest]",
+        "fail-fast: false",
+        "name: check (${{ matrix.os }})",
+        "runs-on: ${{ matrix.os }}",
+    ] {
+        if !has_exact_line(workflow, required) {
+            violations.push(format!("ci.yml must contain exact line: {required}"));
+        }
+    }
+    violations
+}
+
+fn ci_step_blocks(workflow: &str) -> Vec<(String, Vec<String>)> {
+    let mut steps: Vec<(String, Vec<String>)> = Vec::new();
+    for raw in workflow.lines() {
+        if let Some(rest) = raw.strip_prefix("      - name:") {
+            steps.push((rest.trim().to_string(), Vec::new()));
+            continue;
+        }
+        if let Some((_, attrs)) = steps.last_mut() {
+            if let Some(rest) = raw.strip_prefix("        ") {
+                if !rest.is_empty() && !rest.starts_with(' ') {
+                    attrs.push(rest.to_string());
+                }
+            }
+        }
+    }
+    steps
+}
+
+fn ci_platform_guard_violations(workflow: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let steps = ci_step_blocks(workflow);
+    let expected = [
+        ("Checkout", false),
+        ("Install Rust toolchain", false),
+        ("Format", false),
+        ("Clippy", false),
+        ("Test", false),
+        ("Build", false),
+        ("CLI version smoke", false),
+        ("Install kernel target", true),
+        ("Kernel purity", true),
+        ("Kernel no_std check", true),
+        ("Machine paths", true),
+        ("Install gitleaks (pinned, checksum verified)", true),
+        ("Gitleaks self-test", true),
+        ("Gitleaks tree", true),
+        ("Gitleaks range", true),
+    ];
+    if steps.len() != expected.len() {
+        violations.push(format!(
+            "ci.yml must define exactly {} steps, found {}",
+            expected.len(),
+            steps.len()
+        ));
+    }
+    for (index, (name, attrs)) in steps.iter().enumerate() {
+        let Some((expected_name, linux_only)) = expected.get(index) else {
+            violations.push(format!("unexpected extra step: {name}"));
+            continue;
+        };
+        if name != expected_name {
+            violations.push(format!(
+                "step {}: expected {expected_name}, found {name}",
+                index + 1
+            ));
+        }
+        let guards: Vec<&str> = attrs
+            .iter()
+            .filter_map(|attr| -> Option<&str> {
+                let raw_attr = attr.as_str();
+                let code = strip_yaml_comment(raw_attr).trim();
+                let compact: String = code
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                let key_candidate = compact.trim_start_matches('-');
+                let unquoted = key_candidate
+                    .strip_prefix("\"if\"")
+                    .or_else(|| key_candidate.strip_prefix("'if'"))
+                    .or_else(|| key_candidate.strip_prefix("if"));
+                unquoted.and_then(|rest| rest.trim_start().starts_with(':').then_some(raw_attr))
+            })
+            .collect();
+        if *linux_only {
+            if guards != vec![ALLOWED_PLATFORM_GUARD] {
+                violations.push(format!(
+                    "step '{name}' must have exactly {ALLOWED_PLATFORM_GUARD}, found {guards:?}"
+                ));
+            }
+        } else if !guards.is_empty() {
+            violations.push(format!(
+                "step '{name}' must not have an if condition, found {guards:?}"
+            ));
+        }
+    }
+    violations
 }
 
 fn strip_rust_comments(source: &str) -> String {
@@ -274,8 +388,11 @@ fn ci_workflow_enforces_the_quality_matrix_and_scanners() {
     }
     for required in [
         "os: [ubuntu-latest, macos-latest]",
-        "rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy --target thumbv7em-none-eabi",
+        "rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy",
         "rustup default 1.95.0",
+        "- name: Install kernel target",
+        "run: rustup target add thumbv7em-none-eabi --toolchain 1.95.0",
+        "if: runner.os == 'Linux'",
         "out=\"$(cargo run --quiet --locked -p patrol-cli -- --version)\"",
         "- name: Gitleaks self-test",
         "- name: Gitleaks tree",
@@ -288,6 +405,62 @@ fn ci_workflow_enforces_the_quality_matrix_and_scanners() {
             "CI workflow must contain the exact line: {required}"
         );
     }
+    assert!(
+        !workflow.lines().any(|line| {
+            line.trim_start()
+                .starts_with("rustup toolchain install 1.95.0")
+                && line.contains("--target")
+        }),
+        "toolchain install must not embed --target"
+    );
+    let matrix_violations = ci_matrix_violations(&workflow);
+    assert!(
+        matrix_violations.is_empty(),
+        "CI matrix/job invariants changed: {matrix_violations:?}"
+    );
+    let guard_violations = ci_platform_guard_violations(&workflow);
+    assert!(
+        guard_violations.is_empty(),
+        "CI platform guards are wrong: {guard_violations:?}"
+    );
+    // Negative guards: Linux-only steps require the exact guard; behavior steps forbid any guard.
+    let missing_guard = workflow.replacen(
+        "      - name: Kernel purity\n        if: runner.os == 'Linux'\n",
+        "      - name: Kernel purity\n",
+        1,
+    );
+    assert!(!ci_platform_guard_violations(&missing_guard).is_empty());
+    let wrong_guard = workflow.replacen(
+        "        if: runner.os == 'Linux'",
+        "        if: runner.os == 'Windows'",
+        1,
+    );
+    assert!(!ci_platform_guard_violations(&wrong_guard).is_empty());
+    let behavior_guard = workflow.replacen(
+        "      - name: Format\n",
+        "      - name: Format\n        if: runner.os == 'Linux'\n",
+        1,
+    );
+    assert!(!ci_platform_guard_violations(&behavior_guard).is_empty());
+    let trailing_guard = workflow.replacen(
+        "        if: runner.os == 'Linux'",
+        "        if: runner.os == 'Linux' ",
+        1,
+    );
+    assert!(!ci_platform_guard_violations(&trailing_guard).is_empty());
+    assert!(!ci_policy_violations(&trailing_guard).is_empty());
+    // Job-level guard at 4 spaces (and every non-step indentation) is refused even when the
+    // text equals the allowed guard; only the exact 8-space step-level line is allowed.
+    let job_level_guard = "jobs:\n  check:\n    if: runner.os == 'Linux'\n    steps:\n      - name: Checkout\n        run: x\n";
+    let job_violations = ci_policy_violations(job_level_guard);
+    assert!(
+        job_violations
+            .iter()
+            .any(|violation| violation.contains("step-level platform guard")),
+        "{job_violations:?}"
+    );
+    let step_level_guard = "jobs:\n  check:\n    steps:\n      - name: Checkout\n        if: runner.os == 'Linux'\n        run: x\n";
+    assert!(ci_policy_violations(step_level_guard).is_empty());
 }
 
 #[test]
@@ -310,6 +483,92 @@ fn ci_policy_rejects_disabled_or_soft_steps() {
         ("        continue-on-error: true\n", "continue-on-error"),
         ("        continue-on-error: false\n", "continue-on-error"),
         ("      - if: false # sneaky\n", "any if condition"),
+        (
+            "        if: runner.os == 'Linux' && false\n",
+            "any if condition",
+        ),
+        ("        if: runner.os == 'Windows'\n", "any if condition"),
+        (
+            "        if: ${{ runner.os == 'Linux' }}\n",
+            "any if condition",
+        ),
+        (
+            "        if: >-\n          runner.os == 'Linux'\n",
+            "any if condition",
+        ),
+        ("        if : runner.os == 'Linux'\n", "any if condition"),
+        ("        \"if\": runner.os == 'Linux'\n", "any if condition"),
+        (
+            "        if: runner.os == 'Linux' # sneaky\n",
+            "any if condition",
+        ),
+        ("        runs-on: [self-hosted, linux]\n", "self-hosted"),
+        ("  if: runner.os == 'Linux'\n", "step-level platform guard"),
+        (
+            "    if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "      if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "       if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "         if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "      - if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        - if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        ("\tif: runner.os == 'Linux'\n", "step-level platform guard"),
+        (
+            "        if:  runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'Linux' \n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'Linux'\t\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'Linux' # trailing\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'Linux' && false\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'MacOS'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        \"if\": runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if : runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: ${{ runner.os == 'Linux' }}\n",
+            "any if condition",
+        ),
+        (
+            "        if: >-\n          runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
     ] {
         let violations = ci_policy_violations(synthetic);
         assert!(
@@ -319,9 +578,27 @@ fn ci_policy_rejects_disabled_or_soft_steps() {
             "synthetic CI line must be refused ({expected}): {synthetic:?}"
         );
     }
+    assert!(ci_policy_violations("        if: runner.os == 'Linux'\n").is_empty());
     assert!(ci_policy_violations("      # if: false\n").is_empty());
     assert!(
         ci_policy_violations("      run: |\n        if [ -z x ]; then echo y; fi\n").is_empty()
+    );
+    // Altered/softened matrix shapes must be rejected.
+    let altered_matrix = "jobs:\n  check:\n    name: check (${{ matrix.os }})\n    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, macos-latest, windows-latest]\n    runs-on: ${{ matrix.os }}\n";
+    let matrix_violations = ci_matrix_violations(altered_matrix);
+    assert!(
+        matrix_violations
+            .iter()
+            .any(|violation| violation.contains("os: [ubuntu-latest, macos-latest]")),
+        "altered matrix must be refused: {matrix_violations:?}"
+    );
+    let soft_fail = "jobs:\n  check:\n    name: check (${{ matrix.os }})\n    strategy:\n      fail-fast: true\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n    runs-on: ${{ matrix.os }}\n";
+    let soft_violations = ci_matrix_violations(soft_fail);
+    assert!(
+        soft_violations
+            .iter()
+            .any(|violation| violation.contains("fail-fast: false")),
+        "non-false fail-fast must be refused: {soft_violations:?}"
     );
 }
 
