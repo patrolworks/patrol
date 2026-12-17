@@ -519,6 +519,73 @@ impl AuthService {
         ))
     }
 
+    /// Read-only SSE initial authentication: validates the web session cookie token, active
+    /// unexpired/non-idle session and active user WITHOUT touching `last_seen_at` or issuing any
+    /// write. Returns `(user_id, role)` for subsequent read-only revalidation.
+    pub fn authenticate_sse_session(
+        &self,
+        store: &Store,
+        raw_session_token: &str,
+        now: i64,
+    ) -> Result<(String, UserRole), AuthError> {
+        if raw_session_token.is_empty() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let hash = hash_token(raw_session_token);
+        let view = store.read_view().map_err(AuthError::Store)?;
+        let session = view
+            .session_active_by_hash(&hash, now)
+            .map_err(AuthError::Store)?
+            .ok_or(AuthError::InvalidCredentials)?;
+        if session_idle_expired(session.created_at, session.last_seen_at, now) {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let user = view
+            .user_by_id(&session.user_id)
+            .map_err(AuthError::Store)?
+            .ok_or(AuthError::InvalidCredentials)?;
+        if user.disabled_at.is_some() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        Ok((user.id, user.role))
+    }
+
+    /// Read-only SSE revalidation: checks an active, unexpired, non-idle, non-revoked session
+    /// belongs to the expected user with the same role and an active user. Never calls
+    /// `authenticate_session`, `touch_session` or any writer transaction, so SSE revalidation
+    /// never refreshes idle timeout/`last_seen_at` and cannot extend a session.
+    pub fn revalidate_sse_session(
+        &self,
+        store: &Store,
+        raw_session_token: &str,
+        expected_user_id: &str,
+        expected_role: UserRole,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        if raw_session_token.is_empty() || expected_user_id.is_empty() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let hash = hash_token(raw_session_token);
+        let view = store.read_view().map_err(AuthError::Store)?;
+        let session = view
+            .session_active_by_hash(&hash, now)
+            .map_err(AuthError::Store)?
+            .ok_or(AuthError::InvalidCredentials)?;
+        if session_idle_expired(session.created_at, session.last_seen_at, now)
+            || session.user_id != expected_user_id
+        {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let user = view
+            .user_by_id(&session.user_id)
+            .map_err(AuthError::Store)?
+            .ok_or(AuthError::InvalidCredentials)?;
+        if user.disabled_at.is_some() || user.role != expected_role {
+            return Err(AuthError::InvalidCredentials);
+        }
+        Ok(())
+    }
+
     fn lookup_active_pat(
         &self,
         store: &Store,

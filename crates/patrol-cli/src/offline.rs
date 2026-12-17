@@ -374,7 +374,7 @@ fn flush_out(out: &mut dyn Write) -> Result<(), CliError> {
         .map_err(|_| CliError::Failed("cannot write output".to_string()))
 }
 
-fn prompt_passwords(
+pub(crate) fn prompt_passwords(
     ctx: &mut CliContext<'_>,
     first_label: &str,
     second_label: &str,

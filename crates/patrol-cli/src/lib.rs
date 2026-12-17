@@ -58,6 +58,22 @@ Online commands (HTTP loopback only; never accept --state-dir):
       Show one card through the daemon API.
   board --url <URL> --token-file <PATH> --repo <REPO> [--limit <N>]
       List cards for a repo through the daemon API.
+  Admin online commands (also require --admin-key-file <KEY> + admin PAT; never --state-dir):
+    admin user create --url <URL> --token-file <ADMIN_PAT> --admin-key-file <KEY>
+        --username <NAME> --role <admin|operator|viewer> [--request-id <ID>]
+        Prompt the password twice on a TTY (no echo), create a user.
+    admin user list --url <URL> --token-file <ADMIN_PAT> --admin-key-file <KEY>
+    admin user role ... --user-id <ID> --role <admin|operator|viewer> [--request-id <ID>]
+    admin user disable ... --user-id <ID> [--request-id <ID>]
+    admin user revoke-sessions ... --user-id <ID> [--request-id <ID>]
+    admin user revoke-tokens ... --user-id <ID> [--request-id <ID>]
+    admin session list ... [--user-id <ID>]
+    admin session revoke ... --session-id <ID> [--request-id <ID>]
+    admin token create ... --user-id <ID> --label <LABEL> [--expires-at <MS>] [--request-id <ID>]
+    admin token list ... [--user-id <ID>]
+    admin token revoke ... --token-id <ID> [--request-id <ID>]
+    Admin commands read the admin key from a 0600 file and never log keys/PATs/passwords;
+    token create prints the new raw PAT once (never persisted server-side in request replay).
   --url must be literal loopback http://127.0.0.1:<port> or http://[::1]:<port>.
 
   --version | -V
@@ -456,6 +472,213 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                 required_flag(&flags, "--digest")?,
                 flag(&flags, "--request-id"),
             )
+        }
+        Some("admin") => {
+            ensure_offline_not_root(ctx)?;
+            let Some(group) = args.next() else {
+                return Err(CliError::Usage(
+                    "admin requires user, session or token subcommand".to_string(),
+                ));
+            };
+            let Some(action) = args.next() else {
+                return Err(CliError::Usage(
+                    "admin requires an action subcommand".to_string(),
+                ));
+            };
+            match (group.as_str(), action.as_str()) {
+                ("user", "create") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &[
+                            "--url",
+                            "--token-file",
+                            "--admin-key-file",
+                            "--username",
+                            "--role",
+                            "--request-id",
+                        ],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_user_create(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        required_flag(&flags, "--username")?,
+                        required_flag(&flags, "--role")?,
+                        flag(&flags, "--request-id"),
+                    )
+                }
+                ("user", "list") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &["--url", "--token-file", "--admin-key-file"],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_user_list(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                    )
+                }
+                ("user", action @ ("role" | "disable" | "revoke-sessions" | "revoke-tokens")) => {
+                    let mut allowed = vec![
+                        "--url",
+                        "--token-file",
+                        "--admin-key-file",
+                        "--user-id",
+                        "--request-id",
+                    ];
+                    if action == "role" {
+                        allowed.push("--role");
+                    }
+                    let flags = parse_flags(args.collect(), &allowed)?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    let token_file = Path::new(required_flag(&flags, "--token-file")?);
+                    let admin_key = Path::new(required_flag(&flags, "--admin-key-file")?);
+                    let user_id = required_flag(&flags, "--user-id")?;
+                    match action {
+                        "role" => online::admin_user_role(
+                            ctx,
+                            &target,
+                            token_file,
+                            admin_key,
+                            user_id,
+                            required_flag(&flags, "--role")?,
+                            flag(&flags, "--request-id"),
+                        ),
+                        "disable" => online::admin_user_disable(
+                            ctx,
+                            &target,
+                            token_file,
+                            admin_key,
+                            user_id,
+                            flag(&flags, "--request-id"),
+                        ),
+                        "revoke-sessions" => online::admin_user_revoke_sessions(
+                            ctx,
+                            &target,
+                            token_file,
+                            admin_key,
+                            user_id,
+                            flag(&flags, "--request-id"),
+                        ),
+                        _ => online::admin_user_revoke_tokens(
+                            ctx,
+                            &target,
+                            token_file,
+                            admin_key,
+                            user_id,
+                            flag(&flags, "--request-id"),
+                        ),
+                    }
+                }
+                ("session", "list") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &["--url", "--token-file", "--admin-key-file", "--user-id"],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_session_list(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        flag(&flags, "--user-id"),
+                    )
+                }
+                ("session", "revoke") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &[
+                            "--url",
+                            "--token-file",
+                            "--admin-key-file",
+                            "--session-id",
+                            "--request-id",
+                        ],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_session_revoke(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        required_flag(&flags, "--session-id")?,
+                        flag(&flags, "--request-id"),
+                    )
+                }
+                ("token", "create") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &[
+                            "--url",
+                            "--token-file",
+                            "--admin-key-file",
+                            "--user-id",
+                            "--label",
+                            "--expires-at",
+                            "--request-id",
+                        ],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    let expires_at = match flag(&flags, "--expires-at") {
+                        Some(raw) => Some(raw.parse::<i64>().map_err(|_| {
+                            CliError::Usage("invalid --expires-at value".to_string())
+                        })?),
+                        None => None,
+                    };
+                    online::admin_token_create(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        required_flag(&flags, "--user-id")?,
+                        required_flag(&flags, "--label")?,
+                        expires_at,
+                        flag(&flags, "--request-id"),
+                    )
+                }
+                ("token", "list") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &["--url", "--token-file", "--admin-key-file", "--user-id"],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_token_list(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        flag(&flags, "--user-id"),
+                    )
+                }
+                ("token", "revoke") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &[
+                            "--url",
+                            "--token-file",
+                            "--admin-key-file",
+                            "--token-id",
+                            "--request-id",
+                        ],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_token_revoke(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        required_flag(&flags, "--token-id")?,
+                        flag(&flags, "--request-id"),
+                    )
+                }
+                _ => Err(CliError::Usage(
+                    "unknown admin subcommand (expected user/session/token actions)".to_string(),
+                )),
+            }
         }
         Some("show") => {
             ensure_offline_not_root(ctx)?;

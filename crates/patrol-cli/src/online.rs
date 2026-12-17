@@ -115,10 +115,12 @@ fn decimal_token_is_exact(token: &str, value: f64) -> bool {
         return false;
     }
     let rendered = format!("{:.*e}", significant_digits - 1, value);
-    let Some(value_parts) = canonical_decimal_parts(&rendered) else {
-        return false;
-    };
-    token_parts == value_parts
+    if canonical_decimal_parts(&rendered).is_some_and(|parts| parts == token_parts) {
+        return true;
+    }
+    // Also accept the shortest canonical Rust f64 rendering (covers rare exact power-of-two
+    // shortest forms such as 7.120236347223045e-307) while still rejecting real loss.
+    canonical_decimal_parts(&value.to_string()).is_some_and(|parts| parts == token_parts)
 }
 
 /// Reject raw JSON integer tokens outside i64/u64 and non-finite decimal/exponent numbers so the
@@ -886,6 +888,409 @@ fn map_auth_error(error: patrol_auth::AuthError) -> CliError {
     }
 }
 
+// ---------------- admin online commands (AdminUsers/AdminTokens/AdminSessions) ----------------
+
+#[allow(clippy::too_many_arguments)]
+fn send_admin(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    method: &str,
+    path_query: &str,
+    body: Option<&str>,
+    retry_transport_once: bool,
+) -> Result<String, CliError> {
+    offline::ensure_not_root(ctx.euid)?;
+    let raw_token = offline::read_pat_file(token_file, ctx.euid)?;
+    let admin_key = match read_admin_key_file_hex(admin_key_file, ctx.euid) {
+        Ok(key) => key,
+        Err(error) => {
+            let mut raw = raw_token.into_bytes();
+            raw.fill(0);
+            return Err(error);
+        }
+    };
+    let mut headers = vec![
+        ("Host", target.host.clone()),
+        ("Content-Type", "application/json".to_string()),
+        ("Authorization", format!("Bearer {raw_token}")),
+        ("X-Patrol-Admin-Key", admin_key),
+    ];
+    let agent = build_agent();
+    let mut attempt = 0;
+    let result = loop {
+        let current = send_request(&agent, method, target, path_query, &headers, body);
+        match current {
+            Err(HttpFailure::Transport) if retry_transport_once && attempt == 0 => {
+                attempt += 1;
+                continue;
+            }
+            other => break other,
+        }
+    };
+    for (_, value) in &mut headers {
+        zeroize_string(std::mem::take(value));
+    }
+    let mut raw_bytes = raw_token.into_bytes();
+    raw_bytes.fill(0);
+    expect_success(result)
+}
+
+fn admin_request_id(request_id: Option<&str>) -> Result<String, CliError> {
+    match request_id {
+        Some(value) => {
+            require_non_empty("request-id", value)?;
+            Ok(value.to_string())
+        }
+        None => Ok(format!(
+            "cli_{}",
+            patrol_auth::random_hex_bytes(16).map_err(map_auth_error)?
+        )),
+    }
+}
+
+fn admin_mutation_body(request_id: &str, fields: serde_json::Map<String, Value>) -> String {
+    let mut object = fields;
+    object.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    Value::Object(object).to_string()
+}
+
+fn admin_output(
+    ctx: &mut CliContext<'_>,
+    result: Result<String, CliError>,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    let body = match result {
+        Ok(body) => body,
+        Err(error) => {
+            let message = match error {
+                CliError::Failed(message) | CliError::Usage(message) => message,
+            };
+            return match request_id {
+                Some(request_id) => Err(CliError::Failed(format!(
+                    "{message} (request_id={request_id})"
+                ))),
+                None => Err(CliError::Failed(message)),
+            };
+        }
+    };
+    write_json_line(ctx.out, &body)?;
+    flush_out(ctx.out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_user_create(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    username: &str,
+    role: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("username", username)?;
+    if !matches!(role, "admin" | "operator" | "viewer") {
+        return Err(CliError::Usage(
+            "--role must be admin, operator or viewer".to_string(),
+        ));
+    }
+    let request_id = admin_request_id(request_id)?;
+    offline::require_tty(ctx.tty)?;
+    let password = offline::prompt_passwords(ctx, "New user password: ", "Confirm password: ")?;
+    let mut fields = serde_json::Map::new();
+    fields.insert("username".to_string(), Value::String(username.to_string()));
+    fields.insert("role".to_string(), Value::String(role.to_string()));
+    fields.insert("password".to_string(), Value::String(password.clone()));
+    let body = admin_mutation_body(&request_id, fields);
+    zeroize_string(password);
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        "/api/admin/users",
+        Some(&body),
+        true,
+    );
+    zeroize_string(body);
+    admin_output(ctx, result, Some(&request_id))
+}
+
+pub fn admin_user_list(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+) -> Result<(), CliError> {
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "GET",
+        "/api/admin/users",
+        None,
+        true,
+    );
+    admin_output(ctx, result, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_user_role(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    user_id: &str,
+    role: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("user-id", user_id)?;
+    if !matches!(role, "admin" | "operator" | "viewer") {
+        return Err(CliError::Usage(
+            "--role must be admin, operator or viewer".to_string(),
+        ));
+    }
+    let request_id = admin_request_id(request_id)?;
+    let mut fields = serde_json::Map::new();
+    fields.insert("role".to_string(), Value::String(role.to_string()));
+    let body = admin_mutation_body(&request_id, fields);
+    let path = format!("/api/admin/users/{}/role", percent_encode(user_id));
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    );
+    admin_output(ctx, result, Some(&request_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_user_disable(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    user_id: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("user-id", user_id)?;
+    let request_id = admin_request_id(request_id)?;
+    let body = admin_mutation_body(&request_id, serde_json::Map::new());
+    let path = format!("/api/admin/users/{}/disable", percent_encode(user_id));
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    );
+    admin_output(ctx, result, Some(&request_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_user_revoke_sessions(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    user_id: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("user-id", user_id)?;
+    let request_id = admin_request_id(request_id)?;
+    let body = admin_mutation_body(&request_id, serde_json::Map::new());
+    let path = format!(
+        "/api/admin/users/{}/sessions/revoke",
+        percent_encode(user_id)
+    );
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    );
+    admin_output(ctx, result, Some(&request_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_user_revoke_tokens(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    user_id: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("user-id", user_id)?;
+    let request_id = admin_request_id(request_id)?;
+    let body = admin_mutation_body(&request_id, serde_json::Map::new());
+    let path = format!("/api/admin/users/{}/tokens/revoke", percent_encode(user_id));
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    );
+    admin_output(ctx, result, Some(&request_id))
+}
+
+pub fn admin_session_list(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    user_id: Option<&str>,
+) -> Result<(), CliError> {
+    let mut path = "/api/admin/sessions".to_string();
+    if let Some(user_id) = user_id {
+        require_non_empty("user-id", user_id)?;
+        path.push_str(&format!("?user_id={}", percent_encode(user_id)));
+    }
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "GET",
+        &path,
+        None,
+        true,
+    );
+    admin_output(ctx, result, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_session_revoke(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    session_id: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("session-id", session_id)?;
+    let request_id = admin_request_id(request_id)?;
+    let body = admin_mutation_body(&request_id, serde_json::Map::new());
+    let path = format!("/api/admin/sessions/{}/revoke", percent_encode(session_id));
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    );
+    admin_output(ctx, result, Some(&request_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_token_create(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    user_id: &str,
+    label: &str,
+    expires_at: Option<i64>,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("user-id", user_id)?;
+    require_non_empty("label", label)?;
+    let request_id = admin_request_id(request_id)?;
+    let mut fields = serde_json::Map::new();
+    fields.insert("label".to_string(), Value::String(label.to_string()));
+    if let Some(expires_at) = expires_at {
+        fields.insert("expires_at".to_string(), Value::from(expires_at));
+    }
+    let body = admin_mutation_body(&request_id, fields);
+    let path = format!("/api/admin/users/{}/tokens", percent_encode(user_id));
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    );
+    admin_output(ctx, result, Some(&request_id))
+}
+
+pub fn admin_token_list(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    user_id: Option<&str>,
+) -> Result<(), CliError> {
+    let mut path = "/api/admin/tokens".to_string();
+    if let Some(user_id) = user_id {
+        require_non_empty("user-id", user_id)?;
+        path.push_str(&format!("?user_id={}", percent_encode(user_id)));
+    }
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "GET",
+        &path,
+        None,
+        true,
+    );
+    admin_output(ctx, result, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_token_revoke(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    token_id: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("token-id", token_id)?;
+    let request_id = admin_request_id(request_id)?;
+    let body = admin_mutation_body(&request_id, serde_json::Map::new());
+    let path = format!("/api/admin/tokens/{}/revoke", percent_encode(token_id));
+    let result = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    );
+    admin_output(ctx, result, Some(&request_id))
+}
+
 use crate::offline;
 
 #[cfg(test)]
@@ -929,6 +1334,7 @@ mod tests {
             ("811212085039910.2", true),
             ("2.9802322387695312e-08", true),
             ("2.98023223876953125e-08", true),
+            ("7.120236347223045e-307", true),
             ("9007199254740993.0", false),
             ("0.1234567890123456789", false),
             ("1.10", true),
@@ -942,6 +1348,17 @@ mod tests {
             let value: f64 = token.parse().unwrap();
             assert_eq!(decimal_token_is_exact(token, value), expected, "{token}");
         }
+        let tiny = f64::from_bits(1);
+        let over_cap = format!("{:.70e}", tiny);
+        assert!(
+            canonical_decimal_parts(&over_cap).is_some_and(|parts| parts.1.len() > 64),
+            "expected >64 significant digits: {over_cap}"
+        );
+        assert!(
+            !decimal_token_is_exact(&over_cap, tiny),
+            "65+ significant digits must be rejected: {over_cap}"
+        );
+        assert!(validate_json_numbers(&format!("{{\"v\":{over_cap}}}")).is_err());
         let mut state = 0xD1B5_4A32_D192_ED03_u64;
         let mut checked = 0usize;
         for _ in 0..300 {

@@ -684,3 +684,62 @@ fn doctor_validates_fake_effects_directory_like_backups() {
     assert!(error.contains("must not be a symlink"), "{error}");
     let _ = fs::remove_file(&effects);
 }
+
+#[test]
+fn doctor_rejects_fake_effects_hardlink_pair_branches_and_inner_symlink() {
+    let make_state = |label: &str| {
+        let dir = TestDir::new(label);
+        let state = dir.state();
+        DirBuilder::new().mode(0o700).create(&state).unwrap();
+        fs::write(state.join("patrol.db"), b"db").unwrap();
+        fs::set_permissions(state.join("patrol.db"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(state.join("patrol.lock"), b"").unwrap();
+        fs::set_permissions(state.join("patrol.lock"), fs::Permissions::from_mode(0o600)).unwrap();
+        let effects = state.join("fake-effects");
+        DirBuilder::new().mode(0o700).create(&effects).unwrap();
+        let uid = dir.uid();
+        (dir, state, effects, uid)
+    };
+
+    // Branch: nlink=2 pair with no `.tmp-*` entry (two valid final names hard-linked).
+    let (_dir, state, effects, uid) = make_state("doctor-pair-no-tmp");
+    let a = effects.join("a".repeat(64));
+    let b = effects.join("b".repeat(64));
+    fs::write(&a, b"x").unwrap();
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&a, &b).unwrap();
+    let mut out = Vec::new();
+    let error = patrol_cli::doctor::run_doctor(&state, None, uid, &mut out)
+        .expect_err("pair without temp must fail");
+    let message = error.to_string();
+    assert!(message.contains("hard linked"), "{message}");
+    assert!(!message.contains("interrupted publication"), "{message}");
+    assert!(!message.contains(&state.to_string_lossy().to_string()));
+
+    // Branch: nlink=2 pair with `.tmp-*` but the other name is not a valid 64-hex final.
+    let (_dir, state, effects, uid) = make_state("doctor-pair-bad-final");
+    let temp = effects.join(".tmp-pair");
+    let not_final = effects.join("not-a-final-name");
+    fs::write(&temp, b"x").unwrap();
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&temp, &not_final).unwrap();
+    let mut out = Vec::new();
+    let error = patrol_cli::doctor::run_doctor(&state, None, uid, &mut out)
+        .expect_err("temp pair without valid final name must fail");
+    let message = error.to_string();
+    assert!(message.contains("hard linked"), "{message}");
+    assert!(!message.contains("interrupted publication"), "{message}");
+
+    // Branch: symlink entry inside fake-effects is rejected (never followed).
+    let (dir, state, effects, uid) = make_state("doctor-inner-symlink");
+    let target = dir.path.join("outside");
+    fs::write(&target, b"secret").unwrap();
+    std::os::unix::fs::symlink(&target, effects.join("a".repeat(64))).unwrap();
+    let mut out = Vec::new();
+    let error = patrol_cli::doctor::run_doctor(&state, None, uid, &mut out)
+        .expect_err("inner symlink must fail");
+    let message = error.to_string();
+    assert!(message.contains("must not be a symlink"), "{message}");
+    assert!(!message.contains(&state.to_string_lossy().to_string()));
+    assert!(!message.contains("secret"));
+}

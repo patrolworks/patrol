@@ -19,10 +19,12 @@ use patrol_kernel::{
 };
 use patrol_store::{
     AddCardOutcome, AuditRecord, Card, CardKind, CardState, CardUpdate, ExecState, Execution,
-    ExecutionUpdate, NewApproval, NewCard, NewExecution, NewOutbox, RequestInput,
-    Stage as StoreStage, StoreError, Token as StoreToken, UserRole,
+    ExecutionUpdate, NewApproval, NewCard, NewExecution, NewOutbox, NewToken, NewUser,
+    RequestInput, Session, Stage as StoreStage, StoreError, Token as StoreToken, User, UserRole,
 };
 
+use crate::admin::verify_admin_headers;
+use crate::events::CardEvent;
 use crate::hooks::{EngineCheckpoint, HookAction};
 use crate::server::{api_error_response, AppState, MAX_BOARD_LIMIT, MAX_BODY_BYTES};
 use crate::wire::{
@@ -110,6 +112,7 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
         ("DELETE", path) if path.starts_with("/api/auth/tokens/") => {
             handle_token_revoke_path(state, &request, now)
         }
+        (_, path) if path.starts_with("/api/admin/") => handle_admin_sync(state, &request, now),
         _ => {
             let known_path = matches!(
                 request.path.as_str(),
@@ -124,7 +127,9 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
                     | "/api/auth/tokens/revoke-all"
                     | "/api/cards"
                     | "/api/board"
+                    | "/api/events"
             ) || request.path.starts_with("/api/cards/")
+                || request.path.starts_with("/api/admin/")
                 || request.path.starts_with("/api/auth/tokens/");
             if known_path {
                 error_response(405, "method_not_allowed", "method not allowed")
@@ -165,7 +170,7 @@ impl RequestAuth {
     }
 }
 
-fn map_auth_error(error: AuthError) -> ApiResponse {
+pub(crate) fn map_auth_error(error: AuthError) -> ApiResponse {
     let status = error.status_code();
     match &error {
         AuthError::Throttled { retry_after_ms } => {
@@ -339,10 +344,12 @@ fn decimal_token_is_exact(token: &str, value: f64) -> bool {
         return false;
     }
     let rendered = format!("{:.*e}", significant_digits - 1, value);
-    let Some(value_parts) = canonical_decimal_parts(&rendered) else {
-        return false;
-    };
-    token_parts == value_parts
+    if canonical_decimal_parts(&rendered).is_some_and(|parts| parts == token_parts) {
+        return true;
+    }
+    // Also accept the shortest canonical Rust f64 rendering (covers rare exact power-of-two
+    // shortest forms such as 7.120236347223045e-307) while still rejecting real loss.
+    canonical_decimal_parts(&value.to_string()).is_some_and(|parts| parts == token_parts)
 }
 
 /// Validate every raw JSON number token before serde_json parses it: integers must fit i64/u64
@@ -936,6 +943,1055 @@ fn handle_tokens_revoke_all(state: &AppState, request: &WireRequest, now: i64) -
     }
 }
 
+// ---------------- admin online API (AdminUsers/AdminTokens/AdminSessions) ----------------
+
+#[derive(Clone, Serialize)]
+struct UserDto {
+    id: String,
+    username: String,
+    role: String,
+    disabled_at: Option<i64>,
+    created_at: i64,
+}
+
+impl UserDto {
+    fn from_user(user: &User) -> Self {
+        Self {
+            id: user.id.clone(),
+            username: user.username.clone(),
+            role: user.role.as_str().to_string(),
+            disabled_at: user.disabled_at,
+            created_at: user.created_at,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct SessionDto {
+    id: String,
+    user_id: String,
+    created_at: i64,
+    last_seen_at: Option<i64>,
+    expires_at: i64,
+    revoked_at: Option<i64>,
+}
+
+impl SessionDto {
+    fn from_session(session: &Session) -> Self {
+        Self {
+            id: session.id.clone(),
+            user_id: session.user_id.clone(),
+            created_at: session.created_at,
+            last_seen_at: session.last_seen_at,
+            expires_at: session.expires_at,
+            revoked_at: session.revoked_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminCreateUserBody {
+    request_id: String,
+    username: String,
+    role: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminRoleBody {
+    request_id: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminRequestOnlyBody {
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminCreateTokenBody {
+    request_id: String,
+    label: String,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+enum AdminOutcome {
+    Applied { body: String },
+    Replayed { body: String },
+    Conflict(ConflictCode),
+}
+
+fn finish_admin_result(result: Result<AdminOutcome, AuthError>) -> ApiResponse {
+    match result {
+        Ok(AdminOutcome::Applied { body }) => ApiResponse::json(200, body),
+        Ok(AdminOutcome::Replayed { body }) => ApiResponse::json(200, body),
+        Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch)) => request_mismatch(),
+        Ok(AdminOutcome::Conflict(_)) => error_response(409, "invalid_transition", "conflict"),
+        Err(error) => map_auth_error(error),
+    }
+}
+
+fn parse_admin_role(text: &str) -> Result<UserRole, ApiResponse> {
+    match text {
+        "viewer" => Ok(UserRole::Viewer),
+        "operator" => Ok(UserRole::Operator),
+        "admin" => Ok(UserRole::Admin),
+        _ => Err(validation_error("role must be viewer, operator or admin")),
+    }
+}
+
+fn canonical_admin(
+    method: &'static str,
+    path: String,
+    fields: &[(&str, String)],
+) -> Result<String, ApiResponse> {
+    let mut object = serde_json::Map::new();
+    object.insert("method".to_string(), Value::String(method.to_string()));
+    object.insert("path".to_string(), Value::String(path));
+    for (key, value) in fields {
+        object.insert((*key).to_string(), Value::String(value.clone()));
+    }
+    serde_json::to_string(&Value::Object(object)).map_err(|_| map_auth_error(AuthError::Crypto))
+}
+
+fn admin_authenticate(
+    state: &AppState,
+    request: &WireRequest,
+    now: i64,
+) -> Result<Principal, ApiResponse> {
+    verify_admin_headers(&state.store, &state.auth, &request.headers, state.port, now)
+        .map_err(map_auth_error)
+}
+
+fn admin_context() -> (RequestContext<'static>, [&'static str; 0]) {
+    (
+        RequestContext {
+            host: None,
+            csrf_values: &[],
+        },
+        [],
+    )
+}
+
+fn admin_path_id(path: &str, prefix: &str, suffix: &str) -> Option<String> {
+    let rest = path.strip_prefix(prefix)?;
+    let id = rest.strip_suffix(suffix)?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    percent_decode(id, false)
+}
+
+fn admin_list_user_filter(request: &WireRequest) -> Result<Option<String>, ApiResponse> {
+    let Some(pairs) = parse_query(request.query.as_deref()) else {
+        return Err(validation_error("invalid query string"));
+    };
+    let mut user_id: Option<String> = None;
+    for (key, value) in pairs {
+        if key != "user_id" {
+            return Err(validation_error("unknown query parameter"));
+        }
+        if value.is_empty() || user_id.is_some() {
+            return Err(validation_error("invalid user_id query parameter"));
+        }
+        user_id = Some(value);
+    }
+    Ok(user_id)
+}
+
+fn admin_all_users(txn: &patrol_store::WriteTxn<'_>) -> Result<Vec<User>, StoreError> {
+    let mut users = txn.users_by_disabled(false)?;
+    users.extend(txn.users_by_disabled(true)?);
+    users.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(users)
+}
+
+fn handle_admin_sync(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/api/admin/users") => handle_admin_users_list(state, request, now),
+        ("POST", "/api/admin/users") => handle_admin_user_create(state, request, now),
+        ("GET", "/api/admin/sessions") => handle_admin_sessions_list(state, request, now),
+        ("GET", "/api/admin/tokens") => handle_admin_tokens_list(state, request, now),
+        ("POST", path) if admin_path_id(path, "/api/admin/users/", "/role").is_some() => {
+            handle_admin_user_role(state, request, now)
+        }
+        ("POST", path) if admin_path_id(path, "/api/admin/users/", "/disable").is_some() => {
+            handle_admin_user_disable(state, request, now)
+        }
+        ("POST", path)
+            if admin_path_id(path, "/api/admin/users/", "/sessions/revoke").is_some() =>
+        {
+            handle_admin_user_revoke_sessions(state, request, now)
+        }
+        ("POST", path) if admin_path_id(path, "/api/admin/users/", "/tokens/revoke").is_some() => {
+            handle_admin_user_revoke_tokens(state, request, now)
+        }
+        ("POST", path) if admin_path_id(path, "/api/admin/users/", "/tokens").is_some() => {
+            handle_admin_token_create(state, request, now)
+        }
+        ("POST", path) if admin_path_id(path, "/api/admin/sessions/", "/revoke").is_some() => {
+            handle_admin_session_revoke(state, request, now)
+        }
+        ("POST", path) if admin_path_id(path, "/api/admin/tokens/", "/revoke").is_some() => {
+            handle_admin_token_revoke(state, request, now)
+        }
+        _ => {
+            let known = matches!(
+                request.path.as_str(),
+                "/api/admin/users" | "/api/admin/sessions" | "/api/admin/tokens"
+            ) || admin_path_id(&request.path, "/api/admin/users/", "/role").is_some()
+                || admin_path_id(&request.path, "/api/admin/users/", "/disable").is_some()
+                || admin_path_id(&request.path, "/api/admin/users/", "/sessions/revoke").is_some()
+                || admin_path_id(&request.path, "/api/admin/users/", "/tokens/revoke").is_some()
+                || admin_path_id(&request.path, "/api/admin/users/", "/tokens").is_some()
+                || admin_path_id(&request.path, "/api/admin/sessions/", "/revoke").is_some()
+                || admin_path_id(&request.path, "/api/admin/tokens/", "/revoke").is_some();
+            if known {
+                error_response(405, "method_not_allowed", "method not allowed")
+            } else {
+                error_response(404, "not_found", "not found")
+            }
+        }
+    }
+}
+
+fn handle_admin_users_list(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminUsers,
+        context,
+        repo: "",
+        audit_action: "admin.users.list",
+        target_type: "user",
+        target_id: None,
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, _audit| admin_all_users(txn),
+    );
+    match result {
+        Ok(users) => {
+            let list: Vec<UserDto> = users.iter().map(UserDto::from_user).collect();
+            json_value(200, serde_json::json!({"users": list}))
+        }
+        Err(error) => map_auth_error(error),
+    }
+}
+
+fn handle_admin_user_create(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let body: AdminCreateUserBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() {
+        return validation_error("request_id must not be empty");
+    }
+    if body.username.trim().is_empty() || body.username.trim() != body.username {
+        return validation_error("username must be non-empty without surrounding whitespace");
+    }
+    let role = match parse_admin_role(&body.role) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    let password_hash = match patrol_auth::hash_password(&body.password) {
+        Ok(hash) => hash,
+        Err(error) => return map_auth_error(error),
+    };
+    let user_id = match new_api_id("u") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let request_row_id = match new_api_id("req") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    // Never store the raw password in the idempotency row: canonical intent carries a
+    // domain-separated digest solely to detect same-request_id/different-password mismatches.
+    let password_digest = patrol_store::sha256_hex(
+        format!("patrol-admin-create-user-v1\0{}", body.password).as_bytes(),
+    );
+    let canonical = match canonical_admin(
+        "POST",
+        "/api/admin/users".to_string(),
+        &[
+            ("request_id", body.request_id.clone()),
+            ("username", body.username.clone()),
+            ("role", body.role.clone()),
+            ("password_sha256", password_digest),
+        ],
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    let request_id = body.request_id.clone();
+    let username = body.username.clone();
+    let action_name = "admin.user.create";
+    let target_id = user_id.clone();
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminUsers,
+        context,
+        repo: "",
+        audit_action: action_name,
+        target_type: "user",
+        target_id: Some(&target_id),
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, audit| {
+            match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
+                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
+                }
+                GateState::Fresh => {}
+            }
+            let user = txn.create_user(
+                audit,
+                NewUser {
+                    id: user_id.clone(),
+                    username: username.clone(),
+                    password_hash,
+                    role,
+                    disabled_at: None,
+                },
+            )?;
+            let body = serde_json::json!({"user": UserDto::from_user(&user)}).to_string();
+            txn.insert_request_result(
+                RequestInput {
+                    id: request_row_id,
+                    request_id: request_id.clone(),
+                    card_id: None,
+                    action: action_name.to_string(),
+                    expected_version: None,
+                    payload: canonical.clone(),
+                },
+                &body,
+            )?;
+            Ok(AdminOutcome::Applied { body })
+        },
+    );
+    finish_admin_result(result)
+}
+
+fn handle_admin_user_role(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/role") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let body: AdminRoleBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() {
+        return validation_error("request_id must not be empty");
+    }
+    let role = match parse_admin_role(&body.role) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    let request_row_id = match new_api_id("req") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let canonical = match canonical_admin(
+        "POST",
+        format!("/api/admin/users/{user_id}/role"),
+        &[
+            ("request_id", body.request_id.clone()),
+            ("role", body.role.clone()),
+        ],
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    let request_id = body.request_id.clone();
+    let action_name = "admin.user.role";
+    let target_id = user_id.clone();
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminUsers,
+        context,
+        repo: "",
+        audit_action: action_name,
+        target_type: "user",
+        target_id: Some(&target_id),
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, audit| {
+            match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
+                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
+                }
+                GateState::Fresh => {}
+            }
+            let user = txn.set_user_role(audit, &user_id, role)?;
+            let body = serde_json::json!({"user": UserDto::from_user(&user)}).to_string();
+            txn.insert_request_result(
+                RequestInput {
+                    id: request_row_id,
+                    request_id: request_id.clone(),
+                    card_id: None,
+                    action: action_name.to_string(),
+                    expected_version: None,
+                    payload: canonical.clone(),
+                },
+                &body,
+            )?;
+            Ok(AdminOutcome::Applied { body })
+        },
+    );
+    finish_admin_result(result)
+}
+
+fn admin_request_only_body(request: &WireRequest) -> Result<AdminRequestOnlyBody, ApiResponse> {
+    let body: AdminRequestOnlyBody = parse_json(&request.body)?;
+    if body.request_id.is_empty() {
+        return Err(validation_error("request_id must not be empty"));
+    }
+    Ok(body)
+}
+
+fn handle_admin_user_disable(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/disable") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let body = match admin_request_only_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let request_row_id = match new_api_id("req") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let canonical = match canonical_admin(
+        "POST",
+        format!("/api/admin/users/{user_id}/disable"),
+        &[("request_id", body.request_id.clone())],
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    let request_id = body.request_id.clone();
+    let action_name = "admin.user.disable";
+    let target_id = user_id.clone();
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminUsers,
+        context,
+        repo: "",
+        audit_action: action_name,
+        target_type: "user",
+        target_id: Some(&target_id),
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, audit| {
+            match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
+                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
+                }
+                GateState::Fresh => {}
+            }
+            let user = txn.disable_user(audit, &user_id)?;
+            let body = serde_json::json!({"user": UserDto::from_user(&user)}).to_string();
+            txn.insert_request_result(
+                RequestInput {
+                    id: request_row_id,
+                    request_id: request_id.clone(),
+                    card_id: None,
+                    action: action_name.to_string(),
+                    expected_version: None,
+                    payload: canonical.clone(),
+                },
+                &body,
+            )?;
+            Ok(AdminOutcome::Applied { body })
+        },
+    );
+    finish_admin_result(result)
+}
+
+fn handle_admin_user_revoke_sessions(
+    state: &AppState,
+    request: &WireRequest,
+    now: i64,
+) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/sessions/revoke")
+    else {
+        return error_response(404, "not_found", "not found");
+    };
+    let body = match admin_request_only_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let request_row_id = match new_api_id("req") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let canonical = match canonical_admin(
+        "POST",
+        format!("/api/admin/users/{user_id}/sessions/revoke"),
+        &[("request_id", body.request_id.clone())],
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    let request_id = body.request_id.clone();
+    let action_name = "admin.user.revoke_sessions";
+    let target_id = user_id.clone();
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminSessions,
+        context,
+        repo: "",
+        audit_action: action_name,
+        target_type: "user",
+        target_id: Some(&target_id),
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, audit| {
+            match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
+                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
+                }
+                GateState::Fresh => {}
+            }
+            let revoked = txn.revoke_all_user_sessions(audit, &user_id)?;
+            let body =
+                serde_json::json!({"user_id": user_id.clone(), "revoked": revoked}).to_string();
+            txn.insert_request_result(
+                RequestInput {
+                    id: request_row_id,
+                    request_id: request_id.clone(),
+                    card_id: None,
+                    action: action_name.to_string(),
+                    expected_version: None,
+                    payload: canonical.clone(),
+                },
+                &body,
+            )?;
+            Ok(AdminOutcome::Applied { body })
+        },
+    );
+    finish_admin_result(result)
+}
+
+fn handle_admin_user_revoke_tokens(
+    state: &AppState,
+    request: &WireRequest,
+    now: i64,
+) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/tokens/revoke") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let body = match admin_request_only_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let request_row_id = match new_api_id("req") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let canonical = match canonical_admin(
+        "POST",
+        format!("/api/admin/users/{user_id}/tokens/revoke"),
+        &[("request_id", body.request_id.clone())],
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    let request_id = body.request_id.clone();
+    let action_name = "admin.user.revoke_tokens";
+    let target_id = user_id.clone();
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminTokens,
+        context,
+        repo: "",
+        audit_action: action_name,
+        target_type: "user",
+        target_id: Some(&target_id),
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, audit| {
+            match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
+                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
+                }
+                GateState::Fresh => {}
+            }
+            let revoked = txn.revoke_all_user_tokens(audit, &user_id)?;
+            let body =
+                serde_json::json!({"user_id": user_id.clone(), "revoked": revoked}).to_string();
+            txn.insert_request_result(
+                RequestInput {
+                    id: request_row_id,
+                    request_id: request_id.clone(),
+                    card_id: None,
+                    action: action_name.to_string(),
+                    expected_version: None,
+                    payload: canonical.clone(),
+                },
+                &body,
+            )?;
+            Ok(AdminOutcome::Applied { body })
+        },
+    );
+    finish_admin_result(result)
+}
+
+fn handle_admin_token_create(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/tokens") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let body: AdminCreateTokenBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() {
+        return validation_error("request_id must not be empty");
+    }
+    if body.label.trim().is_empty() {
+        return validation_error("label must not be empty");
+    }
+    let max_expiry = match now.checked_add(patrol_auth::PAT_MAX_TTL_MS) {
+        Some(deadline) => deadline,
+        None => return validation_error("timestamp overflow"),
+    };
+    let expiry = match body.expires_at {
+        Some(expires_at) => {
+            if expires_at <= now {
+                return validation_error("expires_at must be in the future");
+            }
+            if expires_at > max_expiry {
+                return validation_error("expires_at exceeds maximum PAT lifetime");
+            }
+            expires_at
+        }
+        None => max_expiry,
+    };
+    let raw_token = match patrol_auth::generate_pat_token() {
+        Ok(token) => token,
+        Err(error) => return map_auth_error(error),
+    };
+    let token_hash = patrol_auth::hash_token(raw_token.expose());
+    let token_id = match new_api_id("tok") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let request_row_id = match new_api_id("req") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let canonical = match canonical_admin(
+        "POST",
+        format!("/api/admin/users/{user_id}/tokens"),
+        &[
+            ("request_id", body.request_id.clone()),
+            ("label", body.label.clone()),
+            (
+                "expires_at",
+                body.expires_at
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "default".to_string()),
+            ),
+        ],
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    let request_id = body.request_id.clone();
+    let label = body.label.clone();
+    let action_name = "admin.token.create";
+    let target_id = token_id.clone();
+    let first_body = serde_json::json!({
+        "user_id": user_id,
+        "token_id": token_id,
+        "label": label,
+        "expires_at": expiry,
+        "token_type": "Bearer",
+        "token": raw_token.expose(),
+    })
+    .to_string();
+    let stored_body = serde_json::json!({
+        "user_id": user_id,
+        "token_id": token_id,
+        "label": label,
+        "expires_at": expiry,
+        "token_type": "Bearer",
+        "token": Value::Null,
+    })
+    .to_string();
+    drop(raw_token);
+    let user_id_owned = user_id.clone();
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminTokens,
+        context,
+        repo: "",
+        audit_action: action_name,
+        target_type: "token",
+        target_id: Some(&target_id),
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, audit| {
+            match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
+                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
+                }
+                GateState::Fresh => {}
+            }
+            let _token = txn.create_token(
+                audit,
+                NewToken {
+                    id: token_id.clone(),
+                    token_hash,
+                    user_id: user_id_owned.clone(),
+                    label: label.clone(),
+                    expires_at: Some(expiry),
+                },
+            )?;
+            txn.insert_request_result(
+                RequestInput {
+                    id: request_row_id,
+                    request_id: request_id.clone(),
+                    card_id: None,
+                    action: action_name.to_string(),
+                    expected_version: None,
+                    payload: canonical.clone(),
+                },
+                &stored_body,
+            )?;
+            Ok(AdminOutcome::Applied { body: first_body })
+        },
+    );
+    finish_admin_result(result)
+}
+
+fn handle_admin_sessions_list(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let filter = match admin_list_user_filter(request) {
+        Ok(filter) => filter,
+        Err(response) => return response,
+    };
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminSessions,
+        context,
+        repo: "",
+        audit_action: "admin.sessions.list",
+        target_type: "session",
+        target_id: None,
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let users = admin_all_users(txn)?;
+            let mut sessions: Vec<Session> = Vec::new();
+            for user in users {
+                if filter.as_deref().is_some_and(|wanted| wanted != user.id) {
+                    continue;
+                }
+                sessions.extend(txn.sessions_for_user(&user.id)?);
+            }
+            sessions.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(sessions)
+        },
+    );
+    match result {
+        Ok(sessions) => {
+            let list: Vec<SessionDto> = sessions.iter().map(SessionDto::from_session).collect();
+            json_value(200, serde_json::json!({"sessions": list}))
+        }
+        Err(error) => map_auth_error(error),
+    }
+}
+
+fn handle_admin_tokens_list(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let filter = match admin_list_user_filter(request) {
+        Ok(filter) => filter,
+        Err(response) => return response,
+    };
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminTokens,
+        context,
+        repo: "",
+        audit_action: "admin.tokens.list",
+        target_type: "token",
+        target_id: None,
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let users = admin_all_users(txn)?;
+            let mut tokens: Vec<StoreToken> = Vec::new();
+            for user in users {
+                if filter.as_deref().is_some_and(|wanted| wanted != user.id) {
+                    continue;
+                }
+                tokens.extend(txn.tokens_for_user(&user.id)?);
+            }
+            tokens.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(tokens)
+        },
+    );
+    match result {
+        Ok(tokens) => {
+            let list: Vec<Value> = tokens.iter().map(token_dto).collect();
+            json_value(200, serde_json::json!({"tokens": list}))
+        }
+        Err(error) => map_auth_error(error),
+    }
+}
+
+fn handle_admin_session_revoke(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let Some(session_id) = admin_path_id(&request.path, "/api/admin/sessions/", "/revoke") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let body = match admin_request_only_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let request_row_id = match new_api_id("req") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let canonical = match canonical_admin(
+        "POST",
+        format!("/api/admin/sessions/{session_id}/revoke"),
+        &[("request_id", body.request_id.clone())],
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    let request_id = body.request_id.clone();
+    let action_name = "admin.session.revoke";
+    let target_id = session_id.clone();
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminSessions,
+        context,
+        repo: "",
+        audit_action: action_name,
+        target_type: "session",
+        target_id: Some(&target_id),
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, audit| {
+            match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
+                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
+                }
+                GateState::Fresh => {}
+            }
+            let session = txn.revoke_session(audit, &session_id)?;
+            let body =
+                serde_json::json!({"session": SessionDto::from_session(&session)}).to_string();
+            txn.insert_request_result(
+                RequestInput {
+                    id: request_row_id,
+                    request_id: request_id.clone(),
+                    card_id: None,
+                    action: action_name.to_string(),
+                    expected_version: None,
+                    payload: canonical.clone(),
+                },
+                &body,
+            )?;
+            Ok(AdminOutcome::Applied { body })
+        },
+    );
+    finish_admin_result(result)
+}
+
+fn handle_admin_token_revoke(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let principal = match admin_authenticate(state, request, now) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let Some(token_id) = admin_path_id(&request.path, "/api/admin/tokens/", "/revoke") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let body = match admin_request_only_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let request_row_id = match new_api_id("req") {
+        Ok(id) => id,
+        Err(error) => return map_auth_error(AuthError::Store(error)),
+    };
+    let canonical = match canonical_admin(
+        "POST",
+        format!("/api/admin/tokens/{token_id}/revoke"),
+        &[("request_id", body.request_id.clone())],
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
+    let request_id = body.request_id.clone();
+    let action_name = "admin.token.revoke";
+    let target_id = token_id.clone();
+    let (context, _) = admin_context();
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminTokens,
+        context,
+        repo: "",
+        audit_action: action_name,
+        target_type: "token",
+        target_id: Some(&target_id),
+        result: "ok",
+        reason: None,
+    };
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, audit| {
+            match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
+                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
+                }
+                GateState::Fresh => {}
+            }
+            let token = txn.revoke_token(audit, &token_id)?;
+            let body = serde_json::json!({"token": token_dto(&token)}).to_string();
+            txn.insert_request_result(
+                RequestInput {
+                    id: request_row_id,
+                    request_id: request_id.clone(),
+                    card_id: None,
+                    action: action_name.to_string(),
+                    expected_version: None,
+                    payload: canonical.clone(),
+                },
+                &body,
+            )?;
+            Ok(AdminOutcome::Applied { body })
+        },
+    );
+    finish_admin_result(result)
+}
+
 // ---------------- cards API ----------------
 
 #[derive(Deserialize)]
@@ -1151,7 +2207,12 @@ fn handle_add_card(state: &AppState, request: &WireRequest, now: i64) -> ApiResp
         move |txn, audit| txn.record_card_add(audit, input, &result_json_moved, new_card),
     );
     match outcome {
-        Ok(AddCardOutcome::Created { .. }) => ApiResponse::json(200, result_json),
+        Ok(AddCardOutcome::Created { card, .. }) => {
+            state
+                .events
+                .publish(CardEvent::new(card.id.clone(), card.version));
+            ApiResponse::json(200, result_json)
+        }
         Ok(AddCardOutcome::Replayed(request)) => match request.result {
             Some(result) => ApiResponse::json(200, result),
             None => error_response(500, "internal", "internal error"),
@@ -1586,6 +2647,10 @@ fn handle_stop_card(state: &AppState, request: &WireRequest, now: i64) -> ApiRes
             Ok(CommandResult::Applied {
                 body,
                 checkpoint: EngineCheckpoint::AfterStopCommit,
+                event: Some(CardEvent::new(
+                    updated_card.id.clone(),
+                    updated_card.version,
+                )),
             })
         },
     );
@@ -1838,6 +2903,10 @@ fn handle_approve_card(state: &AppState, request: &WireRequest, now: i64) -> Api
             Ok(CommandResult::Applied {
                 body,
                 checkpoint: EngineCheckpoint::AfterApproveCommit,
+                event: Some(CardEvent::new(
+                    updated_card.id.clone(),
+                    updated_card.version,
+                )),
             })
         },
     );
@@ -1879,6 +2948,7 @@ enum CommandResult {
     Applied {
         body: String,
         checkpoint: EngineCheckpoint,
+        event: Option<CardEvent>,
     },
     Replayed {
         body: String,
@@ -2006,7 +3076,14 @@ fn finish_command_result(
     result: Result<CommandResult, AuthError>,
 ) -> ApiResponse {
     match result {
-        Ok(CommandResult::Applied { body, checkpoint }) => {
+        Ok(CommandResult::Applied {
+            body,
+            checkpoint,
+            event,
+        }) => {
+            if let Some(event) = event {
+                state.events.publish(event);
+            }
             if state.engine.hooks().checkpoint(checkpoint) == HookAction::Abort {
                 return error_response(500, "internal", "internal error");
             }
@@ -2315,6 +3392,10 @@ fn handle_launch_card(
                     LaunchKind::Start => EngineCheckpoint::AfterStartCommit,
                     LaunchKind::Retry => EngineCheckpoint::AfterRetryCommit,
                 },
+                event: Some(CardEvent::new(
+                    updated_card.id.clone(),
+                    updated_card.version,
+                )),
             })
         },
     );
@@ -2354,6 +3435,7 @@ mod tests {
             ("811212085039910.2", true),
             ("2.9802322387695312e-08", true),
             ("2.98023223876953125e-08", true),
+            ("7.120236347223045e-307", true),
             ("9007199254740993.0", false),
             ("0.1234567890123456789", false),
             ("1.10", true),
@@ -2367,6 +3449,21 @@ mod tests {
             let value: f64 = token.parse().unwrap();
             assert_eq!(decimal_token_is_exact(token, value), expected, "{token}");
         }
+        // More than 64 significant digits is rejected by the explicit cap (mutation guard).
+        let tiny = f64::from_bits(1);
+        let over_cap = format!("{:.70e}", tiny);
+        assert!(
+            canonical_decimal_parts(&over_cap).is_some_and(|parts| parts.1.len() > 64),
+            "expected >64 significant digits: {over_cap}"
+        );
+        assert!(
+            !decimal_token_is_exact(&over_cap, tiny),
+            "65+ significant digits must be rejected: {over_cap}"
+        );
+        assert!(
+            validate_json_numbers(format!("{{\"v\":{over_cap}}}").as_bytes()).is_err(),
+            "over-cap token must be rejected"
+        );
         // Deterministic pseudo-random finite f64 bit patterns formatted with 17 significant
         // digits must round-trip and be accepted; appending extra lossy precision is rejected.
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;

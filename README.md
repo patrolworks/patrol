@@ -15,8 +15,8 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 | `patrol-store` | `crates/patrol-store` | SQLite single-writer/WAL store, migrations, cards/requests/executions/outbox/approvals/audit and typed auth APIs |
 | `patrol-auth` | `crates/patrol-auth` | Authentication core: authorization policy, Argon2id passwords, sessions/CSRF, PAT, throttle and admin key proof |
 | `patrol-engine` | `crates/patrol-engine` | Pure deterministic fake engine: spec constants, attempt/dispatch-key derivation and accepted/failed plan digests (no SQLite, tokio, filesystem or clock) |
-| `patrol-server` | `crates/patrol-server` | Loopback HTTP/1.1 daemon lib/bin: auth wire, cards add/show/board/start/stop/retry/approve, fake engine worker/outbox/witness/recovery, limits/timeouts, graceful shutdown |
-| `patrol-cli` | `crates/patrol-cli` | `patrol` binary: offline bootstrap/init/recover/PAT/doctor and online login/add/show/board/start/stop/retry/approve over loopback HTTP |
+| `patrol-server` | `crates/patrol-server` | Loopback HTTP/1.1 daemon lib/bin: auth wire, cards add/show/board/start/stop/retry/approve, admin online API, minimal SSE events, fake engine worker/outbox/witness/recovery, limits/timeouts, graceful shutdown |
+| `patrol-cli` | `crates/patrol-cli` | `patrol` binary: offline bootstrap/init/recover/PAT/doctor and online login/add/show/board/start/stop/retry/approve/admin user/session/token over loopback HTTP |
 
 This foundation card intentionally implements no domain logic, database, auth, daemon HTTP API, SPA, or extension
 crates. Dependency and implementation growth belongs to later cards.
@@ -157,7 +157,7 @@ All offline commands (`bootstrap`, `recover`, `token`, `doctor`) refuse to run w
 feature (safe `geteuid` API; no direct `libc`/`unsafe` in workspace crates); `rpassword =7.5.5` is used
 only by `patrol-cli`.
 
-### Loopback daemon and online CLI (R1.6.1–R1.6.2)
+### Loopback daemon and online CLI (R1.6.1–R1.6.3)
 
 `patrol-server` is a loopback HTTP/1.1 daemon (`hyper` directly; no axum, no TLS, no CORS):
 
@@ -200,7 +200,59 @@ only by `patrol-cli`.
 - Admin wire: `X-Patrol-Admin-Key: <64 hex>` is decoded into zeroized bytes and verified in constant
   time together with a single admin Bearer PAT via `authenticate_admin_wire`/
   `authenticate_admin_cli`; `AdminProof` is created only by that verifier and never via Cookie,
-  Origin, header alone or non-Admin routes. Business admin routes belong to R1.6.3.
+  Origin, header alone or non-Admin routes. All `/api/admin/*` routes require exactly that CLI wire
+  (Host canonical + JSON Content-Type, no Origin/Cookie, one Authorization + one admin key header);
+  wrong/malformed/duplicate/mixed/non-admin credentials are 403 and audited aggregated as
+  `auth.admin_cli` without key/PAT material. `admin.key` rotates on each daemon start (old key fails;
+  user PATs/sessions remain). Every route goes through `AuthService::execute_operation` with
+  `Action::AdminUsers`/`AdminSessions`/`AdminTokens`, revalidating admin role + `AdminProof`
+  fingerprint inside the `WriteTxn`; denials are audited in a separate commit. All mutations take a
+  `request_id` and deterministic canonical intent (raw password is never stored in the request row:
+  only a domain-separated SHA-256 digest for mismatch detection; raw PAT is never stored or replayed),
+  replay the stored result 200 with no duplicate effect/audit, return 409 `request_mismatch` on
+  divergent intent, 400 validation for typed DTO/role/password/expiry errors and 403 for last-active-
+  admin protection; responses/audits/errors never contain admin.key, admin PAT, target password or
+  PAT hashes. Routes/DTOs (JSON, `deny_unknown_fields`):
+  - `GET /api/admin/users` -> `{"users":[{id,username,role,disabled_at,created_at}]}`;
+    `POST /api/admin/users` `{request_id,username,role,password}` -> `{"user":{...}}`;
+  - `POST /api/admin/users/{id}/role` `{request_id,role}` -> `{"user":{...}}`;
+    `POST /api/admin/users/{id}/disable` `{request_id}` -> `{"user":{...}}`;
+  - `POST /api/admin/users/{id}/sessions/revoke` `{request_id}` ->
+    `{"user_id":"...","revoked":N}`; `POST /api/admin/users/{id}/tokens/revoke` `{request_id}` ->
+    `{"user_id":"...","revoked":N}`;
+  - `POST /api/admin/users/{id}/tokens` `{request_id,label,expires_at?}` -> first response includes
+    `{user_id,token_id,label,expires_at,token_type:"Bearer",token:"<raw PAT once>"}`; replay returns
+    the same metadata with `"token":null` (raw PAT never persisted/repeated);
+  - `GET /api/admin/sessions?user_id=...` -> `{"sessions":[{id,user_id,created_at,last_seen_at,
+    expires_at,revoked_at}]}`; `POST /api/admin/sessions/{id}/revoke` `{request_id}` ->
+    `{"session":{...}}`;
+  - `GET /api/admin/tokens?user_id=...` -> `{"tokens":[{id,user_id,label,created_at,expires_at,
+    revoked_at,last_used_at}]}`; `POST /api/admin/tokens/{id}/revoke` `{request_id}` ->
+    `{"token":{...}}`.
+    Optional `user_id` query must be non-empty (unknown/duplicate query params 400); known admin paths
+    with wrong methods return 405, unknown admin paths 404. Role changes/disable revoke target
+    sessions/tokens (store behavior); last-active-admin demote/disable is 403.
+- SSE minimal (`R1.6.3`, `GET /api/events`): web session cookie `patrol_session_<port>` + canonical
+  Host only; Origin absent accepted, present must match exact `http://<host>` (divergent/`null`/
+  duplicate 403); Authorization/Admin-Key/mixed Cookie+Bearer rejected 403 (missing cookie 401).
+  No cursor/replay/`Last-Event-ID` (ignored; no initial data events, only live events). Response is
+  `text/event-stream` + `no-store`/`nosniff` with a `: connected` comment. Each `data:` JSON event is
+  exactly `{card_id, version}` published by the in-process `EventHub` after committed card changes
+  (add v0, start/retry/stop/approve, worker accepted/failed settlement, periodic-recovery settlement);
+  replays publish nothing. Revalidation runs periodically (`SSE_REVALIDATION_INTERVAL` = 200 ms) and
+  before forwarding an event via read-only `AuthService::revalidate_sse_session` (active non-revoked,
+  unexpired/non-idle, same user/role, active user) WITHOUT `authenticate_session`/`touch_session`
+  (never changes `last_seen_at`/idle timeout); logout, session revocation, role change, disable,
+  expiry and shutdown close the stream promptly. Concurrency is capped by exported
+  `MAX_CONCURRENT_SSE_CONNECTIONS = 8` (excess `GET /api/events` returns 503 `unavailable` +
+  `Retry-After: 1` before auth/store work; closing a stream releases its slot); each stream has a
+  bounded outbound queue (`SSE_CHANNEL_CAPACITY = 16`) and `try_send`, so a slow client is closed
+  without blocking API/store/writer, and body drop signals the stream task. SSE streams are exempt
+  from the ordinary 30 s HTTP connection deadline; shutdown closes them through the watch channel.
+- Supervisor shutdown contract: `RunningServer::shutdown` signals shutdown, stops the worker, waits
+  for accept-loop/connection drain with an internal 30 s timeout then aborts the loop, and then awaits
+  the worker join via `spawn_blocking` with no internal timeout (worker polls stop every <=50 ms and
+  should exit; a supervisor must apply its own outer timeout/kill if an external test hook blocks it).
 - Card add idempotency: typed DTO (`deny_unknown_fields`, no `expected_version`/`card_id`,
   `actor_id` ignored from body and taken from the authenticated Principal) serialized in fixed order
   plus route/target/payload; replay of the same `(actor, request_id)` returns the stored result and
@@ -228,9 +280,22 @@ only by `patrol-cli`.
   digits (`format!("{:.*e}", n-1, value)`) are rejected before parsing with checked exponent
   arithmetic (HTTP 400 validation; CLI payload error; no panic/wrap). This accepts exact short and
   tie forms such as `1.10`/`1.50`/`0.1`, `811212085039910.2` and `2.9802322387695312e-08`, while
-  rejecting real precision loss such as `9007199254740993.0` and `0.1234567890123456789`; JSON
-  objects (including the old private-number sentinel shape) remain supported. `online.rs` has no
+  or the shortest `f64::to_string()` form (covering rare exact power-of-two shortest forms such as
+  `7.120236347223045e-307`) while rejecting real precision loss such as `9007199254740993.0` and
+  `0.1234567890123456789`; significant digits above 64 are rejected by an explicit cap (tested);
+  JSON objects (including the old private-number sentinel shape) remain supported. `online.rs` has no
   storage/SQLite dependency.
+  Admin online CLI uses the same binary/online module (no `patrol_store` import, never `--state-dir`):
+  `patrol admin user create --url --token-file --admin-key-file --username --role [--request-id]`
+  (password prompted twice on TTY, no echo), `admin user list`, `admin user role --user-id --role`,
+  `admin user disable --user-id`, `admin user revoke-sessions --user-id`,
+  `admin user revoke-tokens --user-id`, `admin session list [--user-id]`,
+  `admin session revoke --session-id`, `admin token create --user-id --label [--expires-at]`
+  (prints JSON with the raw new PAT once), `admin token list [--user-id]`,
+  `admin token revoke --token-id`; `--request-id` is preserved across the single transport retry and
+  included in errors. `--admin-key-file` must be a 0600 32-byte regular single-owner file read from
+  disk (never argv/env/log); admin key header/PAT header/body buffers are zeroized after use; errors
+  never print keys/PATs/passwords; `token create` replay omits the raw PAT (`"token":null`).
   `--url` accepts only literal `http://127.0.0.1:<port>` or `http://[::1]:<port>` (no localhost, DNS,
   non-loopback, userinfo, path/query/fragment or invalid port); `ureq =3.6.0` is built with
   `default-features = false` and disables environment proxies and redirects in code (tested with
@@ -284,7 +349,9 @@ only by `patrol-cli`.
   - Witness: `state_dir/fake-effects/` is 0700, reserved for `--token-file` paths and validated by
     `patrol doctor` like `backups` (directory no-symlink/0700, child files 0600, no hardlinks;
     a crash-recoverable temp+final `nlink=2` pair is reported as an interrupted publication and
-    instructs to start `patrol-server` once for boot recovery, while other hardlinks fail).
+    instructs to start `patrol-server` once for boot recovery, while other hardlinks fail —
+    including `nlink=2` pairs without `.tmp-*`, `.tmp-*` pairs whose sibling is not a valid 64-hex
+    final name, and symlinks inside `fake-effects`, all tested).
     Publication creates a unique `.tmp-*` with `create_new` 0600, writes the complete versioned JSON
     record (`magic`, `version`, `dispatch_key`, `execution_id`, `result`, `result_sha256`, `checksum`),
     fsyncs, `hard_link`s it to final `fake-effects/<sha256(dispatch_key)>` (create-only), fsyncs the
@@ -332,8 +399,8 @@ only by `patrol-cli`.
     real child-process SIGKILL tests with READY pipe at mid-write, before-link, after-link valid
     and after-link corrupted-final windows; production `ServerConfig::new` uses `NoopHooks` and the
     production binary has no environment failpoints.
-  - Known boundaries: admin business routes/online admin CLI/SSE are R1.6.3; explicit `uncertain`
-    resolution, full Spec engine and external outbox are R2.1; ACL/OIDC/2FA/TLS/Unix socket/PTY,
+  - Known boundaries: admin business routes/online admin CLI/SSE are delivered above in R1.6.3;
+    explicit `uncertain` resolution, full Spec engine and external outbox are R2.1; ACL/OIDC/2FA/TLS/Unix socket/PTY,
     paid model calls, and frozen `0001`/kernel/contracts/conformance/proof/.github changes are out of
     scope. Nit #32 fixes remain included (`validate_host` returns `ValidatedHost`; `doctor` reports a
     missing `patrol.lock` without creating it; `token list` visibly escapes `|` plus bidi controls;
