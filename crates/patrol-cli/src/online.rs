@@ -1,0 +1,529 @@
+//! Online `patrol` commands: strict literal-loopback HTTP client, CLI login/PAT publication and
+//! add/show/board. This module intentionally has no storage/SQLite dependency and never accepts a
+//! state directory; it only talks HTTP to an explicit `--url` using `--token-file` credentials.
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::{CliContext, CliError};
+
+/// Maximum response body accepted from the loopback daemon (1 MiB).
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Parsed strict loopback target: only `http://127.0.0.1:<port>` or `http://[::1]:<port>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineTarget {
+    pub base_url: String,
+    pub host: String,
+    pub port: u16,
+    pub ipv6: bool,
+}
+
+impl OnlineTarget {
+    pub fn host_name(&self) -> &str {
+        if self.ipv6 {
+            "[::1]"
+        } else {
+            "127.0.0.1"
+        }
+    }
+}
+
+fn invalid_url() -> CliError {
+    CliError::Failed(
+        "invalid --url: expected literal loopback http://127.0.0.1:<port> or http://[::1]:<port>"
+            .to_string(),
+    )
+}
+
+fn parse_port(text: &str) -> Result<u16, CliError> {
+    if text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err(invalid_url());
+    }
+    let port: u16 = text.parse().map_err(|_| invalid_url())?;
+    if port == 0 {
+        return Err(invalid_url());
+    }
+    Ok(port)
+}
+
+/// Strictly parse the online `--url`: literal IPv4 `127.0.0.1` or IPv6 `[::1]`, explicit port,
+/// exact `http://` scheme, no path/query/fragment/userinfo/DNS/localhost/trailing slash.
+pub fn parse_loopback_url(text: &str) -> Result<OnlineTarget, CliError> {
+    if text
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b' ')
+        || !text.starts_with("http://")
+    {
+        return Err(invalid_url());
+    }
+    let rest = &text["http://".len()..];
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.contains('\\')
+    {
+        return Err(invalid_url());
+    }
+    if let Some(after_bracket) = rest.strip_prefix('[') {
+        let Some((host, port_text)) = after_bracket.split_once("]:") else {
+            return Err(invalid_url());
+        };
+        if host != "::1" || port_text.contains(':') {
+            return Err(invalid_url());
+        }
+        let port = parse_port(port_text)?;
+        Ok(OnlineTarget {
+            base_url: format!("http://[::1]:{port}"),
+            host: format!("[::1]:{port}"),
+            port,
+            ipv6: true,
+        })
+    } else {
+        let Some((host, port_text)) = rest.split_once(':') else {
+            return Err(invalid_url());
+        };
+        if host != "127.0.0.1" || port_text.contains(':') {
+            return Err(invalid_url());
+        }
+        let port = parse_port(port_text)?;
+        Ok(OnlineTarget {
+            base_url: format!("http://127.0.0.1:{port}"),
+            host: format!("127.0.0.1:{port}"),
+            port,
+            ipv6: false,
+        })
+    }
+}
+
+fn build_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+struct HttpResponse {
+    status: u16,
+    body: String,
+}
+
+fn send_request(
+    agent: &ureq::Agent,
+    method: &str,
+    target: &OnlineTarget,
+    path_query: &str,
+    headers: &[(&str, String)],
+    body: Option<&str>,
+) -> Result<HttpResponse, ()> {
+    let url = format!("{}{}", target.base_url, path_query);
+    let result = match method {
+        "GET" => {
+            let mut builder = agent.get(&url);
+            for (name, value) in headers {
+                builder = builder.header(*name, value);
+            }
+            builder.call()
+        }
+        "POST" => {
+            let mut builder = agent.post(&url);
+            for (name, value) in headers {
+                builder = builder.header(*name, value);
+            }
+            builder.send(body.unwrap_or(""))
+        }
+        _ => return Err(()),
+    };
+    let mut response = match result {
+        Ok(response) => response,
+        Err(_) => return Err(()),
+    };
+    let status = response.status().as_u16();
+    // Never follow redirects: any 3xx is a terminal HTTP error response.
+    let body = match response.body_mut().read_to_string() {
+        Ok(body) if body.len() <= MAX_RESPONSE_BYTES => body,
+        _ => String::new(),
+    };
+    // `http_status_as_error(false)` returns all status codes as Ok responses.
+    Ok(HttpResponse { status, body })
+}
+
+fn parse_error_code(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let code = value.get("error")?.get("code")?.as_str()?;
+    if code.is_empty() || code.len() > 64 || code.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    Some(code.to_string())
+}
+
+fn response_error(response: &HttpResponse) -> CliError {
+    let status = response.status;
+    let parsed: Option<Value> = serde_json::from_str(&response.body).ok();
+    let code = parse_error_code(&response.body).unwrap_or_else(|| "error".to_string());
+    if status == 409 {
+        if let Some(card) = parsed.as_ref().and_then(|value| value.get("card")) {
+            let id = card.get("id").and_then(Value::as_str).unwrap_or("?");
+            let version = card.get("version").and_then(Value::as_i64);
+            let state = card.get("state").and_then(Value::as_str).unwrap_or("?");
+            let stage = card.get("stage").and_then(Value::as_str).unwrap_or("none");
+            let version_text = version.map_or_else(|| "?".to_string(), |v| v.to_string());
+            return CliError::Failed(format!(
+                "conflict ({code}): card={id} version={version_text} state={state} stage={stage}"
+            ));
+        }
+        return CliError::Failed(format!("conflict ({code})"));
+    }
+    if (300..400).contains(&status) {
+        return CliError::Failed(format!(
+            "daemon rejected request with unexpected redirect (HTTP {status})"
+        ));
+    }
+    CliError::Failed(format!("daemon returned HTTP {status} ({code})"))
+}
+
+fn expect_success(result: Result<HttpResponse, ()>) -> Result<String, CliError> {
+    match result {
+        Err(()) => Err(CliError::Failed(
+            "daemon request failed (connection error)".to_string(),
+        )),
+        Ok(response) if (200..300).contains(&response.status) => Ok(response.body),
+        Ok(response) => Err(response_error(&response)),
+    }
+}
+
+fn zeroize_string(text: String) {
+    let mut bytes = text.into_bytes();
+    bytes.fill(0);
+    let _ = bytes;
+}
+
+fn bearer_headers(target: &OnlineTarget, raw_token: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("Host", target.host.clone()),
+        ("Content-Type", "application/json".to_string()),
+        ("Authorization", format!("Bearer {raw_token}")),
+    ]
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn require_non_empty(name: &str, value: &str) -> Result<(), CliError> {
+    if value.trim().is_empty() {
+        return Err(CliError::Failed(format!("{name} must not be empty")));
+    }
+    Ok(())
+}
+
+fn write_line(out: &mut dyn std::io::Write, line: &str) -> Result<(), CliError> {
+    writeln!(out, "{line}").map_err(|_| CliError::Failed("cannot write output".to_string()))
+}
+
+fn flush_out(out: &mut dyn std::io::Write) -> Result<(), CliError> {
+    out.flush()
+        .map_err(|_| CliError::Failed("cannot write output".to_string()))
+}
+
+/// Read and validate the future admin-key file (32 raw bytes, 0600 regular single-link owned by
+/// the current uid) and return the 64-hex header representation. The key is never printed.
+pub fn read_admin_key_file_hex(path: &Path, expected_uid: u32) -> Result<String, CliError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| CliError::Failed("admin key file unavailable".to_string()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CliError::Failed(
+            "admin key file must be a regular file".to_string(),
+        ));
+    }
+    if meta.nlink() != 1 {
+        return Err(CliError::Failed(
+            "admin key file must not be hard linked".to_string(),
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(CliError::Failed(
+            "admin key file owner mismatch".to_string(),
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(CliError::Failed(
+            "admin key file permissions must be 0600".to_string(),
+        ));
+    }
+    if meta.len() != 32 {
+        return Err(CliError::Failed(
+            "admin key file must contain 32 bytes".to_string(),
+        ));
+    }
+    let bytes =
+        fs::read(path).map_err(|_| CliError::Failed("admin key file unreadable".to_string()))?;
+    if bytes.len() != 32 {
+        return Err(CliError::Failed(
+            "admin key file must contain 32 bytes".to_string(),
+        ));
+    }
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
+fn compensate_revoke(agent: &ureq::Agent, target: &OnlineTarget, raw_token: &str) -> bool {
+    let headers = bearer_headers(target, raw_token);
+    matches!(
+        send_request(agent, "POST", target, "/api/auth/logout", &headers, Some("{}")),
+        Ok(response) if (200..300).contains(&response.status)
+    )
+}
+
+/// `patrol login`: prompt password from TTY (no echo, never argv/env/log/error), call
+/// `POST /api/auth/cli/login`, publish the 90-day PAT atomically with the R1.5.3 0600 helper and
+/// print it once. If local publication fails after issuance, revoke the newly issued PAT through
+/// authenticated `POST /api/auth/logout` using its Bearer token and never print the token.
+pub fn login(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    username: &str,
+    token_file: &Path,
+) -> Result<(), CliError> {
+    offline::ensure_not_root(ctx.euid)?;
+    require_non_empty("username", username)?;
+    offline::require_tty(ctx.tty)?;
+    offline::validate_online_token_destination(token_file)?;
+    let password = (ctx.prompt)("Password: ")?;
+    if password.is_empty() {
+        return Err(CliError::Failed("password must not be empty".to_string()));
+    }
+    let body = json!({"username": username, "password": password}).to_string();
+    zeroize_string(password);
+    let agent = build_agent();
+    let headers = vec![
+        ("Host", target.host.clone()),
+        ("Content-Type", "application/json".to_string()),
+        ("X-Patrol-Client", "cli".to_string()),
+    ];
+    let result = send_request(
+        &agent,
+        "POST",
+        target,
+        "/api/auth/cli/login",
+        &headers,
+        Some(&body),
+    );
+    zeroize_string(body);
+    let response_body = expect_success(result)?;
+    let parsed: Value = serde_json::from_str(&response_body)
+        .map_err(|_| CliError::Failed("daemon returned an invalid login response".to_string()))?;
+    let raw_token = parsed
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|token| patrol_auth::is_valid_pat(token))
+        .ok_or_else(|| CliError::Failed("daemon returned an invalid login response".to_string()))?
+        .to_string();
+    let token_id = parsed
+        .get("token_id")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_string();
+    let expires_at = parsed
+        .get("expires_at")
+        .and_then(Value::as_i64)
+        .map_or_else(|| "?".to_string(), |value| value.to_string());
+    let publish = (|| -> Result<(), CliError> {
+        let writer = offline::TokenFileWrite::prepare(None, token_file, &raw_token, ctx.euid)?;
+        writer.commit()
+    })();
+    if let Err(error) = publish {
+        let revoked = compensate_revoke(&agent, target, &raw_token);
+        zeroize_string(raw_token);
+        let message = match error {
+            CliError::Failed(message) => message,
+            CliError::Usage(message) => message,
+        };
+        let suffix = if revoked {
+            "issued token was revoked"
+        } else {
+            "issued token could not be revoked"
+        };
+        return Err(CliError::Failed(format!("{message}; {suffix}")));
+    }
+    write_line(ctx.out, &format!("token-id: {token_id}"))?;
+    write_line(ctx.out, &format!("expires-at: {expires_at}"))?;
+    write_line(ctx.out, &raw_token)?;
+    flush_out(ctx.out)?;
+    zeroize_string(raw_token);
+    Ok(())
+}
+
+fn send_bearer(
+    agent: &ureq::Agent,
+    method: &str,
+    target: &OnlineTarget,
+    path_query: &str,
+    raw_token: &str,
+    body: Option<&str>,
+    retry_transport_once: bool,
+) -> Result<String, CliError> {
+    let headers = bearer_headers(target, raw_token);
+    let mut attempt = 0;
+    loop {
+        let result = send_request(agent, method, target, path_query, &headers, body);
+        match result {
+            Err(()) if retry_transport_once && attempt == 0 => {
+                attempt += 1;
+                continue;
+            }
+            other => return expect_success(other),
+        }
+    }
+}
+
+/// `patrol add`: POST `/api/cards` with Bearer PAT. `request_id` is preserved across the single
+/// transport retry so a lost response replays the recorded result without duplicating the card.
+#[allow(clippy::too_many_arguments)]
+pub fn add(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    repo: &str,
+    key: &str,
+    title: &str,
+    kind: &str,
+    parent_id: Option<&str>,
+    payload: Option<&str>,
+    workflow: Option<&str>,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    offline::ensure_not_root(ctx.euid)?;
+    require_non_empty("repo", repo)?;
+    require_non_empty("key", key)?;
+    require_non_empty("title", title)?;
+    if kind != "wave" && kind != "card" {
+        return Err(CliError::Usage("--kind must be wave or card".to_string()));
+    }
+    let request_id = match request_id {
+        Some(value) => {
+            require_non_empty("request-id", value)?;
+            value.to_string()
+        }
+        None => format!(
+            "cli_{}",
+            patrol_auth::random_hex_bytes(16).map_err(map_auth_error)?
+        ),
+    };
+    let payload_value = match payload {
+        Some(raw) => serde_json::from_str::<Value>(raw)
+            .map_err(|_| CliError::Failed("--payload must be valid JSON".to_string()))?,
+        None => Value::Object(serde_json::Map::new()),
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert("request_id".to_string(), Value::String(request_id));
+    fields.insert("repo".to_string(), Value::String(repo.to_string()));
+    fields.insert("key".to_string(), Value::String(key.to_string()));
+    fields.insert("title".to_string(), Value::String(title.to_string()));
+    fields.insert("kind".to_string(), Value::String(kind.to_string()));
+    if let Some(parent_id) = parent_id {
+        fields.insert(
+            "parent_id".to_string(),
+            Value::String(parent_id.to_string()),
+        );
+    }
+    if payload.is_some() {
+        fields.insert("payload".to_string(), payload_value);
+    }
+    if let Some(workflow) = workflow {
+        fields.insert("workflow".to_string(), Value::String(workflow.to_string()));
+    }
+    let body = Value::Object(fields).to_string();
+    let raw_token = offline::read_pat_file(token_file, ctx.euid)?;
+    let agent = build_agent();
+    let result = send_bearer(
+        &agent,
+        "POST",
+        target,
+        "/api/cards",
+        &raw_token,
+        Some(&body),
+        true,
+    );
+    zeroize_string(raw_token);
+    let body = result?;
+    write_line(ctx.out, &body)?;
+    flush_out(ctx.out)
+}
+
+/// `patrol show --id <CARD_ID>`: GET `/api/cards/{id}` with Bearer PAT.
+pub fn show(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+) -> Result<(), CliError> {
+    offline::ensure_not_root(ctx.euid)?;
+    require_non_empty("card-id", card_id)?;
+    let raw_token = offline::read_pat_file(token_file, ctx.euid)?;
+    let agent = build_agent();
+    let path = format!("/api/cards/{}", percent_encode(card_id));
+    let result = send_bearer(&agent, "GET", target, &path, &raw_token, None, false);
+    zeroize_string(raw_token);
+    let body = result?;
+    write_line(ctx.out, &body)?;
+    flush_out(ctx.out)
+}
+
+/// `patrol board --repo <REPO> [--limit <N>]`: GET `/api/board` with Bearer PAT.
+pub fn board(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    repo: &str,
+    limit: Option<usize>,
+) -> Result<(), CliError> {
+    offline::ensure_not_root(ctx.euid)?;
+    require_non_empty("repo", repo)?;
+    let raw_token = offline::read_pat_file(token_file, ctx.euid)?;
+    let agent = build_agent();
+    let mut path = format!("/api/board?repo={}", percent_encode(repo));
+    if let Some(limit) = limit {
+        path.push_str(&format!("&limit={limit}"));
+    }
+    let result = send_bearer(&agent, "GET", target, &path, &raw_token, None, false);
+    zeroize_string(raw_token);
+    let body = result?;
+    write_line(ctx.out, &body)?;
+    flush_out(ctx.out)
+}
+
+fn map_auth_error(error: patrol_auth::AuthError) -> CliError {
+    match error {
+        patrol_auth::AuthError::Crypto => {
+            CliError::Failed("cryptographic operation failed".to_string())
+        }
+        _ => CliError::Failed("authentication operation failed".to_string()),
+    }
+}
+
+use crate::offline;

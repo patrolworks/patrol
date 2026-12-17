@@ -8,12 +8,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::map_sqlite;
 use crate::model::{
-    is_sha256_hex, ActorContext, Approval, ArtifactMeta, AuditRecord, Card, CardUpdate, Execution,
-    ExecutionUpdate, NewApproval, NewArtifact, NewCard, NewExecution, NewFirstAdmin, NewOutbox,
-    NewProblem, NewQuota, NewQuotaClosure, NewQuotaHold, NewReceipt, NewScore, NewSelection,
-    NewSession, NewToken, NewUser, OutboxEntry, OutboxResolution, OutboxStatus, Problem, Quota,
-    QuotaClosure, QuotaHold, Receipt, RequestInput, RequestOutcome, RequestRecord, Score,
-    Selection, Session, Token, User, UserRole,
+    is_sha256_hex, ActorContext, AddCardOutcome, Approval, ArtifactMeta, AuditRecord, Card,
+    CardUpdate, Execution, ExecutionUpdate, NewApproval, NewArtifact, NewCard, NewExecution,
+    NewFirstAdmin, NewOutbox, NewProblem, NewQuota, NewQuotaClosure, NewQuotaHold, NewReceipt,
+    NewScore, NewSelection, NewSession, NewToken, NewUser, OutboxEntry, OutboxResolution,
+    OutboxStatus, Problem, Quota, QuotaClosure, QuotaHold, Receipt, RequestInput, RequestOutcome,
+    RequestRecord, Score, Selection, Session, Token, User, UserRole,
 };
 use crate::read::{
     approval_from_row, card_from_row, execution_from_row, fetch_active_admin_count,
@@ -429,6 +429,60 @@ impl WriteTxn<'_> {
         fetch_tokens_for_user(self.conn, user_id)
     }
 
+    /// Look up a request by the transaction actor's `(actor_id, request_id)` idempotency key.
+    pub fn request_by_actor_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<RequestRecord>, StoreError> {
+        self.ensure_readable()?;
+        validate_non_empty("request.request_id", request_id)?;
+        crate::read::query_optional(
+            self.conn,
+            &format!(
+                "SELECT {REQUEST_COLUMNS} FROM requests WHERE actor_id = ?1 AND request_id = ?2"
+            ),
+            params![self.actor.actor_id, request_id],
+            request_from_row,
+        )
+    }
+
+    pub fn card_by_id(&self, id: &str) -> Result<Option<Card>, StoreError> {
+        self.ensure_readable()?;
+        fetch_card(self.conn, id)
+    }
+
+    pub fn card_by_repo_key(&self, repo: &str, key: &str) -> Result<Option<Card>, StoreError> {
+        self.ensure_readable()?;
+        crate::read::query_optional(
+            self.conn,
+            &format!("SELECT {CARD_COLUMNS} FROM cards WHERE repo = ?1 AND key = ?2"),
+            params![repo, key],
+            card_from_row,
+        )
+    }
+
+    pub fn cards_by_repo(&self, repo: &str) -> Result<Vec<Card>, StoreError> {
+        self.ensure_readable()?;
+        crate::read::query_all(
+            self.conn,
+            &format!("SELECT {CARD_COLUMNS} FROM cards WHERE repo = ?1 ORDER BY key, id"),
+            params![repo],
+            card_from_row,
+        )
+    }
+
+    pub fn executions_by_card(&self, card_id: &str) -> Result<Vec<Execution>, StoreError> {
+        self.ensure_readable()?;
+        crate::read::query_all(
+            self.conn,
+            &format!(
+                "SELECT {EXECUTION_COLUMNS} FROM executions WHERE card_id = ?1 ORDER BY created_at, id"
+            ),
+            params![card_id],
+            execution_from_row,
+        )
+    }
+
     // ---------------- cards ----------------
 
     pub fn create_card(&mut self, audit: &AuditRecord, card: NewCard) -> Result<Card, StoreError> {
@@ -492,6 +546,134 @@ impl WriteTxn<'_> {
             created_by: self.actor.actor_id.clone(),
             created_at: self.now,
             updated_at: self.now,
+        })
+    }
+
+    /// Atomically record an add-card request, persist its result, create the card and write one
+    /// success audit row. Existing `(actor_id, request_id)` with the same action/payload hash is a
+    /// replay (no writes); a divergent intent is a typed `RequestMismatch`; an existing `(repo,key)`
+    /// or card id is a typed `DuplicateCard` (no writes/audit). All fresh writes share this txn.
+    pub fn record_card_add(
+        &mut self,
+        audit: &AuditRecord,
+        input: RequestInput,
+        result: &str,
+        card: NewCard,
+    ) -> Result<AddCardOutcome, StoreError> {
+        self.run_op(|txn| txn.record_card_add_inner(audit, input, result, card))
+    }
+
+    fn record_card_add_inner(
+        &mut self,
+        audit: &AuditRecord,
+        input: RequestInput,
+        result: &str,
+        card: NewCard,
+    ) -> Result<AddCardOutcome, StoreError> {
+        audit.validate()?;
+        validate_non_empty("request.id", &input.id)?;
+        validate_non_empty("request.request_id", &input.request_id)?;
+        validate_non_empty("request.action", &input.action)?;
+        if input.card_id.is_some() || input.expected_version.is_some() {
+            return Err(validation(
+                "add request must not carry card_id or expected_version",
+            ));
+        }
+        validate_non_empty("request.result", result)?;
+        validate_non_empty("card.id", &card.id)?;
+        validate_non_empty("card.repo", &card.repo)?;
+        validate_card_key(&card.key)?;
+        validate_non_empty("card.title", &card.title)?;
+        validate_attempt_and_retry(card.attempt, None)?;
+        if card.version < 0 {
+            return Err(validation("card version must be non-negative"));
+        }
+        if let Some(parent_id) = &card.parent_id {
+            if fetch_card(self.conn, parent_id)?.is_none() {
+                return Err(StoreError::NotFound("parent card".to_string()));
+            }
+        }
+        let payload_sha256 = sha256_hex(input.payload.as_bytes());
+        if let Some(existing) = crate::read::query_optional(
+            self.conn,
+            &format!(
+                "SELECT {REQUEST_COLUMNS} FROM requests WHERE actor_id = ?1 AND request_id = ?2"
+            ),
+            params![self.actor.actor_id, input.request_id],
+            request_from_row,
+        )? {
+            let same_intent = existing.action == input.action
+                && existing.card_id.is_none()
+                && existing.expected_version.is_none()
+                && existing.payload_sha256 == payload_sha256;
+            return Ok(if same_intent {
+                AddCardOutcome::Replayed(Box::new(existing))
+            } else {
+                AddCardOutcome::RequestMismatch
+            });
+        }
+        if let Some(existing) = fetch_card(self.conn, &card.id)? {
+            return Ok(AddCardOutcome::DuplicateCard(Box::new(existing)));
+        }
+        if let Some(existing) = crate::read::query_optional(
+            self.conn,
+            &format!("SELECT {CARD_COLUMNS} FROM cards WHERE repo = ?1 AND key = ?2"),
+            params![card.repo, card.key],
+            card_from_row,
+        )? {
+            return Ok(AddCardOutcome::DuplicateCard(Box::new(existing)));
+        }
+        self.conn
+            .execute(
+                "INSERT INTO requests (id, actor_id, request_id, payload_sha256, card_id, action, expected_version, payload, result, status, origin, created_at, completed_at) VALUES (?1,?2,?3,?4,NULL,?5,NULL,?6,?7,'done',?8,?9,?9)",
+                params![
+                    input.id,
+                    self.actor.actor_id,
+                    input.request_id,
+                    payload_sha256,
+                    input.action,
+                    input.payload,
+                    result,
+                    self.actor.origin.as_str(),
+                    self.now
+                ],
+            )
+            .map_err(sql_error)?;
+        self.conn
+            .execute(
+                "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+                params![
+                    card.id,
+                    card.repo,
+                    card.key,
+                    card.parent_id,
+                    card.kind.as_str(),
+                    card.title,
+                    card.state.as_str(),
+                    card.stage.map(|stage| stage.as_str()),
+                    card.attempt,
+                    card.workflow,
+                    card.version,
+                    card.payload,
+                    self.actor.actor_id,
+                    self.now
+                ],
+            )
+            .map_err(sql_error)?;
+        let mut request_actor = self.actor.clone();
+        request_actor.request_id = Some(input.request_id.clone());
+        let mut effective_audit = audit_with_version(audit, card.version);
+        if effective_audit.target_id.is_none() {
+            effective_audit.target_id = Some(card.id.clone());
+        }
+        insert_audit(self.conn, &request_actor, self.now, &effective_audit)?;
+        let request = fetch_request_by_id(self.conn, &input.id)?
+            .ok_or_else(|| StoreError::NotFound("request".to_string()))?;
+        let created = fetch_card(self.conn, &card.id)?
+            .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+        Ok(AddCardOutcome::Created {
+            request: Box::new(request),
+            card: Box::new(created),
         })
     }
 

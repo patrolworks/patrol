@@ -11,12 +11,15 @@ mod service;
 mod throttle;
 mod token;
 
-pub use admin_key::{AdminKey, ADMIN_KEY_BYTES, ADMIN_KEY_FILENAME};
+pub use admin_key::{
+    decode_admin_key_hex, AdminKey, ADMIN_KEY_BYTES, ADMIN_KEY_FILENAME, ADMIN_KEY_HEADER,
+};
 pub use error::AuthError;
 pub use headers::{
-    csrf_token, reject_preflight, validate_content_type_json, validate_host,
-    validate_login_headers, validate_mutation_headers, validate_origin_optional_sse,
-    validate_origin_required, validate_sse_headers, verify_csrf, ValidatedHost,
+    csrf_token, reject_preflight, validate_cli_bearer_headers, validate_cli_login_headers,
+    validate_content_type_json, validate_host, validate_login_headers, validate_mutation_headers,
+    validate_origin_optional_sse, validate_origin_required, validate_sse_headers, verify_csrf,
+    ValidatedHost,
 };
 pub use password::{
     hash_password, validate_password, verify_password, Argon2Config, PasswordHasher,

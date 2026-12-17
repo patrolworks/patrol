@@ -10,7 +10,7 @@ use patrol_store::{
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::admin_key::AdminKey;
+use crate::admin_key::{decode_admin_key_hex, AdminKey};
 use crate::error::AuthError;
 use crate::headers::{verify_csrf, ValidatedHost};
 use crate::password::{validate_password, Argon2Config, PasswordHasher};
@@ -586,6 +586,27 @@ impl AuthService {
             None,
             Some(proof),
         ))
+    }
+
+    /// Verify the admin wire: exactly one `X-Patrol-Admin-Key: <64 hex>` header value (decoded
+    /// into zeroized bytes) plus an active admin PAT. `AdminProof` is created only here through
+    /// [`AuthService::authenticate_admin_cli`]; decode failures are audited as aggregated admin
+    /// CLI failures. Callers must reject Cookie/Origin mixing and non-Admin routes before call.
+    pub fn authenticate_admin_wire(
+        &self,
+        store: &Store,
+        admin_key_values: &[&str],
+        raw_pat: &str,
+        now: i64,
+    ) -> Result<Principal, AuthError> {
+        let candidate = match decode_admin_key_hex(admin_key_values) {
+            Ok(candidate) => candidate,
+            Err(_) => {
+                self.note_admin_cli_failure_audit(store, "invalid_admin_key", now)?;
+                return Err(AuthError::Forbidden);
+            }
+        };
+        self.authenticate_admin_cli(store, &candidate[..], raw_pat, now)
     }
 
     /// Phase 1 of login: throttle reservation (before Argon2), generic dummy verify, password

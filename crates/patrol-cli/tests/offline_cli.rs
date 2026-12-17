@@ -1706,3 +1706,148 @@ fn token_file_name_rules_scope_to_state_dir_and_final_basename() {
     let doctor_args = strings(&["doctor", "--state-dir", state_text]);
     assert!(run_cli(&doctor_args, uid, false, NOW, &[]).0.is_ok());
 }
+
+#[test]
+fn token_list_escapes_pipe_and_all_bidi_controls_visibly() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    let token_file = dir.path.join("bidi.token");
+    let bidi =
+        "\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+    let label = format!("left|right{bidi}end");
+    let create_args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+        "--label",
+        &label,
+        "--token-file",
+        token_file.to_str().unwrap(),
+    ]);
+    let (result, _, _) = run_cli(&create_args, uid, false, NOW, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    let list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    let (result, out, _) = run_cli(&list_args, uid, false, NOW + 1, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    // Pipe must be escaped so the five structured fields keep exactly four separators.
+    assert!(out.contains("left\\|right"), "pipe not escaped: {out:?}");
+    assert_eq!(out.matches(" | ").count(), 4, "{out:?}");
+    for escaped in [
+        "\\u{200e}",
+        "\\u{200f}",
+        "\\u{202a}",
+        "\\u{202b}",
+        "\\u{202c}",
+        "\\u{202d}",
+        "\\u{202e}",
+        "\\u{2066}",
+        "\\u{2067}",
+        "\\u{2068}",
+        "\\u{2069}",
+    ] {
+        assert!(out.contains(escaped), "missing {escaped} in {out:?}");
+    }
+    for raw in [
+        '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+        '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ] {
+        assert!(!out.contains(raw), "raw bidi {raw:?} leaked in {out:?}");
+    }
+    // The escaped label has no raw pipe inside the label field.
+    let label_field = out
+        .lines()
+        .next()
+        .unwrap()
+        .split(" | ")
+        .find(|part| part.starts_with("label="))
+        .unwrap();
+    assert!(
+        !label_field.replace("\\|", "").contains('|'),
+        "{label_field:?}"
+    );
+}
+
+#[test]
+fn token_file_rejects_lowercase_internal_reserved_components_without_side_effects() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    for target in [
+        state.join("S").join("BACKUPS").join("x"),
+        state.join("s").join("backups").join("x"),
+        state.join("Parent").join("Admin.Key").join("x"),
+    ] {
+        let args = strings(&[
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            "case-components",
+            "--token-file",
+            target.to_str().unwrap(),
+        ]);
+        let (result, out, _) = run_cli(&args, uid, false, NOW, &[]);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{target:?}");
+        assert!(format!("{result:?}").contains("reserved"), "{result:?}");
+        assert!(out.is_empty());
+    }
+    assert!(!state.join("S").exists());
+    assert!(!state.join("s").exists());
+    assert!(!state.join("Parent").exists());
+    // State stays healthy after the refused destinations.
+    let list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    assert!(run_cli(&list_args, uid, false, NOW + 1, &[]).0.is_ok());
+    let doctor_args = strings(&["doctor", "--state-dir", state_text]);
+    assert!(run_cli(&doctor_args, uid, false, NOW + 2, &[]).0.is_ok());
+}
+
+#[test]
+fn doctor_points_out_missing_patrol_lock_without_creating_it() {
+    let dir = TestDir::new();
+    let uid = dir.uid();
+    let state = dir.state("copied-state");
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    write_mode(&state.join("patrol.db"), 0o600, b"copied-db");
+    write_mode(&state.join("admin.key"), 0o600, b"copied-key");
+    let before: Vec<String> = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    let args = strings(&["doctor", "--state-dir", state.to_str().unwrap()]);
+    let (result, out, _) = run_cli(&args, uid, false, NOW, &[]);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    let rendered = format!("{result:?}");
+    assert!(rendered.contains("patrol.lock"), "{rendered}");
+    assert!(rendered.contains("missing"), "{rendered}");
+    assert!(out.contains("runtime: local-trusted"));
+    assert!(!state.join("patrol.lock").exists());
+    let after: Vec<String> = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(after.len(), 2);
+}

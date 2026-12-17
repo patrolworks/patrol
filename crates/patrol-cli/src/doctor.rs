@@ -121,6 +121,15 @@ fn validate_state_permissions(
         }
         Err(_) => return Err("database file unavailable".to_string()),
     }
+    // A manually copied state dir can contain patrol.db without the store lock; point it out
+    // without creating anything.
+    match fs::symlink_metadata(state_dir.join("patrol.lock")) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("store lock file patrol.lock is missing".to_string());
+        }
+        Err(_) => return Err("store lock file patrol.lock is unavailable".to_string()),
+    }
     if let Some(token_file) = token_file {
         validate_token_file_permissions(token_file, euid)?;
     }

@@ -3,6 +3,7 @@
 
 pub mod doctor;
 pub mod offline;
+pub mod online;
 
 use std::fmt;
 use std::io::Write;
@@ -14,7 +15,9 @@ pub const EXIT_FAILURE: u8 = 1;
 pub const USAGE: &str = "\
 Usage: patrol <command> [options]
 
-Commands:
+Offline commands (local-trusted; require daemon stopped and refuse root):
+  init --state-dir <DIR> --username <NAME> [--id <ID>]
+      Thin alias for bootstrap: create the first offline admin under patrol.lock.
   bootstrap --state-dir <DIR> --username <NAME> [--id <ID>]
       Create the first offline admin in an empty database under patrol.lock.
       The password is read twice from a TTY (never argv or environment).
@@ -31,10 +34,24 @@ Commands:
       Revoke all active PATs for a user offline.
   doctor --state-dir <DIR> [--token-file <PATH>]
       Print local-trusted runtime limits and validate state/file permissions.
+
+Online commands (HTTP loopback only; never accept --state-dir):
+  login --url <URL> --username <NAME> --token-file <PATH>
+      Prompt password on a TTY (no echo), issue a 90-day PAT and write it 0600 at <PATH>.
+  add --url <URL> --token-file <PATH> --repo <REPO> --key <KEY> --title <TITLE>
+      [--kind card|wave] [--parent <CARD_ID>] [--payload <JSON>] [--workflow <NAME>]
+      [--request-id <ID>]
+      Add a card through the daemon API. Reuse --request-id to replay an identical request.
+  show --url <URL> --token-file <PATH> --card-id <CARD_ID>
+      Show one card through the daemon API.
+  board --url <URL> --token-file <PATH> --repo <REPO> [--limit <N>]
+      List cards for a repo through the daemon API.
+  --url must be literal loopback http://127.0.0.1:<port> or http://[::1]:<port>.
+
   --version | -V
   --help | -h
 
-Offline commands (bootstrap, recover, token, doctor) refuse to run as root.
+Offline commands (bootstrap, init, recover, token, doctor) refuse to run as root.
 Passwords are read only from a TTY with echo disabled; PAT files require an
 explicit --token-file path and are never read from home-directory defaults.
 ";
@@ -149,7 +166,7 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
             let token_file = flag(&flags, "--token-file").map(Path::new);
             doctor::run_doctor(state_dir, token_file, ctx.euid, ctx.out)
         }
-        Some("bootstrap") => {
+        Some("bootstrap") | Some("init") => {
             ensure_offline_not_root(ctx)?;
             let flags = parse_flags(args.collect(), &["--state-dir", "--username", "--id"])?;
             let state_dir = Path::new(required_flag(&flags, "--state-dir")?);
@@ -214,6 +231,99 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                         .to_string(),
                 )),
             }
+        }
+        Some("login") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(args.collect(), &["--url", "--username", "--token-file"])?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let username = required_flag(&flags, "--username")?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            online::login(ctx, &target, username, token_file)
+        }
+        Some("add") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(
+                args.collect(),
+                &[
+                    "--url",
+                    "--token-file",
+                    "--repo",
+                    "--key",
+                    "--title",
+                    "--kind",
+                    "--parent",
+                    "--parent-id",
+                    "--payload",
+                    "--workflow",
+                    "--request-id",
+                ],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            let kind = flag(&flags, "--kind").unwrap_or("card");
+            let parent = match (flag(&flags, "--parent"), flag(&flags, "--parent-id")) {
+                (Some(parent), None) | (None, Some(parent)) => Some(parent),
+                (None, None) => None,
+                _ => {
+                    return Err(CliError::Usage(
+                        "add accepts only one of --parent or --parent-id".to_string(),
+                    ))
+                }
+            };
+            online::add(
+                ctx,
+                &target,
+                token_file,
+                required_flag(&flags, "--repo")?,
+                required_flag(&flags, "--key")?,
+                required_flag(&flags, "--title")?,
+                kind,
+                parent,
+                flag(&flags, "--payload"),
+                flag(&flags, "--workflow"),
+                flag(&flags, "--request-id"),
+            )
+        }
+        Some("show") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(
+                args.collect(),
+                &["--url", "--token-file", "--card-id", "--id"],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            let card_id = match (flag(&flags, "--card-id"), flag(&flags, "--id")) {
+                (Some(card_id), None) | (None, Some(card_id)) => card_id,
+                _ => {
+                    return Err(CliError::Usage(
+                        "show requires exactly one of --card-id or --id".to_string(),
+                    ))
+                }
+            };
+            online::show(ctx, &target, token_file, card_id)
+        }
+        Some("board") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(
+                args.collect(),
+                &["--url", "--token-file", "--repo", "--limit"],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            let limit = match flag(&flags, "--limit") {
+                Some(raw) => Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| CliError::Usage("invalid --limit value".to_string()))?,
+                ),
+                None => None,
+            };
+            online::board(
+                ctx,
+                &target,
+                token_file,
+                required_flag(&flags, "--repo")?,
+                limit,
+            )
         }
         Some(_) => Err(CliError::Usage("unknown command".to_string())),
     }

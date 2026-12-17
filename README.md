@@ -15,8 +15,8 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 | `patrol-store` | `crates/patrol-store` | Storage skeleton (SQLite backend arrives in its own card) |
 | `patrol-auth` | `crates/patrol-auth` | Authentication core: authorization policy, Argon2id passwords, sessions/CSRF, PAT, throttle and admin key proof |
 | `patrol-engine` | `crates/patrol-engine` | Orchestration skeleton; config/plugin modules stay internal until a second consumer |
-| `patrol-server` | `crates/patrol-server` | Minimal server lib/bin skeleton |
-| `patrol-cli` | `crates/patrol-cli` | `patrol` binary with offline bootstrap/recover/PAT/doctor commands and `--version` |
+| `patrol-server` | `crates/patrol-server` | Loopback HTTP/1.1 daemon lib/bin: auth wire, cards add/show/board, limits/timeouts, graceful shutdown |
+| `patrol-cli` | `crates/patrol-cli` | `patrol` binary: offline bootstrap/init/recover/PAT/doctor and online login/add/show/board over loopback HTTP |
 
 This foundation card intentionally implements no domain logic, database, auth, daemon HTTP API, SPA, or extension
 crates. Dependency and implementation growth belongs to later cards.
@@ -156,8 +156,55 @@ All offline commands (`bootstrap`, `recover`, `token`, `doctor`) refuse to run w
 feature (safe `geteuid` API; no direct `libc`/`unsafe` in workspace crates); `rpassword =7.5.5` is used
 only by `patrol-cli`.
 
-Known R1.6 scope: daemon HTTP routes/Bearer/SSE/admin socket and daemon root refusal are not part of
-the offline CLI.
+### Loopback daemon and online CLI (R1.6.1)
+
+`patrol-server` is a loopback HTTP/1.1 daemon (`hyper` directly; no axum, no TLS, no CORS):
+
+- Startup order: refuse effective UID 0 before any side effect (`rustix geteuid`) -> `Store::open`
+  (acquires `patrol.lock`, second daemon refused) -> bind loopback `127.0.0.1` (or `[::1]`) on the
+  explicit `--port` -> rotate 32-byte `admin.key` (invalidates prior admin proofs; user sessions/PATs
+  remain) -> `AuthService::new` -> serve. SIGINT/SIGTERM stops accepting, drains connections and
+  releases `patrol.lock`. Logs never contain tokens, passwords, cookies or `admin.key`.
+- Fixed limits: 64 KiB request body (413), 64 headers / 16 KiB aggregate header limit (hyper 431/400),
+  configured hyper timer with 2 s header-read timeout, 5 s body timeout and connection deadline;
+  explicit JSON errors map `AuthError::status_code` (401/403/404/409/429/500/503) and only the closed
+  409 codes `version_mismatch`/`request_mismatch`/`invalid_transition` are emitted from typed
+  pre-checks (no text matching on `StoreError::Conflict`).
+- Routes: `GET /api/health` (valid canonical Host only, no auth, exact `{"status":"ok"}`);
+  `POST /api/auth/login` (web: JSON/Host/exact Origin, rotates prior session cookie, sets
+  `patrol_session_<port>` host-only HttpOnly SameSite=Strict, returns derived CSRF, never emits PAT);
+  `POST /api/auth/cli/login` (JSON/Host + `X-Patrol-Client: cli`, rejects Origin/Cookie/Auth, issues a
+  90-day PAT once without cookie); `POST /api/auth/logout`, `GET /api/auth/session`,
+  `POST /api/auth/change-password`, own token list/revoke/revoke-all; `POST /api/cards` (add),
+  `GET /api/cards/{id}` (show: card + `executions: []` + null `selection_id`/`digest`/`revision`),
+  `GET /api/board?repo=...&limit=...` (limit 1..=100, narrow rows). Bearer CLI requests require
+  canonical Host + JSON Content-Type and reject any Origin or Cookie mix; web mutations require exact
+  Origin + derived CSRF; `OPTIONS` preflight is rejected without CORS headers.
+- Admin wire: `X-Patrol-Admin-Key: <64 hex>` is decoded into zeroized bytes and verified in constant
+  time together with a single admin Bearer PAT via `authenticate_admin_wire`/
+  `authenticate_admin_cli`; `AdminProof` is created only by that verifier and never via Cookie,
+  Origin, header alone or non-Admin routes. Business admin routes belong to R1.6.3.
+- Card add idempotency: typed DTO (`deny_unknown_fields`, no `expected_version`/`card_id`,
+  `actor_id` ignored from body and taken from the authenticated Principal) serialized in fixed order
+  plus route/target/payload; replay of the same `(actor, request_id)` returns the stored result and
+  IDs without duplicating card/audit/request; divergent intent returns 409 `request_mismatch`; the
+  request row, result and card are persisted in one `WriteTxn` (`WriteTxn::record_card_add`), with a
+  typed `invalid_transition` snapshot for an existing repo/key. Viewer `add` is denied and audited.
+- Online CLI: `patrol init` is a thin alias of offline `bootstrap`; `patrol login --url --username
+  --token-file` prompts once on a TTY (no echo, never argv/env/log/error), stores the 90-day PAT via
+  the R1.5.3 atomic 0600 helper, prints it once and, if publication fails after issuance, revokes it
+  through authenticated `POST /api/auth/logout` without printing it. `patrol add/show/board` use
+  Bearer HTTP only and never accept `--state-dir`; `add` preserves `request_id` across its single
+  transport retry and displays 409 card state/version. `online.rs` has no storage/SQLite dependency.
+  `--url` accepts only literal `http://127.0.0.1:<port>` or `http://[::1]:<port>` (no localhost, DNS,
+  non-loopback, userinfo, path/query/fragment or invalid port); `ureq =3.6.0` is built with
+  `default-features = false` and disables environment proxies and redirects in code (tested with
+  proxy/redirect listeners receiving zero requests).
+- Known R1.6.1 boundary: start/stop/retry/approve + fake engine/outbox/reconcile are R1.6.2; admin
+  business routes, admin online CLI and SSE are R1.6.3. Nit #32 fixes are included:
+  `validate_host` returns `ValidatedHost`; `doctor` reports a missing `patrol.lock` without creating
+  it; `token list` visibly escapes `|` plus bidi controls; tests cover bidi controls, reserved
+  lowercase internal state-dir path components and `Origin::System` cleanup revocation audits.
 
 ### Store restore hardening debt
 
