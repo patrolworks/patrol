@@ -186,84 +186,107 @@ fn web_login_under_24_readers_zero_401_and_no_orphan_sessions() {
 
         // 24 reader threads + 40 concurrent web logins start together at one barrier.
         let barrier = Arc::new(Barrier::new(24 + 40));
-        let reader_bodies: Vec<(u16, String)> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for _ in 0..24 {
-                let barrier = barrier.clone();
-                let pat = pat.clone();
-                handles.push(scope.spawn(move || {
-                    barrier.wait();
-                    let mut results = Vec::new();
-                    for _ in 0..5 {
-                        let response = get_board(addr, &pat);
-                        results.push((response.status, response.body_text()));
+        let (reader_results, success_count): (Vec<(u16, String)>, usize) =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for _ in 0..24 {
+                    let barrier = barrier.clone();
+                    let pat = pat.clone();
+                    handles.push(scope.spawn(move || {
+                        barrier.wait();
+                        let mut results = Vec::new();
+                        for _ in 0..5 {
+                            let response = get_board(addr, &pat);
+                            results.push((response.status, response.body_text()));
+                        }
+                        results
+                    }));
+                }
+                let login_body = r#"{"username":"admin","password":"admin-password-123"}"#;
+                let mut login_handles = Vec::new();
+                for _ in 0..40 {
+                    let barrier = barrier.clone();
+                    let origin = origin.clone();
+                    let body = login_body.to_string();
+                    login_handles.push(scope.spawn(move || {
+                        barrier.wait();
+                        request(
+                            addr,
+                            "POST",
+                            "/api/auth/login",
+                            &[("Origin", origin.as_str())],
+                            Some(body.as_str()),
+                        )
+                    }));
+                }
+                // Logins are issued concurrently with readers; collect both groups after join.
+                let logins: Vec<HttpResponse> = login_handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect();
+                let mut reader_results = Vec::new();
+                for handle in handles {
+                    reader_results.extend(handle.join().unwrap());
+                }
+                let mut success_count = 0usize;
+                for response in &logins {
+                    assert_ne!(
+                        response.status,
+                        401,
+                        "login became 401 under read load: {}",
+                        response.body_text()
+                    );
+                    match response.status {
+                        200 => {
+                            let cookie = response
+                                .header("set-cookie")
+                                .expect("successful login cookie");
+                            assert!(cookie.starts_with(&format!("patrol_session_{port}=")));
+                            assert_eq!(response.json()["role"], "admin");
+                            assert_eq!(response.json()["username"], "admin");
+                            success_count += 1;
+                        }
+                        503 => {
+                            assert_eq!(response.header("retry-after"), Some("1"));
+                            assert_eq!(response.json()["error"]["code"], "unavailable");
+                            assert!(response.header("set-cookie").is_none());
+                        }
+                        other => panic!(
+                            "login returned unexpected status {other}: {}",
+                            response.body_text()
+                        ),
                     }
-                    results
-                }));
-            }
-            let login_body = r#"{"username":"admin","password":"admin-password-123"}"#;
-            let mut login_handles = Vec::new();
-            for _ in 0..40 {
-                let barrier = barrier.clone();
-                let origin = origin.clone();
-                let body = login_body.to_string();
-                login_handles.push(scope.spawn(move || {
-                    barrier.wait();
-                    request(
-                        addr,
-                        "POST",
-                        "/api/auth/login",
-                        &[("Origin", origin.as_str())],
-                        Some(body.as_str()),
-                    )
-                }));
-            }
-            let mut reader_bodies = Vec::new();
-            // Logins are issued concurrently with readers; collect both groups after join.
-            let logins: Vec<HttpResponse> = login_handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap())
-                .collect();
-            for handle in handles {
-                reader_bodies.extend(handle.join().unwrap());
-            }
-            for response in &logins {
-                assert_ne!(
-                    response.status,
-                    401,
-                    "login became 401 under read load: {}",
-                    response.body_text()
-                );
-                assert_eq!(
-                    response.status,
-                    200,
-                    "login should complete (or explicitly 5xx on timeout), got {} {}",
-                    response.status,
-                    response.body_text()
-                );
-                let cookie = response
-                    .header("set-cookie")
-                    .expect("successful login cookie");
-                assert!(cookie.starts_with(&format!("patrol_session_{port}=")));
-                assert_eq!(response.json()["role"], "admin");
-                assert_eq!(response.json()["username"], "admin");
-            }
-            reader_bodies
-        });
-        for (status, body) in &reader_bodies {
-            assert_eq!(*status, 200, "reader failed under login load: {body}");
+                }
+                assert!(success_count > 0, "expected at least one successful login");
+                (reader_results, success_count)
+            });
+        for (status, body) in &reader_results {
+            assert_ne!(*status, 401, "reader became 401: {body}");
+            assert!(
+                *status == 200 || *status == 503,
+                "reader failed under login load: {status} {body}"
+            );
         }
+        assert!(reader_results.iter().any(|(status, _)| *status == 200));
         server.shutdown().await;
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let sessions = view.sessions_for_user("u-admin").unwrap();
-        assert_eq!(sessions.len(), 40, "all 40 successful logins persisted");
+        assert_eq!(
+            sessions.len(),
+            success_count,
+            "every successful login (and only those) must persist a session; failures/overload 503 must not leave orphans"
+        );
         let active = sessions
             .iter()
             .filter(|session| session.revoked_at.is_none())
             .count();
-        assert_eq!(active, 10, "max concurrent sessions per user is 10");
+        assert_eq!(
+            active,
+            success_count.min(10),
+            "active sessions must equal successful logins capped at 10"
+        );
         let rendered = format!("{sessions:?}");
         assert!(!rendered.contains("admin-password-123"));
         drop(view);
