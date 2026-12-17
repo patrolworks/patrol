@@ -1,14 +1,15 @@
 //! Offline local-trusted administration: bootstrap, admin recovery and PAT file/DB operations.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::{CliContext, CliError};
 use patrol_auth::{
-    generate_pat_token, hash_password, hash_token, random_hex_bytes, validate_password, AuthError,
-    PAT_DEFAULT_TTL_MS,
+    generate_pat_token, hash_password, hash_token, is_valid_pat, random_hex_bytes,
+    validate_password, AuthError, PAT_DEFAULT_TTL_MS, PAT_PREFIX,
 };
 use patrol_store::{
     ActorContext, ActorKind as StoreActorKind, AuditRecord, NewFirstAdmin, NewToken, Origin, Store,
@@ -16,6 +17,72 @@ use patrol_store::{
 };
 
 const TOKEN_TMP_PREFIX: &str = ".patrol-token-tmp-";
+const PAT_FILE_LEN: usize = 11 + 64 + 1;
+const RESERVED_STATE_NAMES: [&str; 7] = [
+    "patrol.db",
+    "patrol.db-wal",
+    "patrol.db-shm",
+    "patrol.lock",
+    "admin.key",
+    "blind.key",
+    "backups",
+];
+
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64"
+    ))
+))]
+compile_error!("unsupported Linux architecture for O_NOFOLLOW");
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("unsupported target OS for offline token files");
+
+fn component_is_reserved(component: &std::ffi::OsStr) -> bool {
+    let lowered = component.to_string_lossy().to_lowercase();
+    RESERVED_STATE_NAMES.contains(&lowered.as_str())
+}
+
+fn validate_reserved_token_path(path: &Path) -> Result<(), CliError> {
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            if component_is_reserved(name) {
+                return Err(CliError::Failed(
+                    "token file path uses a reserved Patrol state name".to_string(),
+                ));
+            }
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(canonical_parent) = fs::canonicalize(parent) {
+        for component in canonical_parent.components() {
+            if let std::path::Component::Normal(name) = component {
+                if component_is_reserved(name) {
+                    return Err(CliError::Failed(
+                        "token file path uses a reserved Patrol state name".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub fn ensure_not_root(euid: u32) -> Result<(), CliError> {
     if euid == 0 {
@@ -249,14 +316,65 @@ pub fn validate_token_file_permissions(path: &Path, expected_uid: u32) -> Result
     Ok(())
 }
 
-fn validate_existing_token_target(path: &Path, expected_uid: u32) -> Result<(), CliError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => validate_token_file_permissions(path, expected_uid).map_err(CliError::Failed),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(CliError::Failed(
-            "cannot inspect token file destination".to_string(),
-        )),
+/// Validate an existing destination: it must be a regular 0600 single-link file owned by the
+/// current user whose entire content is one valid PAT line (`patrol_pat_` + 64 lowercase hex + LF).
+/// Returns its `(dev, ino)` fingerprint, or `None` when the destination does not exist yet.
+fn read_existing_pat_target(
+    path: &Path,
+    expected_uid: u32,
+) -> Result<Option<(u64, u64)>, CliError> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(CliError::Failed(
+                "cannot inspect token file destination".to_string(),
+            ))
+        }
+    };
+    validate_token_file_permissions(path, expected_uid).map_err(CliError::Failed)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| CliError::Failed("cannot open existing token file".to_string()))?;
+    let after = file
+        .metadata()
+        .map_err(|_| CliError::Failed("existing token file metadata unavailable".to_string()))?;
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || !after.is_file()
+        || after.nlink() != 1
+        || after.uid() != expected_uid
+        || after.permissions().mode() & 0o777 != 0o600
+    {
+        return Err(CliError::Failed(
+            "existing token file changed while opening".to_string(),
+        ));
     }
+    if after.len() != PAT_FILE_LEN as u64 {
+        return Err(CliError::Failed(
+            "existing token file does not contain a valid PAT".to_string(),
+        ));
+    }
+    let mut bytes = [0u8; PAT_FILE_LEN];
+    file.read_exact(&mut bytes)
+        .map_err(|_| CliError::Failed("existing token file unreadable".to_string()))?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra).unwrap_or(0) != 0 {
+        return Err(CliError::Failed(
+            "existing token file does not contain a valid PAT".to_string(),
+        ));
+    }
+    let text = std::str::from_utf8(&bytes[..PAT_FILE_LEN - 1]).map_err(|_| {
+        CliError::Failed("existing token file does not contain a valid PAT".to_string())
+    })?;
+    if bytes[PAT_FILE_LEN - 1] != b'\n' || !text.starts_with(PAT_PREFIX) || !is_valid_pat(text) {
+        return Err(CliError::Failed(
+            "existing token file does not contain a valid PAT".to_string(),
+        ));
+    }
+    Ok(Some((after.dev(), after.ino())))
 }
 
 struct TokenFileWrite {
@@ -264,6 +382,7 @@ struct TokenFileWrite {
     final_path: PathBuf,
     parent: PathBuf,
     expected_uid: u32,
+    existing_fingerprint: Option<(u64, u64)>,
 }
 
 impl TokenFileWrite {
@@ -273,6 +392,7 @@ impl TokenFileWrite {
                 "an explicit token file path is required".to_string(),
             ));
         }
+        validate_reserved_token_path(path)?;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -284,7 +404,7 @@ impl TokenFileWrite {
                 "token file parent is not a directory".to_string(),
             ));
         }
-        validate_existing_token_target(path, expected_uid)?;
+        let existing_fingerprint = read_existing_pat_target(path, expected_uid)?;
         for _ in 0..8 {
             let suffix = random_hex_bytes(8).map_err(map_auth_error)?;
             let temp_path = parent.join(format!(
@@ -329,6 +449,7 @@ impl TokenFileWrite {
                         final_path: path.to_path_buf(),
                         parent: parent.to_path_buf(),
                         expected_uid,
+                        existing_fingerprint,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -345,6 +466,19 @@ impl TokenFileWrite {
             .temp_path
             .take()
             .ok_or_else(|| CliError::Failed("token file was not prepared".to_string()))?;
+        let current = match read_existing_pat_target(&self.final_path, self.expected_uid) {
+            Ok(current) => current,
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                return Err(error);
+            }
+        };
+        if current != self.existing_fingerprint {
+            let _ = fs::remove_file(&temp);
+            return Err(CliError::Failed(
+                "token file destination changed before publish".to_string(),
+            ));
+        }
         if fs::rename(&temp, &self.final_path).is_err() {
             let _ = fs::remove_file(&temp);
             return Err(CliError::Failed("cannot publish token file".to_string()));
@@ -394,6 +528,7 @@ pub fn token_create(
     ensure_not_root(ctx.euid)?;
     validate_identifier("user-id", user_id)?;
     validate_identifier("label", label)?;
+    validate_reserved_token_path(token_file)?;
     let now = ctx.now;
     let euid = ctx.euid;
     let store = open_store(state_dir, now)?;

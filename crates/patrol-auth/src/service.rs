@@ -174,8 +174,9 @@ struct AdminCliAuditClock {
 
 impl AdminCliAuditClock {
     /// Advance the monotonic logical clock by forward wall deltas (backward steps contribute zero)
-    /// and return the logical timestamp when a new audit is due in this 60s window.
-    fn due_timestamp(&mut self, now: i64) -> Option<i64> {
+    /// and return whether a new audit is due in this 60s window. The logical clock is used only
+    /// for this window decision; audit timestamps always use the caller's real `now`.
+    fn due(&mut self, now: i64) -> bool {
         let base = match self.base {
             Some(base) => base,
             None => {
@@ -193,10 +194,10 @@ impl AdminCliAuditClock {
             .last_audit
             .is_some_and(|last| logical_now.saturating_sub(last) < GLOBAL_WINDOW_MS)
         {
-            return None;
+            return false;
         }
         self.last_audit = Some(logical_now);
-        Some(logical_now)
+        true
     }
 }
 
@@ -272,9 +273,9 @@ impl AuthService {
             .admin_cli_audit_window
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(audit_time) = clock.due_timestamp(now) else {
+        if !clock.due(now) {
             return Ok(());
-        };
+        }
         drop(clock);
         let actor = ActorContext::new("anonymous", StoreActorKind::System, Origin::Cli);
         let audit = Self::audit_record(
@@ -284,7 +285,7 @@ impl AuthService {
             "denied",
             Some(reason.to_string()),
         )?;
-        store.record_denial(actor, audit_time, &audit)?;
+        store.record_denial(actor, now, &audit)?;
         Ok(())
     }
 

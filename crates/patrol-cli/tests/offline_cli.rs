@@ -753,9 +753,42 @@ fn token_file_rejects_loose_symlink_hardlink_directory_and_missing_parent() {
         .unwrap()
         .is_empty());
     drop(store);
-    // Valid existing 0600 single-link file is replaced atomically.
+    // Existing 0600 files with non-PAT content (short and exact 76-byte PAT-sized garbage) are
+    // refused and left intact (no DB write/audit).
+    let short_non_pat = dir.path.join("short-non-pat.token");
+    let exact_non_pat = dir.path.join("exact-non-pat.token");
+    let exact_contents = format!("{}\n", "x".repeat(75));
+    assert_eq!(exact_contents.len(), 76);
+    for (path, contents) in [
+        (&short_non_pat, b"not-a-pat-file\n".to_vec()),
+        (&exact_non_pat, exact_contents.into_bytes()),
+    ] {
+        write_mode(path, 0o600, &contents);
+        let (result, out) = create_for(path);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{path:?}");
+        assert!(format!("{result:?}").contains("valid PAT"));
+        assert!(out.is_empty());
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
+    let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+    assert!(store
+        .read_view()
+        .unwrap()
+        .tokens_for_user("admin")
+        .unwrap()
+        .is_empty());
+    assert!(!store
+        .read_view()
+        .unwrap()
+        .audit_entries()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.action == "auth.pat.create"));
+    drop(store);
+    // Existing 0600 single-link file containing a valid PAT may be replaced atomically.
     let valid = dir.path.join("valid.token");
-    write_mode(&valid, 0o600, b"old-valid-token");
+    let old_pat = format!("patrol_pat_{}\n", "a".repeat(64));
+    write_mode(&valid, 0o600, old_pat.as_bytes());
     let (result, out) = create_for(&valid);
     assert!(result.is_ok(), "{result:?}");
     let meta = fs::symlink_metadata(&valid).unwrap();
@@ -764,10 +797,155 @@ fn token_file_rejects_loose_symlink_hardlink_directory_and_missing_parent() {
     let raw = out.lines().nth(2).expect("raw token");
     assert!(is_valid_pat(raw));
     assert_eq!(fs::read_to_string(&valid).unwrap().trim(), raw);
+    assert_ne!(fs::read_to_string(&valid).unwrap(), old_pat);
     assert!(fs::read_dir(&dir.path)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
         .all(|name| !name.starts_with(".patrol-token-tmp-")));
+}
+
+#[test]
+fn token_file_rejects_reserved_patrol_state_names_case_insensitively() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    let db = state.join("patrol.db");
+    let lock = state.join("patrol.lock");
+    let db_before = fs::read(&db).unwrap();
+    let lock_before = fs::read(&lock).unwrap();
+    let admin_key = state.join("admin.key");
+    let blind_key = state.join("blind.key");
+    write_mode(&admin_key, 0o600, &[7u8; 32]);
+    write_mode(&blind_key, 0o600, b"blind-key-content");
+    let backups = state.join("backups");
+    DirBuilder::new().mode(0o700).create(&backups).unwrap();
+    let create_for = |target: &Path| -> Result<(), CliError> {
+        let args = strings(&[
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            "reserved",
+            "--token-file",
+            target.to_str().unwrap(),
+        ]);
+        run_cli(&args, uid, false, NOW, &[]).0
+    };
+    // Existing state files and backups directory are refused and untouched.
+    for target in [&db, &lock, &admin_key, &blind_key, &backups] {
+        let (result, out, _) = {
+            let args = strings(&[
+                "token",
+                "create",
+                "--state-dir",
+                state_text,
+                "--user-id",
+                "admin",
+                "--label",
+                "reserved",
+                "--token-file",
+                target.to_str().unwrap(),
+            ]);
+            run_cli(&args, uid, false, NOW, &[])
+        };
+        assert!(matches!(result, Err(CliError::Failed(_))), "{target:?}");
+        assert!(format!("{result:?}").contains("reserved"), "{result:?}");
+        assert!(out.is_empty());
+    }
+    assert_eq!(fs::read(&db).unwrap(), db_before);
+    assert_eq!(fs::read(&lock).unwrap(), lock_before);
+    assert_eq!(fs::read(&admin_key).unwrap(), vec![7u8; 32]);
+    assert_eq!(fs::read(&blind_key).unwrap(), b"blind-key-content");
+    assert!(backups.is_dir());
+    assert!(fs::read_dir(&backups).unwrap().next().is_none());
+    // Nonexistent reserved names inside the state dir are refused without creating files.
+    for name in ["patrol.db-wal", "patrol.db-shm"] {
+        let target = state.join(name);
+        let result = create_for(&target);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{name}");
+        assert!(format!("{result:?}").contains("reserved"));
+        assert!(!target.exists(), "{name} must not be created");
+    }
+    // A new file under a reserved backups directory is also refused.
+    let backup_child = backups.join("new.token");
+    let result = create_for(&backup_child);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    assert!(format!("{result:?}").contains("reserved"));
+    assert!(!backup_child.exists());
+    // Reserved rejection happens before opening/creating a nonexistent state directory.
+    let missing_state = dir.state("missing-reserved-state");
+    let missing_target = missing_state.join("admin.key");
+    let args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        missing_state.to_str().unwrap(),
+        "--user-id",
+        "admin",
+        "--label",
+        "reserved-missing",
+        "--token-file",
+        missing_target.to_str().unwrap(),
+    ]);
+    let (result, out, _) = run_cli(&args, uid, false, NOW, &[]);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    assert!(format!("{result:?}").contains("reserved"));
+    assert!(out.is_empty());
+    assert!(!missing_state.exists());
+    // Case variants (macOS case-insensitive and Linux reserved spelling) are refused even when
+    // the path does not exist or aliases the existing file.
+    let scratch = dir.path.join("scratch");
+    DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+    for (index, name) in [
+        "PATROL.DB",
+        "Patrol.Db",
+        "PATROL.LOCK",
+        "Admin.Key",
+        "ADMIN.KEY",
+        "BLIND.KEY",
+        "Backups",
+        "PATROL.DB-WAL",
+        "Patrol.Db-Shm",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let target = scratch.join(name);
+        let contents = format!("case-{index}-original");
+        if !target.exists() {
+            write_mode(&target, 0o600, contents.as_bytes());
+        }
+        let before = fs::read(&target).unwrap();
+        let result = create_for(&target);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{name}");
+        assert!(format!("{result:?}").contains("reserved"));
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+    // No token or success audit was created by any rejected reserved path.
+    let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+    let view = store.read_view().unwrap();
+    assert!(view.tokens_for_user("admin").unwrap().is_empty());
+    assert!(!view
+        .audit_entries()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.action == "auth.pat.create"));
+    drop(view);
+    // The original database remains valid for normal offline commands after the attempts.
+    drop(store);
+    let list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    assert!(run_cli(&list_args, uid, false, NOW, &[]).0.is_ok());
 }
 
 fn link_hard(source: &Path, destination: &Path) {

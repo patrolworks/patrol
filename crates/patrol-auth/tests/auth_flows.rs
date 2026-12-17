@@ -10,7 +10,7 @@ use std::thread;
 use patrol_auth::{
     authorize, Action, AdminKey, Argon2Config, AuthError, AuthService, CredentialKind, NewPat,
     OperationRequest, PasswordHasher, RequestContext, UserRole, ValidatedHost, ADMIN_KEY_FILENAME,
-    GLOBAL_WINDOW_MS, PAT_DEFAULT_TTL_MS, PAT_MAX_TTL_MS, SESSION_IDLE_TIMEOUT_MS, SESSION_TTL_MS,
+    PAT_DEFAULT_TTL_MS, PAT_MAX_TTL_MS, SESSION_IDLE_TIMEOUT_MS, SESSION_TTL_MS,
 };
 use patrol_store::{
     ActorContext, ActorKind as StoreActorKind, AuditRecord, CardKind, NewApproval, NewCard,
@@ -4656,11 +4656,63 @@ fn admin_cli_failure_audit_clock_is_monotonic() {
     ));
     let audits = admin_audits(&env);
     assert_eq!(audits.len(), 2);
-    assert!(
-        audits[1].created_at >= audits[0].created_at + GLOBAL_WINDOW_MS,
-        "audit timestamps must advance monotonically: {} then {}",
-        audits[0].created_at,
-        audits[1].created_at
-    );
+    // Audit timestamps use the real clock even though the decision window is monotonic;
+    // audit_entries orders by created_at, so the rolled-back real timestamp sorts first.
+    assert_eq!(audits[0].created_at, rolled_back + 60_000);
+    assert_eq!(audits[1].created_at, t0);
+    let _ = &env.dir;
+}
+
+#[test]
+fn admin_cli_audit_timestamps_use_real_clock_across_jumps() {
+    let env = AuthEnv::new();
+    let admin_pat = env
+        .service
+        .login_cli(&env.store, "admin", &env.admin_password, NOW)
+        .expect("admin pat");
+    let raw_admin_pat = admin_pat.raw_token().expose().to_string();
+    let mut wrong_key = env.key_bytes.clone();
+    wrong_key[0] ^= 0xff;
+    let admin_audits = |env: &AuthEnv| -> Vec<patrol_store::AuditEntry> {
+        audit_entries(env)
+            .into_iter()
+            .filter(|entry| entry.action == "auth.admin_cli" && entry.result == "denied")
+            .collect()
+    };
+    let t0 = NOW + 300_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, t0),
+        Err(AuthError::Forbidden)
+    ));
+    let year = 365_i64 * 24 * 60 * 60 * 1000;
+    let jumped = t0 + year;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, jumped),
+        Err(AuthError::Forbidden)
+    ));
+    // Clock back to normal shortly after t0: monotonic window stays closed and no audit is faked
+    // with a future timestamp.
+    let back = t0 + 240_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, back),
+        Err(AuthError::Forbidden)
+    ));
+    let audits = admin_audits(&env);
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].created_at, t0);
+    assert_eq!(audits[1].created_at, jumped);
+    // Later a new logical window is due; its timestamp is the real now, not logical time.
+    let later = jumped + 120_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, later),
+        Err(AuthError::Forbidden)
+    ));
+    let audits = admin_audits(&env);
+    assert_eq!(audits.len(), 3);
+    assert_eq!(audits[2].created_at, later);
     let _ = &env.dir;
 }

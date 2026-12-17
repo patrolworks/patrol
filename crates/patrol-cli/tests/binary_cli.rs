@@ -350,3 +350,79 @@ fn invalid_utf8_arguments_fail_cleanly_with_usage() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("UTF-8"));
 }
+
+#[test]
+fn token_create_binary_refuses_reserved_state_files_without_corrupting_database() {
+    let dir = TestDir::new();
+    let state = bootstrapped_state(&dir);
+    let state_text = state.to_str().unwrap();
+    let db = state.join("patrol.db");
+    let db_before = fs::read(&db).unwrap();
+    let lock = state.join("patrol.lock");
+    let lock_before = fs::read(&lock).unwrap();
+    for target in [&db, &lock] {
+        let output = Command::new(env!("CARGO_BIN_EXE_patrol"))
+            .args([
+                "token",
+                "create",
+                "--state-dir",
+                state_text,
+                "--user-id",
+                "admin",
+                "--label",
+                "reserved",
+                "--token-file",
+                target.to_str().unwrap(),
+            ])
+            .output()
+            .expect("token create reserved");
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("reserved"), "{stderr}");
+        assert!(output.stdout.is_empty());
+    }
+    // On macOS PATROL.DB aliases patrol.db; on Linux it remains a separate rejected spelling.
+    let upper = state.join("PATROL.DB");
+    let output = Command::new(env!("CARGO_BIN_EXE_patrol"))
+        .args([
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            "reserved-upper",
+            "--token-file",
+            upper.to_str().unwrap(),
+        ])
+        .output()
+        .expect("token create reserved upper");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(fs::read(&db).unwrap(), db_before);
+    assert_eq!(fs::read(&lock).unwrap(), lock_before);
+    if let Ok(upper_meta) = fs::symlink_metadata(&upper) {
+        // On a case-insensitive filesystem PATROL.DB is the existing patrol.db inode.
+        assert_eq!(upper_meta.ino(), fs::symlink_metadata(&db).unwrap().ino());
+        assert_eq!(fs::read(&upper).unwrap(), db_before);
+    }
+    // Database is still readable/usable and no token was created.
+    let list = Command::new(env!("CARGO_BIN_EXE_patrol"))
+        .args([
+            "token",
+            "list",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+        ])
+        .output()
+        .expect("token list after refused reserved");
+    assert!(list.status.success());
+    assert!(String::from_utf8(list.stdout).unwrap().is_empty());
+    let doctor = Command::new(env!("CARGO_BIN_EXE_patrol"))
+        .args(["doctor", "--state-dir", state_text])
+        .output()
+        .expect("doctor after refused reserved");
+    assert!(doctor.status.success());
+}
