@@ -37,6 +37,25 @@ fn cli_stdout(output: &Output) -> String {
 fn cli_stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
+fn admin_post_as_non_admin(
+    addr: std::net::SocketAddr,
+    path: &str,
+    operator_pat: &str,
+    admin_key: &str,
+    body: &str,
+) -> HttpResponse {
+    request(
+        addr,
+        "POST",
+        path,
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", &format!("Bearer {operator_pat}")),
+            ("X-Patrol-Admin-Key", admin_key),
+        ],
+        Some(body),
+    )
+}
 
 type AuditRow = (String, String, String);
 
@@ -853,6 +872,139 @@ fn multi_operator_race_cli_web_replay_and_audit_matrix() {
         "admin-role",
         &[("admin.user.role", "ok", "user")],
     );
+    // Remaining four admin mutation handlers with request_id audit regression + replay + denied.
+    let new_user_web = web_login(addr, "newop", "new-password-123");
+    assert_eq!(new_user_web.status, 200);
+    let new_user_cli = cli_login(addr, "newop", "new-password-123");
+    assert_eq!(new_user_cli.status, 200, "{}", new_user_cli.body_text());
+    let new_user_pat = new_user_cli.json()["token"].as_str().unwrap().to_string();
+    assert!(patrol_auth::is_valid_pat(&new_user_pat));
+
+    let revoke_sessions_path = format!("/api/admin/user/{new_user_id}/sessions/revoke");
+    let revoke_sessions_body = r#"{"request_id":"admin-user-revoke-sessions"}"#;
+    let revoke_sessions = admin_post(
+        addr,
+        &revoke_sessions_path,
+        &f.admin_pat,
+        &f.admin_key,
+        revoke_sessions_body,
+    );
+    assert_eq!(
+        revoke_sessions.status,
+        200,
+        "{}",
+        revoke_sessions.body_text()
+    );
+    assert!(revoke_sessions.json()["revoked"].as_i64().unwrap() >= 1);
+    insert_expected(
+        &mut expected,
+        "admin-user-revoke-sessions",
+        &[("admin.user.revoke_sessions", "ok", "user")],
+    );
+    let revoke_sessions_replay = admin_post(
+        addr,
+        &revoke_sessions_path,
+        &f.admin_pat,
+        &f.admin_key,
+        revoke_sessions_body,
+    );
+    assert_eq!(revoke_sessions_replay.status, 200);
+    assert_eq!(
+        revoke_sessions_replay.body_text(),
+        revoke_sessions.body_text()
+    );
+    let revoke_sessions_denied = admin_post_as_non_admin(
+        addr,
+        &revoke_sessions_path,
+        &f.op1_pat,
+        &f.admin_key,
+        r#"{"request_id":"admin-user-revoke-sessions-denied"}"#,
+    );
+    assert_eq!(
+        revoke_sessions_denied.status,
+        403,
+        "{}",
+        revoke_sessions_denied.body_text()
+    );
+    assert_eq!(revoke_sessions_denied.json()["error"]["code"], "forbidden");
+    forbidden_request_ids.push("admin-user-revoke-sessions-denied".to_string());
+
+    let revoke_tokens_path = format!("/api/admin/user/{new_user_id}/tokens/revoke");
+    let revoke_tokens_body = r#"{"request_id":"admin-user-revoke-tokens"}"#;
+    let revoke_tokens = admin_post(
+        addr,
+        &revoke_tokens_path,
+        &f.admin_pat,
+        &f.admin_key,
+        revoke_tokens_body,
+    );
+    assert_eq!(revoke_tokens.status, 200, "{}", revoke_tokens.body_text());
+    assert!(revoke_tokens.json()["revoked"].as_i64().unwrap() >= 1);
+    insert_expected(
+        &mut expected,
+        "admin-user-revoke-tokens",
+        &[("admin.user.revoke_tokens", "ok", "user")],
+    );
+    let revoke_tokens_replay = admin_post(
+        addr,
+        &revoke_tokens_path,
+        &f.admin_pat,
+        &f.admin_key,
+        revoke_tokens_body,
+    );
+    assert_eq!(revoke_tokens_replay.status, 200);
+    assert_eq!(revoke_tokens_replay.body_text(), revoke_tokens.body_text());
+    let revoke_tokens_denied = admin_post_as_non_admin(
+        addr,
+        &revoke_tokens_path,
+        &f.op1_pat,
+        &f.admin_key,
+        r#"{"request_id":"admin-user-revoke-tokens-denied"}"#,
+    );
+    assert_eq!(
+        revoke_tokens_denied.status,
+        403,
+        "{}",
+        revoke_tokens_denied.body_text()
+    );
+    assert_eq!(revoke_tokens_denied.json()["error"]["code"], "forbidden");
+    forbidden_request_ids.push("admin-user-revoke-tokens-denied".to_string());
+
+    let disable_path = format!("/api/admin/user/{new_user_id}/disable");
+    let disable_body = r#"{"request_id":"admin-disable-user"}"#;
+    let disable = admin_post(
+        addr,
+        &disable_path,
+        &f.admin_pat,
+        &f.admin_key,
+        disable_body,
+    );
+    assert_eq!(disable.status, 200, "{}", disable.body_text());
+    insert_expected(
+        &mut expected,
+        "admin-disable-user",
+        &[("admin.user.disable", "ok", "user")],
+    );
+    let disable_replay = admin_post(
+        addr,
+        &disable_path,
+        &f.admin_pat,
+        &f.admin_key,
+        disable_body,
+    );
+    assert_eq!(disable_replay.status, 200);
+    assert_eq!(disable_replay.body_text(), disable.body_text());
+    let disable_denied = admin_post_as_non_admin(
+        addr,
+        &disable_path,
+        &f.op1_pat,
+        &f.admin_key,
+        r#"{"request_id":"admin-disable-user-denied"}"#,
+    );
+    assert_eq!(disable_denied.status, 403, "{}", disable_denied.body_text());
+    assert_eq!(disable_denied.json()["error"]["code"], "forbidden");
+    forbidden_request_ids.push("admin-disable-user-denied".to_string());
+
     let admin_session_revoke = admin_session_revoke(
         addr,
         &f.admin_pat,
@@ -913,6 +1065,45 @@ fn multi_operator_race_cli_web_replay_and_audit_matrix() {
     );
     assert!(admin_token_replay.json()["token"].is_null());
     assert_eq!(admin_token_replay.json()["token_id"], admin_token_id);
+    let token_revoke_path = format!("/api/admin/tokens/{admin_token_id}/revoke");
+    let token_revoke_body = r#"{"request_id":"admin-token-revoke"}"#;
+    let token_revoke = admin_post(
+        addr,
+        &token_revoke_path,
+        &f.admin_pat,
+        &f.admin_key,
+        token_revoke_body,
+    );
+    assert_eq!(token_revoke.status, 200, "{}", token_revoke.body_text());
+    insert_expected(
+        &mut expected,
+        "admin-token-revoke",
+        &[("admin.token.revoke", "ok", "token")],
+    );
+    let token_revoke_replay = admin_post(
+        addr,
+        &token_revoke_path,
+        &f.admin_pat,
+        &f.admin_key,
+        token_revoke_body,
+    );
+    assert_eq!(token_revoke_replay.status, 200);
+    assert_eq!(token_revoke_replay.body_text(), token_revoke.body_text());
+    let token_revoke_denied = admin_post_as_non_admin(
+        addr,
+        &token_revoke_path,
+        &f.op1_pat,
+        &f.admin_key,
+        r#"{"request_id":"admin-token-revoke-denied"}"#,
+    );
+    assert_eq!(
+        token_revoke_denied.status,
+        403,
+        "{}",
+        token_revoke_denied.body_text()
+    );
+    assert_eq!(token_revoke_denied.json()["error"]["code"], "forbidden");
+    forbidden_request_ids.push("admin-token-revoke-denied".to_string());
 
     // Clean SIGTERM shutdown and independent DB/audit checks.
     let status = daemon.terminate_graceful();
@@ -1026,6 +1217,7 @@ fn multi_operator_race_cli_web_replay_and_audit_matrix() {
         for secret in [
             "new-password-123".to_string(),
             admin_token_raw.clone(),
+            new_user_pat.clone(),
             f.admin_pat.clone(),
             f.op1_pat.clone(),
             f.admin_key.clone(),
@@ -2301,7 +2493,9 @@ fn sigterm_tty_bootstrap_login_admin_roles_doctor_writer_and_recovery() {
     let status = daemon.terminate_graceful();
     assert!(status.success(), "SIGTERM exit status {status:?}");
     let inflight_result = inflight.join().unwrap();
-    match inflight_result {
+    let mut inflight_response_200_card: Option<String> = None;
+    let mut inflight_status_503 = false;
+    match &inflight_result {
         Ok(response) => {
             assert!(
                 response.status == 200 || response.status == 503,
@@ -2310,7 +2504,16 @@ fn sigterm_tty_bootstrap_login_admin_roles_doctor_writer_and_recovery() {
                 response.body_text()
             );
             if response.status == 200 {
-                assert_eq!(response.json()["card"]["repo"], "repo");
+                let json = response.json();
+                assert_eq!(json["card"]["repo"], "repo");
+                inflight_response_200_card = Some(
+                    json["card"]["id"]
+                        .as_str()
+                        .expect("card id in 200 response")
+                        .to_string(),
+                );
+            } else {
+                inflight_status_503 = true;
             }
         }
         Err(_) => {
@@ -2337,7 +2540,41 @@ fn sigterm_tty_bootstrap_login_admin_roles_doctor_writer_and_recovery() {
             sig_card.is_some(),
             "in-flight command must be all-or-nothing after SIGTERM"
         );
-        if let Some(card) = sig_card {
+        if let Some(response_card_id) = &inflight_response_200_card {
+            let request = sig_request
+                .as_ref()
+                .expect("HTTP 200 in-flight response must have a persisted request row");
+            assert_eq!(request.request_id, "sc5-sigterm-add");
+            assert_eq!(request.action, "card.add");
+            let card = sig_card
+                .as_ref()
+                .expect("HTTP 200 in-flight response must have a persisted card");
+            assert_eq!(&card.id, response_card_id);
+            assert_eq!(card.state, patrol_store::CardState::Backlog);
+            assert_eq!(card.version, 0);
+            let add_audit_count = view
+                .audit_entries()
+                .unwrap()
+                .iter()
+                .filter(|entry| {
+                    entry.request_id.as_deref() == Some("sc5-sigterm-add")
+                        && entry.action == "card.add"
+                        && entry.result == "ok"
+                        && entry.target_id.as_deref() == Some(card.id.as_str())
+                })
+                .count();
+            assert_eq!(
+                add_audit_count, 1,
+                "200 in-flight add must persist exactly one audit"
+            );
+        }
+        if inflight_status_503 {
+            assert!(
+                sig_request.is_none() && sig_card.is_none(),
+                "HTTP 503 shutdown response must have no persisted request/card"
+            );
+        }
+        if let Some(card) = &sig_card {
             assert_eq!(card.state, patrol_store::CardState::Backlog);
             assert_eq!(card.version, 0);
         }
@@ -2406,4 +2643,138 @@ fn server_build_spec_derives_target_dir_profile_and_rejects_custom_profile() {
     );
     let cargo = cargo_executable_for_test().expect("cargo executable must resolve");
     assert!(!cargo.as_os_str().is_empty());
+}
+
+#[test]
+fn concurrent_approve_same_expected_version_has_one_winner() {
+    let dir = TestDir::new("approve-race");
+    let state = dir.state();
+    seed_users(&state);
+    let mut daemon = Daemon::start(&state);
+    let addr = daemon.addr;
+    let f = fixture(&daemon);
+    let card = add_card(addr, &f.op1_pat, "apprace-add", "APPRACE");
+    let started = post_json(
+        addr,
+        &f.op1_pat,
+        &format!("/api/cards/{card}/start"),
+        r#"{"request_id":"apprace-start","expected_version":0}"#,
+    );
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let awaiting = wait_card_state(addr, &f.op1_pat, &card, "awaiting-approval");
+    assert_eq!(awaiting.json()["card"]["version"], 2);
+    let selection = awaited_selection(&awaiting);
+    let digest = awaited_digest(&awaiting);
+    let barrier = Arc::new(Barrier::new(2));
+    let path = format!("/api/cards/{card}/approve");
+    let start_approve = |pat: String,
+                         request_id: &'static str,
+                         actor: &'static str,
+                         barrier: Arc<Barrier>,
+                         path: String| {
+        let body = serde_json::json!({
+            "request_id": request_id,
+            "expected_version": 2,
+            "selection_id": selection,
+            "digest": digest,
+        })
+        .to_string();
+        std::thread::spawn(move || {
+            barrier.wait();
+            (actor, request_id, post_json(addr, &pat, &path, &body))
+        })
+    };
+    let h1 = start_approve(
+        f.op1_pat.clone(),
+        "apprace-op1",
+        "u-op1",
+        Arc::clone(&barrier),
+        path.clone(),
+    );
+    let h2 = start_approve(
+        f.op2_pat.clone(),
+        "apprace-op2",
+        "u-op2",
+        Arc::clone(&barrier),
+        path,
+    );
+    let results = [h1.join().unwrap(), h2.join().unwrap()];
+    let mut winners: Vec<(String, String)> = Vec::new();
+    let mut loser_request = String::new();
+    let mut losers = 0usize;
+    for (actor, request_id, response) in results {
+        if response.status == 200 {
+            let json = response.json();
+            assert_eq!(json["card"]["state"], "done");
+            assert_eq!(json["card"]["version"], 3);
+            assert_eq!(json["approval"]["initiator_id"], "u-op1");
+            assert_eq!(json["approval"]["approver_id"], actor);
+            assert_eq!(json["self_approved"], actor == "u-op1");
+            winners.push((actor.to_string(), request_id.to_string()));
+        } else {
+            assert_eq!(response.status, 409, "{}", response.body_text());
+            let json = response.json();
+            assert_eq!(json["error"]["code"], "version_mismatch");
+            assert_eq!(json["card"]["id"], card);
+            assert_eq!(json["card"]["version"], 3);
+            assert_eq!(json["card"]["state"], "done");
+            loser_request = request_id.to_string();
+            losers += 1;
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one approve winner for version 2");
+    assert_eq!(losers, 1, "loser must get 409 version_mismatch");
+    let (winner_actor, winner_request) = winners.remove(0);
+    let status = daemon.terminate_graceful();
+    assert!(status.success());
+    let store =
+        patrol_store::Store::open(patrol_store::StoreConfig::new(&state), now_ms()).unwrap();
+    let view = store.read_view().unwrap();
+    let card_row = view.card_by_id(&card).unwrap().unwrap();
+    assert_eq!(card_row.state, patrol_store::CardState::Done);
+    assert_eq!(card_row.version, 3);
+    let approvals = view.approvals_for_card(&card).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].initiator_id, "u-op1");
+    assert_eq!(approvals[0].approver_id, winner_actor);
+    assert_eq!(approvals[0].self_approved, winner_actor == "u-op1");
+    let audits = view.audit_entries().unwrap();
+    let mut winner_rows: Vec<AuditRow> = audits
+        .iter()
+        .filter(|entry| entry.request_id.as_deref() == Some(winner_request.as_str()))
+        .map(|entry| {
+            (
+                entry.action.clone(),
+                entry.result.clone(),
+                entry.target_type.clone(),
+            )
+        })
+        .collect();
+    winner_rows.sort();
+    let mut expected_rows = rows(&[
+        ("card.approve", "ok", "card"),
+        ("engine.approval.create", "ok", "approval"),
+    ]);
+    expected_rows.sort();
+    assert_eq!(winner_rows, expected_rows);
+    assert!(
+        !audits
+            .iter()
+            .any(|entry| entry.request_id.as_deref() == Some(loser_request.as_str())),
+        "loser approve must not write an audit row"
+    );
+    let mut all_requests = Vec::new();
+    for user in ["u-admin", "u-op1", "u-op2", "u-viewer"] {
+        all_requests.extend(view.requests_by_actor(user).unwrap());
+    }
+    assert_eq!(
+        all_requests
+            .iter()
+            .filter(|request| request.request_id == winner_request)
+            .count(),
+        1
+    );
+    assert!(!all_requests
+        .iter()
+        .any(|request| request.request_id == loser_request));
 }

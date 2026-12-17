@@ -42,8 +42,9 @@ pub struct TestDir {
 impl TestDir {
     pub fn new(label: &str) -> Self {
         let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let unique = patrol_auth::random_hex_bytes(8).expect("temp dir suffix");
         let path = std::env::temp_dir().join(format!(
-            "patrol-e2e-{label}-{}-{counter}",
+            "patrol-e2e-{label}-{}-{counter}-{unique}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
@@ -136,6 +137,7 @@ pub fn seed_users(state: &Path) {
             Ok(())
         })
         .expect("seed fixture users");
+    drop(store);
 }
 
 /// Seed N running cards with large ids for the stopped-client SSE buffer test (no engine run).

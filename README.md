@@ -262,7 +262,10 @@ only by `patrol-cli`.
   other users); each stream has a bounded outbound queue (`SSE_CHANNEL_CAPACITY = 16`) and
   `try_send`, so a slow client is closed without blocking API/store/writer, and body drop signals
   the stream task. SSE streams are exempt from the ordinary 30 s HTTP connection deadline; shutdown
-  closes them through the watch channel. When `run_stream` ends for any cause (bounded queue full,
+  closes them via the top-of-loop shutdown check (within the 200ms revalidation tick) and via
+  `serve_connection` closing the connection/body (the separate `run_stream` `shutdown.changed()`
+  select branch was redundant and was removed). When `run_stream` ends for any cause (bounded
+  queue full,
   broadcast `Lagged`, logout/revocation/disable/role change/expiry/shutdown, disconnect), it
   signals the connection task; hyper gets `SSE_FLUSH_TIMEOUT = 2 s` to flush/close and the daemon
   then drops the blocked connection, while the global SSE slot and per-user guard stay held in the
