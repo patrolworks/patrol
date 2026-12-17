@@ -11,6 +11,8 @@ use patrol_server::{start, BindAddr, ServerConfig, ServerError, MAX_BODY_BYTES};
 use patrol_store::{Store, StoreConfig, StoreError};
 use support::*;
 
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn run_async<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -23,6 +25,7 @@ fn run_async<F: std::future::Future>(future: F) -> F::Output {
 #[test]
 fn startup_order_root_refusal_lock_bind_shutdown_and_rotation() {
     run_async(async {
+        let _guard = TEST_LOCK.lock().await;
         // BindAddr only represents loopback literals.
         assert_eq!(BindAddr::parse("127.0.0.1"), Some(BindAddr::LoopbackV4));
         assert_eq!(BindAddr::parse("::1"), Some(BindAddr::LoopbackV6));
@@ -134,6 +137,7 @@ fn startup_order_root_refusal_lock_bind_shutdown_and_rotation() {
 #[test]
 fn ipv6_loopback_bind_and_host_validation() {
     run_async(async {
+        let _guard = TEST_LOCK.lock().await;
         let dir = TestDir::new("ipv6");
         let state = dir.state();
         seed_admin(&state);
@@ -174,6 +178,7 @@ fn read_first_line(reader: impl Read + Send + 'static) -> mpsc::Receiver<std::io
 
 #[test]
 fn server_binary_flags_ready_line_sigterm_and_no_secret_logs() {
+    let _guard = TEST_LOCK.blocking_lock();
     let dir = TestDir::new("binary");
     let state = dir.state();
     seed_admin(&state);
@@ -281,6 +286,7 @@ fn raw_with_partial_body(
 #[test]
 fn body_limit_headers_timeouts_and_real_slow_connection() {
     run_async(async {
+        let _guard = TEST_LOCK.lock().await;
         let dir = TestDir::new("limits");
         let state = dir.state();
         seed_admin(&state);
@@ -398,6 +404,7 @@ fn body_limit_headers_timeouts_and_real_slow_connection() {
 #[test]
 fn connection_deadline_closes_stalled_client() {
     run_async(async {
+        let _guard = TEST_LOCK.lock().await;
         let dir = TestDir::new("conn-deadline");
         let state = dir.state();
         seed_admin(&state);
