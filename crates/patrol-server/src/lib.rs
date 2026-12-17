@@ -8,9 +8,14 @@
 
 pub mod admin;
 mod api;
+mod engine_core;
+pub mod hooks;
 mod server;
 mod wire;
+pub mod witness;
 
+pub use engine_core::{EngineCore, EngineError, ProcessOutcome, RecoveryReport, ENGINE_LEASE_MS};
+pub use hooks::{EngineCheckpoint, EngineHooks, HookAction, NoopHooks};
 pub use server::{
     start, BindAddr, RunningServer, ServerConfig, ServerError, DEFAULT_ADMISSION_TIMEOUT,
     DEFAULT_BODY_TIMEOUT, DEFAULT_CONNECTION_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, MAX_BOARD_LIMIT,

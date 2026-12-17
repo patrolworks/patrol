@@ -330,3 +330,43 @@ fn http_non_admin_routes_never_elevate_admin_header_or_cookie_alone() {
         server.shutdown().await;
     });
 }
+
+#[test]
+fn malformed_admin_key_header_is_audited_as_invalid_admin_key() {
+    let dir = TestDir::new("admin-malformed");
+    let state = dir.state();
+    seed_default_users(&state);
+    let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+    let key = AdminKey::generate_in_state_dir(&state).unwrap();
+    let auth = AuthService::new(key).unwrap();
+    let admin_pat = auth
+        .login_cli(&store, "admin", "admin-password-123", NOW)
+        .unwrap()
+        .raw_token()
+        .expose()
+        .to_string();
+    let host = format!("127.0.0.1:{PORT}");
+    let headers = into_headers(vec![
+        ("host", host),
+        ("content-type", "application/json".to_string()),
+        ("authorization", format!("Bearer {admin_pat}")),
+        (ADMIN_KEY_HEADER, "not-64-hex-zz".to_string()),
+    ]);
+    let error = verify_admin_headers(&store, &auth, &headers, PORT, NOW)
+        .expect_err("malformed admin key must fail");
+    assert!(matches!(error, AuthError::Forbidden));
+    let view = store.read_view().unwrap();
+    let audits = view.audit_entries().unwrap();
+    let denied = audits
+        .iter()
+        .find(|entry| entry.action == "auth.admin_cli" && entry.result == "denied")
+        .expect("malformed admin key audit");
+    assert_eq!(denied.reason.as_deref(), Some("invalid_admin_key"));
+    assert_eq!(denied.actor_id, "anonymous");
+    assert_eq!(denied.target_type, "login");
+    let rendered = format!("{audits:?}");
+    assert!(!rendered.contains("not-64-hex-zz"));
+    assert!(!rendered.contains(&admin_pat));
+    drop(view);
+    drop(store);
+}

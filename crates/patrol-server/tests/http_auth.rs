@@ -933,3 +933,247 @@ fn login_throttle_returns_429_with_retry_after_and_generic_body() {
         server.shutdown().await;
     });
 }
+
+#[test]
+fn inherited_origin_content_type_dto_cookie_csrf_and_security_header_rules() {
+    run_async(async {
+        let dir = TestDir::new("auth-inherited");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let port = addr.port();
+        let host = format!("127.0.0.1:{port}");
+        let origin = format!("http://{host}");
+        let (cookie, csrf, login) = web_login(addr, "admin", "admin-password-123");
+        assert_eq!(login.status, 200);
+        let pat_response = cli_login(addr, "admin", "admin-password-123");
+        assert_eq!(pat_response.status, 200);
+        let pat = pat_response.json()["token"].as_str().unwrap().to_string();
+        let token_id = pat_response.json()["token_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let assert_security_headers = |response: &HttpResponse| {
+            assert_eq!(response.header("cache-control"), Some("no-store"));
+            assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+        };
+        let health = request(addr, "GET", "/api/health", &[], None);
+        assert_security_headers(&health);
+        let bad_health =
+            request_with_host(addr, "GET", "/api/health", Some("127.0.0.1:1"), &[], None);
+        assert_eq!(bad_health.status, 403);
+        assert_security_headers(&bad_health);
+        let unknown = request(addr, "GET", "/api/unknown", &[], None);
+        assert_eq!(unknown.status, 404);
+        assert_security_headers(&unknown);
+        assert_security_headers(&login);
+
+        // Login web rejects any Authorization header (even with valid Origin/JSON).
+        let login_with_auth = request(
+            addr,
+            "POST",
+            "/api/auth/login",
+            &[
+                ("Origin", origin.as_str()),
+                ("Authorization", format!("Bearer {pat}").as_str()),
+            ],
+            Some(r#"{"username":"admin","password":"admin-password-123"}"#),
+        );
+        assert_eq!(
+            login_with_auth.status,
+            403,
+            "{}",
+            login_with_auth.body_text()
+        );
+        assert!(login_with_auth.header("set-cookie").is_none());
+
+        // Web mutation without Origin is rejected.
+        let add_body = r#"{"request_id":"no-origin","repo":"repo","key":"NO-ORIGIN","title":"T"}"#;
+        let no_origin = request(
+            addr,
+            "POST",
+            "/api/cards",
+            &[
+                ("Cookie", cookie.as_str()),
+                ("X-Patrol-CSRF", csrf.as_str()),
+                ("Content-Type", "application/json"),
+            ],
+            Some(add_body),
+        );
+        assert_eq!(no_origin.status, 403, "{}", no_origin.body_text());
+
+        // Raw request without Content-Type.
+        let raw_without_ct = |method: &str, path: &str, headers: &[(&str, &str)], body: &str| {
+            let mut raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            for (name, value) in headers {
+                raw.push_str(&format!("{name}: {value}\r\n"));
+            }
+            raw.push_str("\r\n");
+            raw.push_str(body);
+            raw_response(addr, raw.as_bytes())
+        };
+
+        // add without Content-Type -> 403 and no card created.
+        let no_ct_add = raw_without_ct(
+            "POST",
+            "/api/cards",
+            &[
+                ("Cookie", cookie.as_str()),
+                ("Origin", origin.as_str()),
+                ("X-Patrol-CSRF", csrf.as_str()),
+            ],
+            r#"{"request_id":"no-ct","repo":"repo","key":"NO-CT","title":"T"}"#,
+        );
+        assert_eq!(no_ct_add.status, 403, "{}", no_ct_add.body_text());
+        let board = request(
+            addr,
+            "GET",
+            "/api/board?repo=repo",
+            &[("Cookie", cookie.as_str()), ("Origin", origin.as_str())],
+            None,
+        );
+        assert_eq!(board.status, 200);
+        assert_eq!(board.json()["cards"].as_array().unwrap().len(), 0);
+
+        // X-CSRF-Token alias works on a valid web mutation and returns security headers.
+        let with_alias = request(
+            addr,
+            "POST",
+            "/api/cards",
+            &[
+                ("Cookie", cookie.as_str()),
+                ("Origin", origin.as_str()),
+                ("X-CSRF-Token", csrf.as_str()),
+            ],
+            Some(r#"{"request_id":"csrf-alias","repo":"repo","key":"ALIAS","title":"T"}"#),
+        );
+        assert_eq!(with_alias.status, 200, "{}", with_alias.body_text());
+        assert_security_headers(&with_alias);
+
+        // Unknown fields in change-password and revoke DTOs -> 400 validation, no effect.
+        let extra_change = request(
+            addr,
+            "POST",
+            "/api/auth/change-password",
+            &[
+                ("Cookie", cookie.as_str()),
+                ("Origin", origin.as_str()),
+                ("X-Patrol-CSRF", csrf.as_str()),
+            ],
+            Some(
+                r#"{"current_password":"admin-password-123","new_password":"new-admin-password-456","extra":1}"#,
+            ),
+        );
+        assert_eq!(extra_change.status, 400, "{}", extra_change.body_text());
+        assert_eq!(extra_change.json()["error"]["code"], "validation");
+        let extra_revoke = request(
+            addr,
+            "POST",
+            "/api/auth/tokens/revoke",
+            &[
+                ("Cookie", cookie.as_str()),
+                ("Origin", origin.as_str()),
+                ("X-Patrol-CSRF", csrf.as_str()),
+            ],
+            Some(&format!(r#"{{"token_id":"{token_id}","extra":1}}"#)),
+        );
+        assert_eq!(extra_revoke.status, 400, "{}", extra_revoke.body_text());
+        assert_eq!(extra_revoke.json()["error"]["code"], "validation");
+
+        // change-password and both revoke routes require Content-Type JSON.
+        let no_ct_change = raw_without_ct(
+            "POST",
+            "/api/auth/change-password",
+            &[
+                ("Cookie", cookie.as_str()),
+                ("Origin", origin.as_str()),
+                ("X-Patrol-CSRF", csrf.as_str()),
+            ],
+            r#"{"current_password":"admin-password-123","new_password":"new-admin-password-456"}"#,
+        );
+        assert_eq!(no_ct_change.status, 403, "{}", no_ct_change.body_text());
+        let no_ct_revoke_body = raw_without_ct(
+            "POST",
+            "/api/auth/tokens/revoke",
+            &[
+                ("Cookie", cookie.as_str()),
+                ("Origin", origin.as_str()),
+                ("X-Patrol-CSRF", csrf.as_str()),
+            ],
+            &format!(r#"{{"token_id":"{token_id}"}}"#),
+        );
+        assert_eq!(
+            no_ct_revoke_body.status,
+            403,
+            "{}",
+            no_ct_revoke_body.body_text()
+        );
+        let no_ct_revoke_path = raw_without_ct(
+            "POST",
+            &format!("/api/auth/tokens/{token_id}/revoke"),
+            &[
+                ("Cookie", cookie.as_str()),
+                ("Origin", origin.as_str()),
+                ("X-Patrol-CSRF", csrf.as_str()),
+            ],
+            "{}",
+        );
+        assert_eq!(
+            no_ct_revoke_path.status,
+            403,
+            "{}",
+            no_ct_revoke_path.body_text()
+        );
+
+        // Token/password unchanged after rejected mutations (PAT still authenticates, old password
+        // still logs in).
+        let still_valid = request(
+            addr,
+            "GET",
+            "/api/auth/session",
+            &[
+                ("Authorization", format!("Bearer {pat}").as_str()),
+                ("Content-Type", "application/json"),
+            ],
+            None,
+        );
+        assert_eq!(still_valid.status, 200, "{}", still_valid.body_text());
+        assert_eq!(cli_login(addr, "admin", "admin-password-123").status, 200);
+
+        // Duplicate session cookie (same header and duplicate Cookie headers) -> 403.
+        let raw_cookie_pair = cookie.as_str();
+        let duplicate_same_header = raw_response(
+            addr,
+            format!(
+                "GET /api/auth/session HTTP/1.1\r\nHost: {host}\r\nCookie: {raw_cookie_pair}; {raw_cookie_pair}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            duplicate_same_header.status,
+            403,
+            "{}",
+            duplicate_same_header.body_text()
+        );
+        let duplicate_headers = raw_response(
+            addr,
+            format!(
+                "GET /api/auth/session HTTP/1.1\r\nHost: {host}\r\nCookie: {raw_cookie_pair}\r\nCookie: {raw_cookie_pair}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            duplicate_headers.status,
+            403,
+            "{}",
+            duplicate_headers.body_text()
+        );
+
+        server.shutdown().await;
+    });
+}

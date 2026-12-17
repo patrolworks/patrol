@@ -1732,6 +1732,7 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
                 NewSelection {
                     id: "sel-pending".to_string(),
                     card_id: "sel-card".to_string(),
+                    initiator_id: "alice".to_string(),
                     revision: "rev-1".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),
@@ -1819,6 +1820,7 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
                     NewSelection {
                         id,
                         card_id: "sel-card".to_string(),
+                        initiator_id: "alice".to_string(),
                         revision: "rev-1".to_string(),
                         revision_sha256: "a".repeat(64),
                         digest: "b".repeat(64),
@@ -1942,8 +1944,8 @@ fn selection_approver_identity_cannot_be_spoofed_and_selection_always_starts_pen
     let bob = human_actor("bob");
     create_card(&store, &alice, "spoof-card", "repo", "SPF", CardKind::Wave);
 
-    // NewSelection has no approver/self_approved/initiator fields: store derives initiator from
-    // ActorContext and always creates a pending selection without an approval row.
+    // NewSelection carries the explicit initiator_id (the writer actor in this test) but has no
+    // approver/self_approved fields; store always creates a pending selection without approval.
     for (index, creator, expected_initiator) in
         [(0usize, alice.clone(), "alice"), (1, bob.clone(), "bob")]
     {
@@ -1956,6 +1958,7 @@ fn selection_approver_identity_cannot_be_spoofed_and_selection_always_starts_pen
                     NewSelection {
                         id: format!("sel-spoof-{index}"),
                         card_id: "spoof-card".to_string(),
+                        initiator_id: expected_initiator.to_string(),
                         revision: "rev-1".to_string(),
                         revision_sha256: "a".repeat(64),
                         digest: "b".repeat(64),
@@ -2037,6 +2040,7 @@ fn selection_approver_identity_cannot_be_spoofed_and_selection_always_starts_pen
                 NewSelection {
                     id: "sel-spoof-bob-2".to_string(),
                     card_id: "spoof-card".to_string(),
+                    initiator_id: "bob".to_string(),
                     revision: "rev-2".to_string(),
                     revision_sha256: "c".repeat(64),
                     digest: "d".repeat(64),
@@ -4951,6 +4955,7 @@ fn every_write_method_poisoned_discarded_error_rolls_back_all_tables() {
                 NewSelection {
                     id: "p-sel".to_string(),
                     card_id: "p-card".to_string(),
+                    initiator_id: "alice".to_string(),
                     revision: "rev".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),
@@ -4967,6 +4972,7 @@ fn every_write_method_poisoned_discarded_error_rolls_back_all_tables() {
                 NewSelection {
                     id: "p-sel-approve".to_string(),
                     card_id: "p-card".to_string(),
+                    initiator_id: "alice".to_string(),
                     revision: "rev".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),
@@ -5164,6 +5170,7 @@ fn every_write_method_poisoned_discarded_error_rolls_back_all_tables() {
             NewSelection {
                 id: "p-sel".to_string(),
                 card_id: "p-card".to_string(),
+                initiator_id: "alice".to_string(),
                 revision: "rev".to_string(),
                 revision_sha256: "a".repeat(64),
                 digest: "b".repeat(64),
@@ -6314,6 +6321,7 @@ fn constraint_errors_map_to_typed_not_found_validation_conflict() {
             NewSelection {
                 id: "err-sel".to_string(),
                 card_id: "missing-card".to_string(),
+                initiator_id: "alice".to_string(),
                 revision: "rev".to_string(),
                 revision_sha256: "a".repeat(64),
                 digest: "b".repeat(64),
@@ -6688,12 +6696,14 @@ fn every_public_write_method_records_exactly_one_audit_row_with_actor_action_tar
     });
     assert_eq!(artifact.id, "a-art");
     let selection = with_method_audit(&store, &actor, NOW, "selection.create", |audit, actor| {
+        let initiator_id = actor.actor_id.clone();
         store.write(actor, NOW, move |txn| {
             txn.create_selection(
                 &audit,
                 NewSelection {
                     id: "a-sel".to_string(),
                     card_id: "a-card".to_string(),
+                    initiator_id,
                     revision: "rev".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),

@@ -12,11 +12,11 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 | --- | --- | --- |
 | `patrol-contracts` | `crates/patrol-contracts` | Wire validation, JSON/YAML→kernel conversions, canonical JSON/SHA-256, JSONL codec and golden conformance harness (`conformance/`) |
 | `patrol-kernel` | `crates/patrol-kernel` | Pure `#![no_std]` + `extern crate alloc` kernel: ordered `Value`, rubric/scoring, gates, selection and problems with no I/O dependencies |
-| `patrol-store` | `crates/patrol-store` | Storage skeleton (SQLite backend arrives in its own card) |
+| `patrol-store` | `crates/patrol-store` | SQLite single-writer/WAL store, migrations, cards/requests/executions/outbox/approvals/audit and typed auth APIs |
 | `patrol-auth` | `crates/patrol-auth` | Authentication core: authorization policy, Argon2id passwords, sessions/CSRF, PAT, throttle and admin key proof |
-| `patrol-engine` | `crates/patrol-engine` | Orchestration skeleton; config/plugin modules stay internal until a second consumer |
-| `patrol-server` | `crates/patrol-server` | Loopback HTTP/1.1 daemon lib/bin: auth wire, cards add/show/board, limits/timeouts, graceful shutdown |
-| `patrol-cli` | `crates/patrol-cli` | `patrol` binary: offline bootstrap/init/recover/PAT/doctor and online login/add/show/board over loopback HTTP |
+| `patrol-engine` | `crates/patrol-engine` | Pure deterministic fake engine: spec constants, attempt/dispatch-key derivation and accepted/failed plan digests (no SQLite, tokio, filesystem or clock) |
+| `patrol-server` | `crates/patrol-server` | Loopback HTTP/1.1 daemon lib/bin: auth wire, cards add/show/board/start/stop/retry/approve, fake engine worker/outbox/witness/recovery, limits/timeouts, graceful shutdown |
+| `patrol-cli` | `crates/patrol-cli` | `patrol` binary: offline bootstrap/init/recover/PAT/doctor and online login/add/show/board/start/stop/retry/approve over loopback HTTP |
 
 This foundation card intentionally implements no domain logic, database, auth, daemon HTTP API, SPA, or extension
 crates. Dependency and implementation growth belongs to later cards.
@@ -137,7 +137,7 @@ the HTTP layer must retry/translate it.
   path (no home-directory default; refuses loose modes, symlinks, hardlinks; rejects reserved final
   basenames and, inside the state directory, reserved internal components and non-ASCII/control
   names; reserved names include `patrol.db`, `patrol.db-journal`, `patrol.db-wal`, `patrol.db-shm`,
-  `patrol.lock`, `admin.key`, `blind.key`, `backups`; an existing destination is only replaced when
+  `patrol.lock`, `admin.key`, `blind.key`, `backups`, `fake-effects`; an existing destination is only replaced when
   its whole content is one valid PAT line), prints the raw token once, and never logs/stores it in
   audit. `token list` prints one structured metadata line
   per token (`token-id=... | user-id=... | label=... | expires-at=... | status=...`) with control
@@ -148,15 +148,16 @@ the HTTP layer must retry/translate it.
 - `patrol doctor --state-dir <DIR> [--token-file <PATH>]` — prints the local-trusted runtime text
   (`runtime: local-trusted`, `same-uid`, `sandbox`, `readable-by-local-agent: database, token files,
   admin.key, blind.key`), warns that loopback HTTP is not TLS, cookies are visible to other local
-  ports/services and loopback is not authentication, and validates 0700 state/backups directories and
-  0600 database/store/token/admin.key/backup files without printing paths or secrets.
+  ports/services and loopback is not authentication, and validates 0700 state/backups/fake-effects
+  directories and 0600 database/store/token/admin.key/backup/fake-effect files (no symlinks, no
+  hardlinks) without printing paths or secrets.
 
 All offline commands (`bootstrap`, `recover`, `token`, `doctor`) refuse to run with effective UID 0
 (root) before touching the filesystem. Root refusal uses `rustix =1.1.4` with only the `process`
 feature (safe `geteuid` API; no direct `libc`/`unsafe` in workspace crates); `rpassword =7.5.5` is used
 only by `patrol-cli`.
 
-### Loopback daemon and online CLI (R1.6.1)
+### Loopback daemon and online CLI (R1.6.1–R1.6.2)
 
 `patrol-server` is a loopback HTTP/1.1 daemon (`hyper` directly; no axum, no TLS, no CORS):
 
@@ -169,14 +170,15 @@ only by `patrol-cli`.
   configured hyper timer with 2 s header-read timeout, 5 s body timeout and connection deadline;
   a documented `MAX_CONCURRENT_CONNECTIONS = 128` connection semaphore closes excess connections
   immediately (releasing permits as connections end); every request that can touch store/auth is
-  admitted before `spawn_blocking` by a job semaphore sized to `max_readers` (StoreConfig default 4)
+  admitted before `spawn_blocking` by a job semaphore sized to `max_readers` (default 4; the store
+  gets one extra reader slot for the engine worker so normal operations never surface `ReaderLimit`)
   with a bounded queue wait (5 s default) that returns 503 + `Retry-After` (1 s) before the 30 s
-  connection deadline and inside the CLI's 10 s request budget, instead of ever letting normal
-  operations surface `ReaderLimit`; `GET /api/health` is stateless and not queued; validation
-  errors return a generic `validation failed` (no SQLite constraint/trigger text);
-  explicit JSON errors map `AuthError::status_code` (401/403/404/409/429/500/503) and only the closed
-  409 codes `version_mismatch`/`request_mismatch`/`invalid_transition` are emitted from typed
-  pre-checks (no text matching on `StoreError::Conflict`).
+  connection deadline and inside the CLI's 10 s request budget; `GET /api/health` is stateless and
+  not queued; validation errors return a generic `validation failed` (no SQLite constraint/trigger
+  text); explicit JSON errors map `AuthError::status_code` (401/403/404/409/429/500/503), and
+  `StoreError::Busy` 503 includes `Retry-After: 1`; only the closed 409 codes
+  `request_mismatch`/`version_mismatch`/`invalid_transition`/`execution_active`/`execution_uncertain`
+  are emitted from typed pre-checks (no text matching on `StoreError::Conflict`).
 - Routes: `GET /api/health` (valid canonical Host only, no auth, exact `{"status":"ok"}`);
   `POST /api/auth/login` (web: JSON/Host/exact Origin, rotates prior session cookie, sets
   `patrol_session_<port>` host-only HttpOnly SameSite=Strict, returns derived CSRF, never emits PAT);
@@ -185,10 +187,11 @@ only by `patrol-cli`.
   captured in the same transaction (no post-login `read_view`, so a successful login never becomes
   401 or leaves an active session without a delivered cookie); `POST /api/auth/logout`, `GET /api/auth/session`,
   `POST /api/auth/change-password`, own token list/revoke/revoke-all; `POST /api/cards` (add),
-  `GET /api/cards/{id}` (show: card + `executions: []` + null `selection_id`/`digest`/`revision`),
-  `GET /api/board?repo=...&limit=...` (limit 1..=100, narrow rows). Bearer CLI requests require
-  canonical Host + JSON Content-Type and reject any Origin or Cookie mix; web mutations require exact
-  Origin + derived CSRF; `OPTIONS` preflight is rejected without CORS headers.
+  `GET /api/cards/{id}` (show: card + `executions` + current `selection_id`/`digest`/`revision`),
+  `GET /api/board?repo=...&limit=...` (limit 1..=100, narrow rows), plus R1.6.2
+  `POST /api/cards/{id}/start|stop|retry|approve`. Bearer CLI requests require canonical Host + JSON
+  Content-Type and reject any Origin or Cookie mix; web mutations require exact Origin + derived CSRF;
+  `OPTIONS` preflight is rejected without CORS headers.
 - Admin wire: `X-Patrol-Admin-Key: <64 hex>` is decoded into zeroized bytes and verified in constant
   time together with a single admin Bearer PAT via `authenticate_admin_wire`/
   `authenticate_admin_cli`; `AdminProof` is created only by that verifier and never via Cookie,
@@ -202,23 +205,116 @@ only by `patrol-cli`.
 - Online CLI: `patrol init` is a thin alias of offline `bootstrap`; `patrol login --url --username
   --token-file` prompts once on a TTY (no echo, never argv/env/log/error), stores the 90-day PAT via
   the R1.5.3 atomic 0600 helper, prints it once and, if publication fails after issuance, revokes it
-  through authenticated `POST /api/auth/logout` without printing it. `patrol add/show/board` use
-  Bearer HTTP only and never accept `--state-dir`; `add` preserves `request_id` across its single
-  transport retry, displays 409 card state/version, and includes the generated `request_id=` in
-  error messages so a failed request can be retried explicitly with `--request-id`. Online JSON
-  outputs (`add`/`show`/`board`) escape C0/C1, line separators, bidi and zero-width/invisible
-  characters as JSON `\uXXXX` escapes; `serde_json` enables `arbitrary_precision` so large
-  integers and legitimate floats in card payloads are preserved exactly. `online.rs` has no
-  storage/SQLite dependency.
+  through authenticated `POST /api/auth/logout` without printing it.
+  `patrol add/show/board/start/stop/retry/approve` use Bearer HTTP only and never accept
+  `--state-dir`; `add` preserves `request_id` across its single transport retry, displays 409 card
+  state/version, and includes the generated `request_id=` in error messages so a failed request can
+  be retried explicitly with `--request-id`. `start`/`retry`/`stop`/`approve` accept `--request-id`,
+  `--expected-version` (alias `--version`), `--card-id` (alias `--id`), stop optionally
+  `--execution-id`, and approve `--selection-id`/`--digest`; they preserve `request_id` across the
+  single transport retry and add `(request_id=...)` on errors. Online JSON outputs
+  (`add`/`show`/`board`/`start`/`stop`/`retry`/`approve`) escape C0/C1, line separators, bidi and
+  zero-width/invisible characters (including U+00AD, U+061C, U+180E, U+FFF9 and U+E0000–U+E007F) as
+  valid JSON `\uXXXX`/surrogate escapes; the response body is capped at 1 MiB via `ureq`
+  `BodyExceedsLimit`; `ONLINE_REQUEST_TIMEOUT` (10 s) is applied to the `ureq` agent.
+  `serde_json` `arbitrary_precision` is not enabled: raw JSON numbers outside i64/u64 integers or
+  finite f64 decimals are rejected before parsing (HTTP 400 validation; CLI payload error) while
+  exact integers, `1.10`/`1.50` canonicalization and ordinary JSON objects (including the old
+  private-number sentinel shape) remain supported. `online.rs` has no storage/SQLite dependency.
   `--url` accepts only literal `http://127.0.0.1:<port>` or `http://[::1]:<port>` (no localhost, DNS,
   non-loopback, userinfo, path/query/fragment or invalid port); `ureq =3.6.0` is built with
   `default-features = false` and disables environment proxies and redirects in code (tested with
   proxy/redirect listeners receiving zero requests).
-- Known R1.6.1 boundary: start/stop/retry/approve + fake engine/outbox/reconcile are R1.6.2; admin
-  business routes, admin online CLI and SSE are R1.6.3. Nit #32 fixes are included:
-  `validate_host` returns `ValidatedHost`; `doctor` reports a missing `patrol.lock` without creating
-  it; `token list` visibly escapes `|` plus bidi controls; tests cover bidi controls, reserved
-  lowercase internal state-dir path components and `Origin::System` cleanup revocation audits.
+- R1.6.2 engine/commands boundary:
+  - `patrol-engine` is pure (`patrol-contracts` + `patrol-kernel` only): constants harness/model `fake`,
+    stage `spec`, slot `fake`, effect type `fake`; `dispatch_key = <card_id>:spec:a<attempt>:fake`;
+    attempt is `max existing attempt for the card/stage + 1` (0 when none). The deterministic fake
+    result is `fake:<accepted|failed>:<dispatch_key>`; revision is the dispatch key, revision digest
+    is SHA-256(revision) and selection digest is SHA-256(result). Failed branch triggers are exact
+    payload substrings `"fake_outcome":"failed"` (all attempts) or `"fake_fail_attempt":<attempt>`
+    (only that attempt, so retry succeeds).
+  - `POST /api/cards/{id}/start` (`card.start`) and `/retry` (`card.retry`) use typed
+    `deny_unknown_fields` DTOs (`request_id`, `expected_version`), `apply_intent` Start/Retry +
+    `EnterStage(spec)` and one `update_card` (`running, stage=spec, version+1`) plus request row,
+    `intent` execution and `pending` outbox atomically; same `(actor, request_id)` replays the stored
+    result without duplicates, divergent intent returns 409 `request_mismatch`; start/retry reject
+    any non-terminal execution in any attempt with 409 `execution_active` or `execution_uncertain`
+    (including when the card is stopped), other closed conflicts are `version_mismatch` (with card
+    snapshot) and `invalid_transition`. `retry` is accepted only from `blocked`/`stopped` and always
+    allocates the next attempt/dispatch key.
+  - `POST /api/cards/{id}/stop` (`card.stop`) accepts optional `execution_id`; under the shared
+    effect gate it stops the card (`Stop`, version+1) and cancels a non-terminal active execution
+    (`cancelled`) with outbox `done` result `"cancelled"` in the same transaction; `awaiting-approval`
+    may be stopped; an `uncertain` execution/outbox remains `uncertain` while the card becomes
+    `stopped` (stopping never invents a second effect). `POST /api/cards/{id}/approve` (`card.approve`)
+    requires `expected_version`, current `selection_id` and `digest`; under `AuthService` `Action::Approve`
+    it applies kernel `Approve(selection_id)` + `FinishStage(done)` with a single card update
+    (`done`, version+1), approves the selection bound to the current accepted execution of the
+    card's current attempt (obsolete selection or divergent digest -> typed 409 `invalid_transition`),
+    and records `self_approved = approver_id == selection.initiator_id`.
+  - `GET /api/cards/{id}` returns `executions` (`id`, `state`, `dispatch_key`, attempt/stage/harness/
+    model/slot/timestamps) plus current `selection_id`/`digest`/`revision`; `GET /api/board` keeps its
+    narrow rows. `GET /api/health` remains stateless and bypasses the admission queue; a 503 `Busy`
+    from the store includes `Retry-After: 1`; reader permits are `max_readers` full HTTP jobs plus one
+    extra `StoreConfig` reader reserved for the background engine worker so busier test bursts never
+    surface `ReaderLimit`.
+  - Worker (`EngineCore`) uses only `Store::write` with actor `system`/`Origin::System` and never
+    bumps `cards.version` on execution steps: claim accepts `intent/creating/provisioning/running`
+    (`intent -> creating` in the claim commit; other states continue unchanged), then separate commits
+    `creating -> provisioning -> running -> collecting`; `reconcile_outbox` is never used. Claims use
+    an instance-prefixed claim id (`inst_<hex>:<seq>`) and a short 2 s lease; periodic recovery runs
+    under the effect gate every worker poll (50 ms) and treats foreign-instance or expired-lease claims
+    as stale.
+  - Witness: `state_dir/fake-effects/` is 0700, reserved for `--token-file` paths and validated by
+    `patrol doctor` like `backups` (directory no-symlink/0700, child files 0600, no hardlinks).
+    Publication creates a unique `.tmp-*` with `create_new` 0600, writes the complete versioned JSON
+    record (`magic`, `version`, `dispatch_key`, `execution_id`, `result`, `result_sha256`, `checksum`),
+    fsyncs, `hard_link`s it to final `fake-effects/<sha256(dispatch_key)>` (create-only), fsyncs the
+    directory and removes the temp; existing valid final is reused with no second effect, invalid
+    final -> `indeterminate`; classification is proven `Absent` (temps ignored), `Valid` (regular
+    0600/nlink 1/owner/checksum/length) or `Indeterminate` (symlink/truncated/corrupt/hardlinked/wrong
+    owner or mode). The final is never edited.
+  - Fixed lock order is `effect_gate -> Store::write` for worker, stop and periodic recovery. The
+    worker acquires the gate, re-verifies card not stopped/execution `running`/outbox claimed with the
+    current claim, publishes the witness outside any store transaction and inside the gate, then
+    commits `collecting` and terminal settlement (accepted: card awaiting-approval version+1 +
+    execution accepted + outbox done + selection with `initiator_id` read from the persisted start/retry
+    request and worker audit `system`; failed: card blocked via `FinishStage(blocked)` version+1 +
+    execution failed + outbox done). If stop wins the gate first the worker publishes nothing; if
+    publication wins the witness exists once and concurrent stop sees the advanced version/state with
+    no late conclusion. Terminal settlement with a card already stopped closes only execution/outbox
+    (no card update, no selection).
+  - Boot recovery runs under `patrol.lock` after Store open and before HTTP acceptance/worker start:
+    it cleans all `.tmp-*` first (so a kill between `hard_link` and temp removal leaves final nlink=2
+    temporarily, then boot cleanup restores nlink=1 and settles accepted/one effect/doctor ok), then
+    every claimed outbox from a previous instance (regardless of future lease) follows the rev.3 table:
+    `intent/creating/provisioning` -> requeue pending preserving execution state; `running` with absent
+    witness -> requeue to publish once, valid witness -> full accepted settlement, indeterminate ->
+    `uncertain`; `collecting` valid -> settlement, absent/indeterminate -> `uncertain`; terminal
+    `accepted/failed/cancelled` + claimed outbox -> close outbox done/result without effect;
+    `uncertain` is never auto-claimed or retried (no resolution route in R1.6; declared R2.1 limit).
+    After boot/periodic reconciliation there is zero orphan `running` and at most one witness per
+    dispatch key.
+  - Crash tests use in-process `EngineHooks` checkpoints (start/retry/stop/approve commits, every
+    worker step, gate pause before/after, witness mid-write/before-link/after-link, recovery
+    before/after step) closing/reopening Store, plus a real child-process SIGKILL test with READY pipe
+    at the hardlink window; production `ServerConfig::new` uses `NoopHooks` and the production binary
+    has no environment failpoints.
+  - Known boundaries: admin business routes/online admin CLI/SSE are R1.6.3; explicit `uncertain`
+    resolution, full Spec engine and external outbox are R2.1; ACL/OIDC/2FA/TLS/Unix socket/PTY,
+    paid model calls, and frozen `0001`/kernel/contracts/conformance/proof/.github changes are out of
+    scope. Nit #32 fixes remain included (`validate_host` returns `ValidatedHost`; `doctor` reports a
+    missing `patrol.lock` without creating it; `token list` visibly escapes `|` plus bidi controls;
+    tests cover bidi controls, reserved lowercase internal state-dir path components and
+    `Origin::System` cleanup revocation audits).
+- Declared redundant checks (covered by another layer/test): (1) the handler-level `MAX_BODY_BYTES`
+  recheck in `handle_sync` is defense-in-depth after the HTTP body reader already enforces 413 at
+  64 KiB; (2) URL userinfo is rejected explicitly by the CLI parser and also unreachable through the
+  literal loopback host grammar; (3) multiple `Authorization` headers on admin wire are rejected by
+  the generic single-value bearer/header validation before admin proof; (4) the `action` equality in
+  store add replay is fixed by the server route DTO but still asserted in the store test; (5) the
+  explicit header-count/header-bytes checks in `server.rs` are redundant with hyper's configured
+  `max_headers`/`max_header_size` limits and remain as defense-in-depth.
 
 ### Store restore hardening debt
 

@@ -57,6 +57,59 @@ fn parse_port(text: &str) -> Result<u16, CliError> {
     Ok(port)
 }
 
+/// Reject raw JSON integer tokens outside i64/u64 and non-finite decimal/exponent numbers so the
+/// CLI never silently loses precision before sending a payload to the daemon.
+fn validate_json_numbers(input: &str) -> Result<(), ()> {
+    let bytes = input.as_bytes();
+    let mut index = 0usize;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let start = index;
+            while index < bytes.len()
+                && matches!(bytes[index], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                index += 1;
+            }
+            let token = std::str::from_utf8(&bytes[start..index]).map_err(|_| ())?;
+            if token.contains(['.', 'e', 'E']) {
+                let mantissa = token.split(['e', 'E']).next().unwrap_or(token);
+                let mantissa_nonzero = mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'));
+                match token.parse::<f64>() {
+                    Ok(value) if value.is_finite() && !(value == 0.0 && mantissa_nonzero) => {}
+                    _ => return Err(()),
+                }
+            } else if token.starts_with('-') {
+                if token.parse::<i64>().is_err() {
+                    return Err(());
+                }
+            } else if token.parse::<u64>().is_err() {
+                return Err(());
+            }
+            continue;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 /// Strictly parse the online `--url`: literal IPv4 `127.0.0.1` or IPv6 `[::1]`, explicit port,
 /// exact `http://` scheme, no path/query/fragment/userinfo/DNS/localhost/trailing slash.
 pub fn parse_loopback_url(text: &str) -> Result<OnlineTarget, CliError> {
@@ -119,6 +172,11 @@ fn build_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
+enum HttpFailure {
+    Transport,
+    ResponseTooLarge,
+}
+
 struct HttpResponse {
     status: u16,
     body: String,
@@ -131,7 +189,7 @@ fn send_request(
     path_query: &str,
     headers: &[(&str, String)],
     body: Option<&str>,
-) -> Result<HttpResponse, ()> {
+) -> Result<HttpResponse, HttpFailure> {
     let url = format!("{}{}", target.base_url, path_query);
     let result = match method {
         "GET" => {
@@ -148,17 +206,24 @@ fn send_request(
             }
             builder.send(body.unwrap_or(""))
         }
-        _ => return Err(()),
+        _ => return Err(HttpFailure::Transport),
     };
     let mut response = match result {
         Ok(response) => response,
-        Err(_) => return Err(()),
+        Err(_) => return Err(HttpFailure::Transport),
     };
     let status = response.status().as_u16();
-    // Never follow redirects: any 3xx is a terminal HTTP error response.
-    let body = match response.body_mut().read_to_string() {
-        Ok(body) if body.len() <= MAX_RESPONSE_BYTES => body,
-        _ => String::new(),
+    // Never follow redirects: any 3xx is a terminal HTTP error response. Enforce the response
+    // cap while reading so an oversize body cannot be silently truncated into an empty success.
+    let body = match response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES as u64)
+        .read_to_string()
+    {
+        Ok(body) => body,
+        Err(ureq::Error::BodyExceedsLimit(_)) => return Err(HttpFailure::ResponseTooLarge),
+        Err(_) => return Err(HttpFailure::Transport),
     };
     // `http_status_as_error(false)` returns all status codes as Ok responses.
     Ok(HttpResponse { status, body })
@@ -198,10 +263,13 @@ fn response_error(response: &HttpResponse) -> CliError {
     CliError::Failed(format!("daemon returned HTTP {status} ({code})"))
 }
 
-fn expect_success(result: Result<HttpResponse, ()>) -> Result<String, CliError> {
+fn expect_success(result: Result<HttpResponse, HttpFailure>) -> Result<String, CliError> {
     match result {
-        Err(()) => Err(CliError::Failed(
+        Err(HttpFailure::Transport) => Err(CliError::Failed(
             "daemon request failed (connection error)".to_string(),
+        )),
+        Err(HttpFailure::ResponseTooLarge) => Err(CliError::Failed(
+            "daemon response exceeds maximum size".to_string(),
         )),
         Ok(response) if (200..300).contains(&response.status) => Ok(response.body),
         Ok(response) => Err(response_error(&response)),
@@ -223,7 +291,15 @@ fn sanitize_json_output(text: &str) -> String {
         ch.is_control()
             || matches!(
                 code,
-                0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF
+                0x00AD
+                    | 0x061C
+                    | 0x180E
+                    | 0x200B..=0x200F
+                    | 0x2028..=0x202E
+                    | 0x2060..=0x206F
+                    | 0xFEFF
+                    | 0xFFF9..=0xFFFB
+                    | 0xE0000..=0xE007F
             )
     };
     let mut out = String::with_capacity(text.len());
@@ -430,7 +506,7 @@ fn send_bearer(
     loop {
         let result = send_request(agent, method, target, path_query, &headers, body);
         match result {
-            Err(()) if retry_transport_once && attempt == 0 => {
+            Err(HttpFailure::Transport) if retry_transport_once && attempt == 0 => {
                 attempt += 1;
                 continue;
             }
@@ -473,8 +549,16 @@ pub fn add(
         ),
     };
     let payload_value = match payload {
-        Some(raw) => serde_json::from_str::<Value>(raw)
-            .map_err(|_| CliError::Failed("--payload must be valid JSON".to_string()))?,
+        Some(raw) => {
+            if validate_json_numbers(raw).is_err() {
+                return Err(CliError::Failed(
+                    "--payload contains a number that cannot be represented without precision loss"
+                        .to_string(),
+                ));
+            }
+            serde_json::from_str::<Value>(raw)
+                .map_err(|_| CliError::Failed("--payload must be valid JSON".to_string()))?
+        }
         None => Value::Object(serde_json::Map::new()),
     };
     let mut fields = serde_json::Map::new();
@@ -565,6 +649,172 @@ pub fn board(
     flush_out(ctx.out)
 }
 
+fn send_card_command(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    suffix: &str,
+    body: serde_json::Value,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    offline::ensure_not_root(ctx.euid)?;
+    require_non_empty("card-id", card_id)?;
+    let request_id = match request_id {
+        Some(value) => {
+            require_non_empty("request-id", value)?;
+            value.to_string()
+        }
+        None => format!(
+            "cli_{}",
+            patrol_auth::random_hex_bytes(16).map_err(map_auth_error)?
+        ),
+    };
+    let mut body = body;
+    if let Some(object) = body.as_object_mut() {
+        object.insert("request_id".to_string(), Value::String(request_id.clone()));
+    }
+    let body_text = body.to_string();
+    let raw_token = offline::read_pat_file(token_file, ctx.euid)?;
+    let agent = build_agent();
+    let path = format!("/api/cards/{}{suffix}", percent_encode(card_id));
+    let result = send_bearer(
+        &agent,
+        "POST",
+        target,
+        &path,
+        &raw_token,
+        Some(&body_text),
+        true,
+    );
+    zeroize_string(raw_token);
+    let body = match result {
+        Ok(body) => body,
+        Err(error) => {
+            let message = match error {
+                CliError::Failed(message) | CliError::Usage(message) => message,
+            };
+            return Err(CliError::Failed(format!(
+                "{message} (request_id={request_id})"
+            )));
+        }
+    };
+    write_json_line(ctx.out, &body)?;
+    flush_out(ctx.out)
+}
+
+/// `patrol start`: POST `/api/cards/{id}/start` with Bearer PAT and expected_version.
+pub fn start(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    expected_version: i64,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    if expected_version < 0 {
+        return Err(CliError::Usage(
+            "--expected-version must be non-negative".to_string(),
+        ));
+    }
+    send_card_command(
+        ctx,
+        target,
+        token_file,
+        card_id,
+        "/start",
+        json!({"expected_version": expected_version}),
+        request_id,
+    )
+}
+
+/// `patrol stop`: POST `/api/cards/{id}/stop` with Bearer PAT and expected_version.
+#[allow(clippy::too_many_arguments)]
+pub fn stop(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    expected_version: i64,
+    execution_id: Option<&str>,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    if expected_version < 0 {
+        return Err(CliError::Usage(
+            "--expected-version must be non-negative".to_string(),
+        ));
+    }
+    let mut body = json!({"expected_version": expected_version});
+    if let Some(execution_id) = execution_id {
+        if let Some(object) = body.as_object_mut() {
+            object.insert(
+                "execution_id".to_string(),
+                Value::String(execution_id.to_string()),
+            );
+        }
+    }
+    send_card_command(ctx, target, token_file, card_id, "/stop", body, request_id)
+}
+
+/// `patrol retry`: POST `/api/cards/{id}/retry` with Bearer PAT and expected_version.
+pub fn retry(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    expected_version: i64,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    if expected_version < 0 {
+        return Err(CliError::Usage(
+            "--expected-version must be non-negative".to_string(),
+        ));
+    }
+    send_card_command(
+        ctx,
+        target,
+        token_file,
+        card_id,
+        "/retry",
+        json!({"expected_version": expected_version}),
+        request_id,
+    )
+}
+
+/// `patrol approve`: POST `/api/cards/{id}/approve` with selection id + digest.
+#[allow(clippy::too_many_arguments)]
+pub fn approve(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    expected_version: i64,
+    selection_id: &str,
+    digest: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    if expected_version < 0 {
+        return Err(CliError::Usage(
+            "--expected-version must be non-negative".to_string(),
+        ));
+    }
+    require_non_empty("selection-id", selection_id)?;
+    require_non_empty("digest", digest)?;
+    send_card_command(
+        ctx,
+        target,
+        token_file,
+        card_id,
+        "/approve",
+        json!({
+            "expected_version": expected_version,
+            "selection_id": selection_id,
+            "digest": digest,
+        }),
+        request_id,
+    )
+}
+
 fn map_auth_error(error: patrol_auth::AuthError) -> CliError {
     match error {
         patrol_auth::AuthError::Crypto => {
@@ -575,3 +825,55 @@ fn map_auth_error(error: patrol_auth::AuthError) -> CliError {
 }
 
 use crate::offline;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_uses_online_request_timeout_constant() {
+        assert_eq!(ONLINE_REQUEST_TIMEOUT, Duration::from_secs(10));
+        let agent = build_agent();
+        assert_eq!(
+            agent.config().timeouts().global,
+            Some(ONLINE_REQUEST_TIMEOUT),
+            "agent must use ONLINE_REQUEST_TIMEOUT, not a hardcoded/disabled timeout"
+        );
+        assert_eq!(agent.config().max_redirects(), 0);
+        assert!(agent.config().proxy().is_none());
+    }
+
+    #[test]
+    fn strict_json_number_validation_rejects_lossy_tokens() {
+        for valid in [
+            r#"{"a":1,"b":-2,"c":18446744073709551615,"d":-9223372036854775808}"#,
+            r#"{"a":1.10,"b":1.50,"c":0.0001,"d":-1.5e3}"#,
+            r#"{"$serde_json::private::Number":"7"}"#,
+            r#"{"s":"123456789012345678901234567890"}"#,
+        ] {
+            assert!(validate_json_numbers(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            r#"{"a":123456789012345678901234567890}"#,
+            r#"{"a":-123456789012345678901234567890}"#,
+            r#"{"a":1e400}"#,
+            r#"{"a":-1e400}"#,
+            r#"{"a":18446744073709551616}"#,
+            r#"{"a":-9223372036854775809}"#,
+            r#"{"a":1e-400}"#,
+        ] {
+            assert!(validate_json_numbers(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn json_sanitizer_escapes_new_control_and_format_ranges() {
+        let evil = "\u{061c}\u{00ad}\u{180e}\u{fff9}\u{e0041}";
+        let escaped = sanitize_json_output(&format!("{{\"v\":\"{evil}\"}}"));
+        for needle in ["\\u061c", "\\u00ad", "\\u180e", "\\ufff9", "\\udb40\\udc41"] {
+            assert!(escaped.contains(needle), "{needle} missing in {escaped}");
+        }
+        let decoded: Value = serde_json::from_str(&escaped).expect("valid JSON");
+        assert_eq!(decoded["v"], evil);
+    }
+}

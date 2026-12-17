@@ -258,14 +258,21 @@ fn audit_with_version(audit: &AuditRecord, version: i64) -> AuditRecord {
 /// and every effect method requires an `AuditRecord` alongside the transaction's `ActorContext`.
 pub struct WriteTxn<'a> {
     conn: &'a mut Connection,
-    actor: &'a ActorContext,
+    actor: ActorContext,
     now: i64,
     failed: bool,
 }
 
 impl WriteTxn<'_> {
     pub fn actor(&self) -> &ActorContext {
-        self.actor
+        &self.actor
+    }
+
+    /// Attach a `request_id` to subsequent audit rows written through this transaction.
+    pub fn set_request_id(&mut self, request_id: &str) -> Result<(), StoreError> {
+        validate_non_empty("request.request_id", request_id)?;
+        self.actor.request_id = Some(request_id.to_string());
+        Ok(())
     }
 
     pub fn now(&self) -> i64 {
@@ -446,6 +453,61 @@ impl WriteTxn<'_> {
         )
     }
 
+    pub fn requests_for_card(&self, card_id: &str) -> Result<Vec<RequestRecord>, StoreError> {
+        self.ensure_readable()?;
+        crate::read::query_all(
+            self.conn,
+            &format!(
+                "SELECT {REQUEST_COLUMNS} FROM requests WHERE card_id = ?1 ORDER BY created_at, id"
+            ),
+            params![card_id],
+            request_from_row,
+        )
+    }
+
+    /// Persist a fresh completed request row with its precomputed result inside the current
+    /// transaction (no audit/no replay check; callers must pre-check the request gate first).
+    pub fn insert_request_result(
+        &mut self,
+        input: RequestInput,
+        result: &str,
+    ) -> Result<RequestRecord, StoreError> {
+        self.ensure_readable()?;
+        validate_non_empty("request.id", &input.id)?;
+        validate_non_empty("request.request_id", &input.request_id)?;
+        validate_non_empty("request.action", &input.action)?;
+        validate_non_empty("request.result", result)?;
+        if input.card_id.is_some() != input.expected_version.is_some() {
+            return Err(validation(
+                "request.card_id and expected_version must be provided together",
+            ));
+        }
+        if input.expected_version.is_some_and(|version| version < 0) {
+            return Err(validation("request.expected_version must be non-negative"));
+        }
+        let payload_sha256 = sha256_hex(input.payload.as_bytes());
+        self.conn
+            .execute(
+                "INSERT INTO requests (id, actor_id, request_id, payload_sha256, card_id, action, expected_version, payload, result, status, origin, created_at, completed_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'done',?10,?11,?11)",
+                params![
+                    input.id,
+                    self.actor.actor_id,
+                    input.request_id,
+                    payload_sha256,
+                    input.card_id,
+                    input.action,
+                    input.expected_version,
+                    input.payload,
+                    result,
+                    self.actor.origin.as_str(),
+                    self.now
+                ],
+            )
+            .map_err(sql_error)?;
+        fetch_request_by_id(self.conn, &input.id)?
+            .ok_or_else(|| StoreError::NotFound("request".to_string()))
+    }
+
     pub fn card_by_id(&self, id: &str) -> Result<Option<Card>, StoreError> {
         self.ensure_readable()?;
         fetch_card(self.conn, id)
@@ -483,6 +545,64 @@ impl WriteTxn<'_> {
         )
     }
 
+    pub fn execution_by_dispatch_key(
+        &self,
+        dispatch_key: &str,
+    ) -> Result<Option<Execution>, StoreError> {
+        self.ensure_readable()?;
+        crate::read::query_optional(
+            self.conn,
+            &format!("SELECT {EXECUTION_COLUMNS} FROM executions WHERE dispatch_key = ?1"),
+            params![dispatch_key],
+            execution_from_row,
+        )
+    }
+
+    pub fn outbox_by_dispatch_key(
+        &self,
+        dispatch_key: &str,
+    ) -> Result<Option<OutboxEntry>, StoreError> {
+        self.ensure_readable()?;
+        fetch_outbox_by_key(self.conn, dispatch_key)
+    }
+
+    pub fn outbox_pending(&self) -> Result<Vec<OutboxEntry>, StoreError> {
+        self.ensure_readable()?;
+        crate::read::query_all(
+            self.conn,
+            &format!(
+                "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE status = 'pending' ORDER BY created_at, id"
+            ),
+            [],
+            outbox_from_row,
+        )
+    }
+
+    pub fn selection_by_id(&self, id: &str) -> Result<Option<Selection>, StoreError> {
+        self.ensure_readable()?;
+        fetch_selection(self.conn, id)
+    }
+
+    pub fn selections_for_card(&self, card_id: &str) -> Result<Vec<Selection>, StoreError> {
+        self.ensure_readable()?;
+        crate::read::query_all(
+            self.conn,
+            &format!(
+                "SELECT {SELECTION_COLUMNS} FROM selections WHERE card_id = ?1 ORDER BY created_at, id"
+            ),
+            params![card_id],
+            selection_from_row,
+        )
+    }
+
+    pub fn approval_for_selection(
+        &self,
+        selection_id: &str,
+    ) -> Result<Option<Approval>, StoreError> {
+        self.ensure_readable()?;
+        fetch_approval_for_selection(self.conn, selection_id)
+    }
+
     // ---------------- cards ----------------
 
     pub fn create_card(&mut self, audit: &AuditRecord, card: NewCard) -> Result<Card, StoreError> {
@@ -507,7 +627,7 @@ impl WriteTxn<'_> {
             }
         }
         let effective_audit = audit_with_version(audit, card.version);
-        insert_audit(self.conn, self.actor, self.now, &effective_audit)?;
+        insert_audit(self.conn, &self.actor, self.now, &effective_audit)?;
         // Plain INSERT only: never INSERT OR REPLACE for cards (would bypass UPDATE triggers).
         self.conn
             .execute(
@@ -732,7 +852,7 @@ impl WriteTxn<'_> {
             };
         }
         let effective_audit = audit_with_version(audit, new_version);
-        insert_audit(self.conn, self.actor, self.now, &effective_audit)?;
+        insert_audit(self.conn, &self.actor, self.now, &effective_audit)?;
         fetch_card(self.conn, &update.id)?.ok_or_else(|| StoreError::NotFound("card".to_string()))
     }
 
@@ -926,7 +1046,7 @@ impl WriteTxn<'_> {
         validate_non_empty("outbox.id", &outbox.id)?;
         validate_non_empty("outbox.dispatch_key", &outbox.dispatch_key)?;
         validate_non_empty("outbox.effect_type", &outbox.effect_type)?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO outbox (id, dispatch_key, effect_type, payload, status, claim_id, claimed_at, lease_until, attempts, result, created_at, updated_at) VALUES (?1,?2,?3,?4,'pending',NULL,NULL,NULL,0,NULL,?5,?5)",
@@ -991,7 +1111,7 @@ impl WriteTxn<'_> {
                 "outbox row changed while claiming".to_string(),
             ));
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         fetch_outbox_by_id(self.conn, &id)
     }
 
@@ -1015,6 +1135,233 @@ impl WriteTxn<'_> {
             Some(deadline) if self.now < deadline => Ok(entry),
             _ => Err(StoreError::StaleClaim),
         }
+    }
+
+    /// Claim one specific pending outbox row (caller already checked eligibility).
+    pub fn claim_outbox(
+        &mut self,
+        audit: &AuditRecord,
+        outbox_id: &str,
+        claim_id: &str,
+        lease_ms: i64,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.claim_outbox_inner(audit, outbox_id, claim_id, lease_ms))
+    }
+
+    fn claim_outbox_inner(
+        &mut self,
+        audit: &AuditRecord,
+        outbox_id: &str,
+        claim_id: &str,
+        lease_ms: i64,
+    ) -> Result<OutboxEntry, StoreError> {
+        validate_non_empty("outbox.id", outbox_id)?;
+        validate_non_empty("claim_id", claim_id)?;
+        if lease_ms <= 0 {
+            return Err(validation("lease_ms must be positive"));
+        }
+        let lease_until = self
+            .now
+            .checked_add(lease_ms)
+            .ok_or_else(|| validation("lease deadline overflow"))?;
+        audit.validate()?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE outbox SET status = 'claimed', claim_id = ?1, claimed_at = ?2, lease_until = ?3, attempts = attempts + 1, updated_at = ?2 WHERE id = ?4 AND status = 'pending'",
+                params![claim_id, self.now, lease_until, outbox_id],
+            )
+            .map_err(sql_error)?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "outbox row is not pending".to_string(),
+            ));
+        }
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
+        fetch_outbox_by_id(self.conn, outbox_id)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))
+    }
+
+    /// Requeue a claimed outbox row (stale claim recovery): status pending, claim/lease/result
+    /// cleared. Optional expected claim id fences against concurrent claim changes.
+    pub fn requeue_claimed_outbox(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        expected_claim_id: Option<&str>,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.requeue_claimed_outbox_inner(audit, dispatch_key, expected_claim_id))
+    }
+
+    fn requeue_claimed_outbox_inner(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        expected_claim_id: Option<&str>,
+    ) -> Result<OutboxEntry, StoreError> {
+        audit.validate()?;
+        let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.status != OutboxStatus::Claimed {
+            return Err(StoreError::Conflict(
+                "outbox is not in claimed state".to_string(),
+            ));
+        }
+        if let Some(expected) = expected_claim_id {
+            if entry.claim_id.as_deref() != Some(expected) {
+                return Err(StoreError::StaleClaim);
+            }
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE outbox SET status = 'pending', claim_id = NULL, claimed_at = NULL, lease_until = NULL, result = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'claimed'",
+                params![self.now, entry.id],
+            )
+            .map_err(sql_error)?;
+        if changed != 1 {
+            return Err(StoreError::StaleClaim);
+        }
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
+        fetch_outbox_by_id(self.conn, &entry.id)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))
+    }
+
+    /// Mark a pending/claimed outbox row uncertain; uncertain stays uncertain (idempotent no-op
+    /// with return of current row, only audits on actual transition).
+    pub fn mark_outbox_uncertain(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        reason: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.mark_outbox_uncertain_inner(audit, dispatch_key, reason))
+    }
+
+    fn mark_outbox_uncertain_inner(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        reason: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        validate_non_empty("outbox.reason", reason)?;
+        audit.validate()?;
+        let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.status == OutboxStatus::Uncertain || entry.status == OutboxStatus::Done {
+            return Ok(entry);
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE outbox SET status = 'uncertain', result = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('pending','claimed')",
+                params![reason, self.now, entry.id],
+            )
+            .map_err(sql_error)?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "outbox state changed while marking uncertain".to_string(),
+            ));
+        }
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
+        fetch_outbox_by_id(self.conn, &entry.id)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))
+    }
+
+    /// Close an outbox row as done. With `expected_claim_id` requires that exact current claim
+    /// (live worker fence, lease still validated by `complete_outbox` is separate); with `None`
+    /// allows pending/claimed settlement during recovery. Already done is returned unchanged.
+    pub fn settle_outbox(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        expected_claim_id: Option<&str>,
+        result: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.settle_outbox_inner(audit, dispatch_key, expected_claim_id, result))
+    }
+
+    fn settle_outbox_inner(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        expected_claim_id: Option<&str>,
+        result: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        validate_non_empty("outbox.result", result)?;
+        audit.validate()?;
+        let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if let Some(expected) = expected_claim_id {
+            if entry.status != OutboxStatus::Claimed || entry.claim_id.as_deref() != Some(expected)
+            {
+                return Err(StoreError::StaleClaim);
+            }
+        }
+        if entry.status == OutboxStatus::Done {
+            return Ok(entry);
+        }
+        if entry.status == OutboxStatus::Uncertain {
+            return Err(StoreError::Conflict(
+                "uncertain outbox requires explicit resolution".to_string(),
+            ));
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE outbox SET status = 'done', result = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('pending','claimed')",
+                params![result, self.now, entry.id],
+            )
+            .map_err(sql_error)?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "outbox state changed while settling".to_string(),
+            ));
+        }
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
+        fetch_outbox_by_id(self.conn, &entry.id)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))
+    }
+
+    /// Stop cancellation: pending/claimed outbox becomes done with result "cancelled"; done and
+    /// uncertain stay unchanged (stop with uncertain keeps uncertain visible/blocked).
+    pub fn cancel_outbox(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        result: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.cancel_outbox_inner(audit, dispatch_key, result))
+    }
+
+    fn cancel_outbox_inner(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        result: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        validate_non_empty("outbox.result", result)?;
+        audit.validate()?;
+        let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.status == OutboxStatus::Done || entry.status == OutboxStatus::Uncertain {
+            return Ok(entry);
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE outbox SET status = 'done', result = ?1, updated_at = ?2 WHERE id = ?3 AND status IN ('pending','claimed')",
+                params![result, self.now, entry.id],
+            )
+            .map_err(sql_error)?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "outbox state changed while cancelling".to_string(),
+            ));
+        }
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
+        fetch_outbox_by_id(self.conn, &entry.id)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))
     }
 
     pub fn complete_outbox(
@@ -1046,7 +1393,7 @@ impl WriteTxn<'_> {
         if changed != 1 {
             return Err(StoreError::StaleClaim);
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         fetch_outbox_by_id(self.conn, &entry.id)?
             .ok_or_else(|| StoreError::NotFound("outbox".to_string()))
     }
@@ -1080,7 +1427,7 @@ impl WriteTxn<'_> {
         if changed != 1 {
             return Err(StoreError::StaleClaim);
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         fetch_outbox_by_id(self.conn, &entry.id)?
             .ok_or_else(|| StoreError::NotFound("outbox".to_string()))
     }
@@ -1121,7 +1468,7 @@ impl WriteTxn<'_> {
         if updated.is_empty() {
             return Ok(updated);
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(updated)
     }
 
@@ -1171,7 +1518,7 @@ impl WriteTxn<'_> {
         }
         let resolved = fetch_outbox_by_id(self.conn, &entry.id)?
             .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(resolved)
     }
 
@@ -1205,7 +1552,7 @@ impl WriteTxn<'_> {
         if let Some(execution_id) = &artifact.execution_id {
             validate_execution_card(self.conn, execution_id, &artifact.card_id, "artifact")?;
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO artifacts (id, execution_id, card_id, kind, digest, sha256, size, content, metadata, created_at) VALUES (?1,?2,?3,?4,?5,?5,?6,?7,?8,?9)",
@@ -1252,10 +1599,11 @@ impl WriteTxn<'_> {
     ) -> Result<Selection, StoreError> {
         validate_non_empty("selection.id", &selection.id)?;
         validate_non_empty("selection.card_id", &selection.card_id)?;
+        validate_non_empty("selection.initiator_id", &selection.initiator_id)?;
         validate_non_empty("selection.revision", &selection.revision)?;
         validate_non_empty("selection.revision_sha256", &selection.revision_sha256)?;
         validate_non_empty("selection.digest", &selection.digest)?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO selections (id, card_id, actor_id, initiator_id, approver_id, revision, revision_sha256, digest, self_approved, created_at, updated_at) VALUES (?1,?2,?3,?4,NULL,?5,?6,?7,NULL,?8,?8)",
@@ -1263,7 +1611,7 @@ impl WriteTxn<'_> {
                     selection.id,
                     selection.card_id,
                     self.actor.actor_id,
-                    self.actor.actor_id,
+                    selection.initiator_id,
                     selection.revision,
                     selection.revision_sha256,
                     selection.digest,
@@ -1275,7 +1623,7 @@ impl WriteTxn<'_> {
             id: selection.id,
             card_id: selection.card_id,
             actor_id: self.actor.actor_id.clone(),
-            initiator_id: self.actor.actor_id.clone(),
+            initiator_id: selection.initiator_id,
             approver_id: None,
             revision: selection.revision,
             revision_sha256: selection.revision_sha256,
@@ -1354,7 +1702,7 @@ impl WriteTxn<'_> {
                 ],
             )
             .map_err(sql_error)?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(Approval {
             id: approval.id,
             selection_id: approval.selection_id,
@@ -1406,7 +1754,7 @@ impl WriteTxn<'_> {
                 ],
             )
             .map_err(sql_error)?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(User {
             id: admin.id,
             username: admin.username,
@@ -1454,7 +1802,7 @@ impl WriteTxn<'_> {
                 params![self.now, user_id],
             )
             .map_err(sql_error)?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(User {
             password_hash: new_password_hash.to_string(),
             ..existing
@@ -1498,7 +1846,7 @@ impl WriteTxn<'_> {
         if changed != 1 {
             return Err(StoreError::Conflict("password hash changed".to_string()));
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(User {
             password_hash: new_phc.to_string(),
             ..existing
@@ -1517,7 +1865,7 @@ impl WriteTxn<'_> {
         validate_non_empty("user.id", &user.id)?;
         validate_non_empty("user.username", &user.username)?;
         validate_non_empty("user.password_hash", &user.password_hash)?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO users (id, username, password_hash, role, disabled_at, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -1587,7 +1935,7 @@ impl WriteTxn<'_> {
                 )
                 .map_err(sql_error)?;
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(User {
             disabled_at,
             ..existing
@@ -1649,7 +1997,7 @@ impl WriteTxn<'_> {
                 params![self.now, user_id],
             )
             .map_err(sql_error)?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(User {
             role: new_role,
             ..existing
@@ -1682,7 +2030,7 @@ impl WriteTxn<'_> {
         if user.disabled_at.is_some() {
             return Err(StoreError::Conflict("user is disabled".to_string()));
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO sessions (id, session_hash, user_id, created_at, last_seen_at, expires_at, revoked_at) VALUES (?1,?2,?3,?4,NULL,?5,NULL)",
@@ -1720,7 +2068,7 @@ impl WriteTxn<'_> {
     ) -> Result<Session, StoreError> {
         let existing = fetch_session(self.conn, session_id)?
             .ok_or_else(|| StoreError::NotFound("session".to_string()))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         if existing.revoked_at.is_none() {
             self.conn
                 .execute(
@@ -1753,7 +2101,7 @@ impl WriteTxn<'_> {
         if fetch_user(self.conn, user_id)?.is_none() {
             return Err(StoreError::NotFound("user".to_string()));
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
@@ -1792,7 +2140,7 @@ impl WriteTxn<'_> {
         if user.disabled_at.is_some() {
             return Err(StoreError::Conflict("user is disabled".to_string()));
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO tokens (id, token_hash, user_id, label, created_at, expires_at, revoked_at, last_used_at) VALUES (?1,?2,?3,?4,?5,?6,NULL,NULL)",
@@ -1832,7 +2180,7 @@ impl WriteTxn<'_> {
     ) -> Result<Token, StoreError> {
         let existing = fetch_token(self.conn, token_id)?
             .ok_or_else(|| StoreError::NotFound("token".to_string()))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         if existing.revoked_at.is_none() {
             self.conn
                 .execute(
@@ -1865,7 +2213,7 @@ impl WriteTxn<'_> {
         if fetch_user(self.conn, user_id)?.is_none() {
             return Err(StoreError::NotFound("user".to_string()));
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "UPDATE tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
@@ -1983,7 +2331,7 @@ impl WriteTxn<'_> {
         validate_non_empty("execution.model", &execution.model)?;
         validate_non_empty("execution.dispatch_key", &execution.dispatch_key)?;
         validate_attempt_and_retry(Some(execution.attempt), Some(execution.infra_retry))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO executions (id, card_id, stage, slot, harness, model, attempt, infra_retry, result_status, candidate_sha, state, dispatch_key, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
@@ -2072,7 +2420,7 @@ impl WriteTxn<'_> {
         }
         let execution = fetch_execution(self.conn, &update.id)?
             .ok_or_else(|| StoreError::NotFound("execution".to_string()))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         Ok(execution)
     }
 
@@ -2098,7 +2446,7 @@ impl WriteTxn<'_> {
             &receipt.card_id,
             "receipt",
         )?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO receipts (id, execution_id, card_id, status, payload, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -2140,7 +2488,7 @@ impl WriteTxn<'_> {
         validate_non_empty("score.card_id", &score.card_id)?;
         validate_non_empty("score.category", &score.category)?;
         validate_execution_card(self.conn, &score.execution_id, &score.card_id, "score")?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO scores (id, execution_id, card_id, category, score, evidence, payload, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -2194,7 +2542,7 @@ impl WriteTxn<'_> {
                 ));
             }
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO problems (id, card_id, execution_id, kind, signature, summary, payload, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -2238,7 +2586,7 @@ impl WriteTxn<'_> {
         validate_non_empty("quota.id", &quota.id)?;
         validate_non_empty("quota.harness", &quota.harness)?;
         validate_non_empty("quota.reason", &quota.reason)?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO quotas (id, harness, period_start, period_end, reason, payload, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
@@ -2283,7 +2631,7 @@ impl WriteTxn<'_> {
         validate_non_empty("quota_hold.slot", &hold.slot)?;
         validate_non_empty("quota_hold.harness", &hold.harness)?;
         validate_attempt_and_retry(Some(hold.attempt), Some(hold.infra_retry))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO quota_holds (id, card_id, stage, attempt, slot, harness, infra_retry, reason, until, created_at, released_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL)",
@@ -2331,7 +2679,7 @@ impl WriteTxn<'_> {
     ) -> Result<QuotaHold, StoreError> {
         let existing = fetch_quota_hold(self.conn, hold_id)?
             .ok_or_else(|| StoreError::NotFound("quota hold".to_string()))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         if existing.released_at.is_none() {
             self.conn
                 .execute(
@@ -2366,7 +2714,7 @@ impl WriteTxn<'_> {
         validate_non_empty("quota_closure.slot", &closure.slot)?;
         validate_non_empty("quota_closure.harness", &closure.harness)?;
         validate_attempt_and_retry(Some(closure.attempt), Some(closure.infra_retry))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
+        insert_audit(self.conn, &self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "INSERT INTO quota_closures (id, card_id, stage, attempt, slot, harness, infra_retry, reason, until, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -2419,7 +2767,7 @@ impl Store {
             let (result, failed) = {
                 let mut txn = WriteTxn {
                     conn,
-                    actor: &actor,
+                    actor: actor.clone(),
                     now,
                     failed: false,
                 };
@@ -2499,7 +2847,7 @@ mod unit_tests {
         let actor = ActorContext::new("unit-actor", ActorKind::Human, Origin::Cli);
         let mut txn = WriteTxn {
             conn: &mut conn,
-            actor: &actor,
+            actor: actor.clone(),
             now: 0,
             failed: false,
         };
@@ -2519,7 +2867,7 @@ mod unit_tests {
         let actor = ActorContext::new("unit-actor", ActorKind::Human, Origin::Cli);
         let mut txn = WriteTxn {
             conn: &mut conn,
-            actor: &actor,
+            actor: actor.clone(),
             now: 0,
             failed: false,
         };

@@ -1,0 +1,430 @@
+//! Atomic create-only fake-effect witness under `state_dir/fake-effects/`.
+//!
+//! Final file name is `sha256(dispatch_key)` (64 lowercase hex); publication writes a complete
+//! JSON record to a `.tmp-*` 0600 file (fsync), hard-links it to the final path (atomic
+//! create-only), fsyncs the directory and removes the temp. Final files are never edited.
+//! Classification distinguishes proven absent (temps don't count), valid, and indeterminate
+//! (any present unreadable/invalid/truncated/hard-linked/symlink final).
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::hooks::{EngineHooks, HookAction};
+
+pub const EFFECTS_DIRNAME: &str = "fake-effects";
+pub const RECORD_MAGIC: &str = "patrol-fake-effect-v1";
+pub const RECORD_VERSION: u32 = 1;
+pub const MAX_RECORD_BYTES: u64 = 64 * 1024;
+const MAX_DISPATCH_KEY_BYTES: usize = 512;
+const MAX_EXECUTION_ID_BYTES: usize = 256;
+const MAX_RESULT_BYTES: usize = 8192;
+
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64"
+    ))
+))]
+compile_error!("unsupported Linux architecture for witness O_NOFOLLOW");
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("unsupported target OS for witness");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessError {
+    Io,
+    InvalidDirectory,
+    InvalidRecord,
+}
+
+impl std::fmt::Display for WitnessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WitnessError::Io => write!(f, "witness I/O failed"),
+            WitnessError::InvalidDirectory => write!(f, "witness directory invalid"),
+            WitnessError::InvalidRecord => write!(f, "witness record invalid"),
+        }
+    }
+}
+
+impl std::error::Error for WitnessError {}
+
+/// Durable fake effect record persisted once per dispatch key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessRecord {
+    pub version: u32,
+    pub magic: String,
+    pub dispatch_key: String,
+    pub execution_id: String,
+    pub result: String,
+    pub result_sha256: String,
+    pub checksum: String,
+}
+
+/// Classification of a witness final path. Absent means the final path does not exist (residual
+/// temps are ignored); Indeterminate means a final entry exists but is not a valid record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessState {
+    Absent,
+    Valid(WitnessRecord),
+    Indeterminate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Published(WitnessRecord),
+    ExistingValid(WitnessRecord),
+    Indeterminate,
+    Aborted,
+}
+
+fn record_checksum(
+    dispatch_key: &str,
+    execution_id: &str,
+    result: &str,
+    result_sha256: &str,
+) -> String {
+    let material = format!(
+        "{RECORD_MAGIC}\0{RECORD_VERSION}\0{dispatch_key}\0{execution_id}\0{result}\0{result_sha256}"
+    );
+    patrol_store::sha256_hex(material.as_bytes())
+}
+
+impl WitnessRecord {
+    pub fn new(dispatch_key: &str, execution_id: &str, result: &str) -> Self {
+        let result_sha256 = patrol_store::sha256_hex(result.as_bytes());
+        let checksum = record_checksum(dispatch_key, execution_id, result, &result_sha256);
+        Self {
+            version: RECORD_VERSION,
+            magic: RECORD_MAGIC.to_string(),
+            dispatch_key: dispatch_key.to_string(),
+            execution_id: execution_id.to_string(),
+            result: result.to_string(),
+            result_sha256,
+            checksum,
+        }
+    }
+
+    pub fn is_valid_for(&self, expected_dispatch_key: &str) -> bool {
+        if self.version != RECORD_VERSION || self.magic != RECORD_MAGIC {
+            return false;
+        }
+        if self.dispatch_key.is_empty()
+            || self.dispatch_key.len() > MAX_DISPATCH_KEY_BYTES
+            || self.dispatch_key != expected_dispatch_key
+            || self.execution_id.is_empty()
+            || self.execution_id.len() > MAX_EXECUTION_ID_BYTES
+            || self.result.is_empty()
+            || self.result.len() > MAX_RESULT_BYTES
+        {
+            return false;
+        }
+        if self.result_sha256.len() != 64
+            || !self
+                .result_sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            || self.result_sha256 != patrol_store::sha256_hex(self.result.as_bytes())
+        {
+            return false;
+        }
+        let expected = record_checksum(
+            &self.dispatch_key,
+            &self.execution_id,
+            &self.result,
+            &self.result_sha256,
+        );
+        self.checksum.len() == 64
+            && self
+                .checksum
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && self.checksum == expected
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectWitness {
+    state_dir: PathBuf,
+    uid: u32,
+}
+
+impl EffectWitness {
+    pub fn new(state_dir: &Path, uid: u32) -> Self {
+        Self {
+            state_dir: state_dir.to_path_buf(),
+            uid,
+        }
+    }
+
+    pub fn dir(&self) -> PathBuf {
+        self.state_dir.join(EFFECTS_DIRNAME)
+    }
+
+    pub fn final_path(&self, dispatch_key: &str) -> PathBuf {
+        self.dir()
+            .join(patrol_store::sha256_hex(dispatch_key.as_bytes()))
+    }
+
+    fn validate_state_dir(&self) -> Result<(), WitnessError> {
+        let meta =
+            fs::symlink_metadata(&self.state_dir).map_err(|_| WitnessError::InvalidDirectory)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.permissions().mode() & 0o777 != 0o700
+            || meta.uid() != self.uid
+        {
+            return Err(WitnessError::InvalidDirectory);
+        }
+        Ok(())
+    }
+
+    fn validate_dir_meta(&self, path: &Path) -> Result<(), WitnessError> {
+        let meta = fs::symlink_metadata(path).map_err(|_| WitnessError::InvalidDirectory)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.permissions().mode() & 0o777 != 0o700
+            || meta.uid() != self.uid
+        {
+            return Err(WitnessError::InvalidDirectory);
+        }
+        Ok(())
+    }
+
+    fn ensure_dir(&self) -> Result<PathBuf, WitnessError> {
+        self.validate_state_dir()?;
+        let dir = self.dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => self.validate_dir_meta(&dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(WitnessError::Io),
+                }
+                self.validate_dir_meta(&dir)?;
+            }
+            Err(_) => return Err(WitnessError::InvalidDirectory),
+        }
+        Ok(dir)
+    }
+
+    /// Clean residual `.tmp-*` files at boot under `patrol.lock` before classifying finals.
+    /// Returns the number of temp files removed; an absent effects dir is already clean.
+    pub fn cleanup_temps(&self) -> Result<usize, WitnessError> {
+        self.validate_state_dir()?;
+        let dir = self.dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(_) => return Err(WitnessError::InvalidDirectory),
+        }
+        self.validate_dir_meta(&dir)?;
+        let mut removed = 0usize;
+        let entries = fs::read_dir(&dir).map_err(|_| WitnessError::InvalidDirectory)?;
+        for entry in entries {
+            let entry = entry.map_err(|_| WitnessError::Io)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(".tmp-") {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|_| WitnessError::Io)?;
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != self.uid {
+                return Err(WitnessError::InvalidDirectory);
+            }
+            fs::remove_file(&path).map_err(|_| WitnessError::Io)?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    /// Classify the final witness path for `dispatch_key`.
+    pub fn classify(&self, dispatch_key: &str) -> WitnessState {
+        if self.validate_state_dir().is_err() {
+            return WitnessState::Indeterminate;
+        }
+        let dir = self.dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => {
+                if self.validate_dir_meta(&dir).is_err() {
+                    return WitnessState::Indeterminate;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return WitnessState::Absent;
+            }
+            Err(_) => return WitnessState::Indeterminate,
+        }
+        let path = self.final_path(dispatch_key);
+        let before = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return WitnessState::Absent;
+            }
+            Err(_) => return WitnessState::Indeterminate,
+        };
+        if before.file_type().is_symlink()
+            || !before.is_file()
+            || before.permissions().mode() & 0o777 != 0o600
+            || before.uid() != self.uid
+            || before.nlink() != 1
+            || before.len() > MAX_RECORD_BYTES
+        {
+            return WitnessState::Indeterminate;
+        }
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(_) => return WitnessState::Indeterminate,
+        };
+        let after = match file.metadata() {
+            Ok(meta) => meta,
+            Err(_) => return WitnessState::Indeterminate,
+        };
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || after.nlink() != 1
+            || after.permissions().mode() & 0o777 != 0o600
+            || after.uid() != self.uid
+            || after.len() > MAX_RECORD_BYTES
+        {
+            return WitnessState::Indeterminate;
+        }
+        let mut bytes = Vec::new();
+        if Read::take(&mut file, MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_RECORD_BYTES
+        {
+            return WitnessState::Indeterminate;
+        }
+        match serde_json::from_slice::<WitnessRecord>(&bytes) {
+            Ok(record) if record.is_valid_for(dispatch_key) => WitnessState::Valid(record),
+            _ => WitnessState::Indeterminate,
+        }
+    }
+
+    /// Publish the witness atomically/create-only. The caller holds the shared effect gate and
+    /// performs no SQLite transaction during publication. Hooks let tests pause/abort at exact
+    /// write/link boundaries; production hooks always continue.
+    pub fn publish(
+        &self,
+        dispatch_key: &str,
+        execution_id: &str,
+        result: &str,
+        hooks: &dyn EngineHooks,
+    ) -> Result<PublishOutcome, WitnessError> {
+        let dir = self.ensure_dir()?;
+        let record = WitnessRecord::new(dispatch_key, execution_id, result);
+        if !record.is_valid_for(dispatch_key) {
+            return Err(WitnessError::InvalidRecord);
+        }
+        let bytes = serde_json::to_vec(&record).map_err(|_| WitnessError::InvalidRecord)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(WitnessError::InvalidRecord);
+        }
+        let final_path = self.final_path(dispatch_key);
+        let mut temp_path = None;
+        for _ in 0..8 {
+            let suffix = patrol_auth::random_hex_bytes(8).map_err(|_| WitnessError::Io)?;
+            let candidate = dir.join(format!(".tmp-{}-{suffix}", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(O_NOFOLLOW)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    temp_path = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(WitnessError::Io),
+            }
+        }
+        let Some((temp_path, mut file)) = temp_path else {
+            return Err(WitnessError::Io);
+        };
+        let meta = file.metadata().map_err(|_| WitnessError::Io)?;
+        if !meta.is_file()
+            || meta.permissions().mode() & 0o777 != 0o600
+            || meta.nlink() != 1
+            || meta.uid() != self.uid
+        {
+            let _ = fs::remove_file(&temp_path);
+            return Err(WitnessError::InvalidDirectory);
+        }
+        let mid = bytes.len() / 2;
+        if file.write_all(&bytes[..mid]).is_err() || file.flush().is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            return Err(WitnessError::Io);
+        }
+        match hooks.witness_mid_write(&temp_path, &final_path) {
+            HookAction::Continue => {}
+            HookAction::Abort => return Ok(PublishOutcome::Aborted),
+        }
+        if file.write_all(&bytes[mid..]).is_err() || file.sync_all().is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            return Err(WitnessError::Io);
+        }
+        drop(file);
+        match hooks.witness_before_link(&temp_path, &final_path) {
+            HookAction::Continue => {}
+            HookAction::Abort => return Ok(PublishOutcome::Aborted),
+        }
+        match fs::hard_link(&temp_path, &final_path) {
+            Ok(()) => {
+                match hooks.witness_after_link(&temp_path, &final_path) {
+                    HookAction::Continue => {}
+                    HookAction::Abort => return Ok(PublishOutcome::Aborted),
+                }
+                if let Ok(dir_file) = File::open(&dir) {
+                    let _ = dir_file.sync_all();
+                }
+                let _ = fs::remove_file(&temp_path);
+                Ok(PublishOutcome::Published(record))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let classification = self.classify(dispatch_key);
+                let _ = fs::remove_file(&temp_path);
+                match classification {
+                    WitnessState::Valid(existing) => Ok(PublishOutcome::ExistingValid(existing)),
+                    _ => Ok(PublishOutcome::Indeterminate),
+                }
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&temp_path);
+                Err(WitnessError::Io)
+            }
+        }
+    }
+}

@@ -515,7 +515,9 @@ fn admission_timeout_under_defaults_returns_503_retry_after_before_connection_de
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 match receiver.recv_timeout(remaining) {
                     Ok(item) => {
-                        if item.2.as_deref() == Some("1") {
+                        if item.2.as_deref() == Some("1")
+                            && item.1.contains("admission queue timed out")
+                        {
                             saw_admission_timeout = true;
                         }
                         responses.push(item);
@@ -550,16 +552,25 @@ fn admission_timeout_under_defaults_returns_503_retry_after_before_connection_de
                 *status == 503 || *status == 200,
                 "unexpected status {status}: {body}"
             );
-            if retry_after.as_deref() == Some("1") {
+            if body.contains("admission queue timed out") {
+                assert_eq!(retry_after.as_deref(), Some("1"), "{body}");
                 retry_after_count += 1;
-                assert!(body.contains("unavailable"), "{body}");
-                assert!(body.contains("admission queue timed out"), "{body}");
+            } else if body.contains("service unavailable") {
+                // Store Busy while the external writer holds the lock also maps to 503 with
+                // Retry-After: 1; it is distinct from the admission queue timeout body.
+                assert_eq!(retry_after.as_deref(), Some("1"), "{body}");
             }
         }
         assert!(
             retry_after_count >= 1,
             "expected at least one admission timeout 503 with Retry-After: 1"
         );
+        // Busy 503s from the external writer lock must still carry Retry-After: 1.
+        for (status, body, retry_after) in &responses {
+            if *status == 503 && body.contains("service unavailable") {
+                assert_eq!(retry_after.as_deref(), Some("1"), "{body}");
+            }
+        }
 
         // Permits/jobs recover after the external lock is released.
         let mut recovered = false;
@@ -576,6 +587,105 @@ fn admission_timeout_under_defaults_returns_503_retry_after_before_connection_de
             recovered,
             "server did not recover after queue timeout/writer unlock"
         );
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn busy_store_503_includes_retry_after() {
+    run_async(async {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = TestDir::new("stress-busy-retry");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let pat = pat_for(addr, "admin", "admin-password-123");
+        let external = rusqlite::Connection::open(state.join("patrol.db")).unwrap();
+        external.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let response = get_board(addr, &pat);
+        let elapsed = started.elapsed();
+        external.execute_batch("ROLLBACK").unwrap();
+        drop(external);
+        assert_eq!(response.status, 503, "{}", response.body_text());
+        assert_eq!(
+            response.header("retry-after"),
+            Some("1"),
+            "busy store 503 must carry Retry-After"
+        );
+        assert_eq!(response.json()["error"]["code"], "unavailable");
+        assert!(
+            !response.body_text().contains("admission queue timed out"),
+            "expected Busy 503, not admission timeout: {}",
+            response.body_text()
+        );
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < DEFAULT_ADMISSION_TIMEOUT, "{elapsed:?}");
+        let mut recovered = false;
+        for _ in 0..200 {
+            if let Ok(next) = std::panic::catch_unwind(|| get_board(addr, &pat)) {
+                if next.status == 200 {
+                    recovered = true;
+                    break;
+                }
+            }
+            std::thread::yield_now();
+        }
+        assert!(recovered);
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn health_is_not_queued_behind_saturated_admission_permits() {
+    run_async(async {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = TestDir::new("stress-health-bypass");
+        let state = dir.state();
+        seed_admin(&state);
+        let mut config = ServerConfig::new(&state, 0);
+        config.max_readers = 1;
+        config.admission_timeout = Duration::from_millis(5);
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let pat = pat_for(addr, "admin", "admin-password-123");
+        let external = rusqlite::Connection::open(state.join("patrol.db")).unwrap();
+        external.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let barrier = Arc::new(Barrier::new(9));
+        let mut health_statuses = Vec::new();
+        let board_statuses: Vec<u16> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let barrier = barrier.clone();
+                let pat = pat.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    get_board(addr, &pat).status
+                }));
+            }
+            barrier.wait();
+            // While the writer lock keeps the single permit occupied, stateless health must keep
+            // answering 200; if health were queued behind admission it would time out with 503.
+            for _ in 0..200 {
+                let health = request_with_host(addr, "GET", "/api/health", Some(&host), &[], None);
+                health_statuses.push(health.status);
+            }
+            let _ = external.execute_batch("ROLLBACK");
+            drop(external);
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        assert!(
+            health_statuses.iter().all(|status| *status == 200),
+            "health must bypass admission queue: {health_statuses:?}"
+        );
+        assert!(board_statuses
+            .iter()
+            .all(|status| *status == 200 || *status == 503));
         server.shutdown().await;
     });
 }

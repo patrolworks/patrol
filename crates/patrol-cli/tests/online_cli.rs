@@ -203,9 +203,13 @@ fn login_add_show_board_with_daemon_lock_and_init_alias() {
         assert!(meta.is_file());
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(meta.nlink(), 1);
+        let pat_file_contents = fs::read_to_string(&token_file).unwrap();
+        assert_eq!(pat_file_contents, format!("{raw_pat}\n"));
+        assert!(pat_file_contents.ends_with('\n'));
         assert_eq!(
-            fs::read_to_string(&token_file).unwrap(),
-            format!("{raw_pat}\n")
+            pat_file_contents.matches('\n').count(),
+            1,
+            "exactly one final newline"
         );
 
         // Login non-TTY refuses without prompting or issuing.
@@ -976,7 +980,15 @@ fn has_raw_unsafe_output_char(text: &str) -> bool {
         (ch.is_control() && ch != '\n')
             || matches!(
                 code,
-                0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF
+                0x00AD
+                    | 0x061C
+                    | 0x180E
+                    | 0x200B..=0x200F
+                    | 0x2028..=0x202E
+                    | 0x2060..=0x206F
+                    | 0xFEFF
+                    | 0xFFF9..=0xFFFB
+                    | 0xE0000..=0xE007F
             )
     })
 }
@@ -1146,13 +1158,33 @@ fn online_outputs_escape_bidi_c1_line_separator_and_zero_width() {
             &["admin-password-123"],
         );
         assert!(result.is_ok(), "{result:?}");
-        let evil = "\u{202e}\u{009b}\u{2028}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}";
+        let evil = "\u{202e}\u{009b}\u{2028}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\u{061c}\u{00ad}\u{180e}\u{fff9}\u{e0041}";
         let repo = format!("repo{evil}");
         let title = format!("Title{evil}end");
         let escaped_needles = [
-            "\\u202e", "\\u009b", "\\u2028", "\\u200e", "\\u200f", "\\u202a", "\\u202b", "\\u202c",
-            "\\u202d", "\\u2066", "\\u2067", "\\u2068", "\\u2069", "\\u200b", "\\u200c", "\\u200d",
-            "\\u2060", "\\ufeff",
+            "\\u202e",
+            "\\u009b",
+            "\\u2028",
+            "\\u200e",
+            "\\u200f",
+            "\\u202a",
+            "\\u202b",
+            "\\u202c",
+            "\\u202d",
+            "\\u2066",
+            "\\u2067",
+            "\\u2068",
+            "\\u2069",
+            "\\u200b",
+            "\\u200c",
+            "\\u200d",
+            "\\u2060",
+            "\\ufeff",
+            "\\u061c",
+            "\\u00ad",
+            "\\u180e",
+            "\\ufff9",
+            "\\udb40\\udc41",
         ];
         // add output
         let add = run_binary(
@@ -1250,9 +1282,9 @@ fn online_outputs_escape_bidi_c1_line_separator_and_zero_width() {
 }
 
 #[test]
-fn online_cli_add_payload_preserves_large_integers_negative_and_floats() {
+fn online_cli_payload_rejects_unrepresentable_and_preserves_supported() {
     run_async(async {
-        let dir = TestDir::new("online-big-payload");
+        let dir = TestDir::new("online-payload-numbers");
         let state = dir.state();
         bootstrap_state(&dir, &state);
         let server = start(ServerConfig::new(&state, 0)).await.unwrap();
@@ -1272,8 +1304,40 @@ fn online_cli_add_payload_preserves_large_integers_negative_and_floats() {
             &["admin-password-123"],
         );
         assert!(result.is_ok(), "{result:?}");
-        let payload = r#"{"big":123456789012345678901234567890,"neg":-123456789012345678901234567890,"float":1.5}"#;
-        let output = run_binary(
+        for (index, payload) in [
+            r#"{"big":123456789012345678901234567890}"#,
+            r#"{"neg":-123456789012345678901234567890}"#,
+            r#"{"huge":1e400}"#,
+            r#"{"huge":-1e400}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let output = run_binary(
+                &[
+                    "add",
+                    "--url",
+                    &server.url(),
+                    "--token-file",
+                    token_file.to_str().unwrap(),
+                    "--repo",
+                    "bad-payload",
+                    "--key",
+                    &format!("BAD{index}"),
+                    "--title",
+                    "Bad",
+                    "--payload",
+                    payload,
+                ],
+                &[],
+            );
+            assert_eq!(output.status.code(), Some(1), "{payload}");
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("precision loss"), "{payload}: {stderr}");
+            assert!(!stderr.contains("patrol_pat_"));
+        }
+        let valid = run_binary(
             &[
                 "add",
                 "--url",
@@ -1287,28 +1351,58 @@ fn online_cli_add_payload_preserves_large_integers_negative_and_floats() {
                 "--title",
                 "Big CLI",
                 "--payload",
-                payload,
+                r#"{"a":1.10,"b":1.50,"c":-5,"d":18446744073709551615}"#,
             ],
             &[],
         );
         assert!(
-            output.status.success(),
+            valid.status.success(),
             "{}",
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&valid.stderr)
         );
-        let json: serde_json::Value =
-            serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim()).unwrap();
-        let card_id = json["card"]["id"].as_str().unwrap().to_string();
+        let valid_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(valid.stdout).unwrap().trim()).unwrap();
+        let valid_id = valid_json["card"]["id"].as_str().unwrap().to_string();
+        let sentinel = run_binary(
+            &[
+                "add",
+                "--url",
+                &server.url(),
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--repo",
+                "big-cli",
+                "--key",
+                "SENT",
+                "--title",
+                "Sentinel CLI",
+                "--payload",
+                r#"{"$serde_json::private::Number":"7"}"#,
+            ],
+            &[],
+        );
+        assert!(
+            sentinel.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sentinel.stderr)
+        );
+        let sentinel_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(sentinel.stdout).unwrap().trim()).unwrap();
+        let sentinel_id = sentinel_json["card"]["id"].as_str().unwrap().to_string();
         server.shutdown().await;
         let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
         let view = store.read_view().unwrap();
-        let card = view.card_by_id(&card_id).unwrap().unwrap();
+        assert_eq!(view.cards_by_repo("bad-payload").unwrap().len(), 0);
+        let card = view.card_by_id(&valid_id).unwrap().unwrap();
         assert_eq!(
             card.payload,
-            r#"{"big":123456789012345678901234567890,"float":1.5,"neg":-123456789012345678901234567890}"#,
-            "CLI/server must preserve arbitrary precision integers exactly"
+            r#"{"a":1.1,"b":1.5,"c":-5,"d":18446744073709551615}"#
         );
-        assert!(!card.payload.contains("e+"));
+        let sentinel_card = view.card_by_id(&sentinel_id).unwrap().unwrap();
+        assert_eq!(
+            sentinel_card.payload,
+            r#"{"$serde_json::private::Number":"7"}"#
+        );
         drop(view);
         drop(store);
     });
@@ -1483,5 +1577,388 @@ fn add_error_shows_generated_request_id_and_retry_replays_same_card() {
         assert_eq!(request.action, "card.add");
         drop(view);
         drop(store);
+    });
+}
+
+#[test]
+fn cli_rejects_oversized_daemon_response_instead_of_truncating_to_success() {
+    let dir = TestDir::new("online-response-cap");
+    let uid = dir.uid();
+    let token_file = dir.path.join("pat.token");
+    write_pat_file(&token_file, uid);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake_addr = listener.local_addr().unwrap();
+    let body_len = 1024 * 1024 + 1;
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept fake client");
+        let _ = read_one_http_request(&mut stream);
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut remaining = body_len;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len());
+            match stream.write_all(&chunk[..take]) {
+                Ok(()) => remaining -= take,
+                Err(_) => break,
+            }
+        }
+        let _ = stream.flush();
+    });
+    let output = run_binary(
+        &[
+            "board",
+            "--url",
+            &format!("http://{fake_addr}"),
+            "--token-file",
+            token_file.to_str().unwrap(),
+            "--repo",
+            "r",
+        ],
+        &[],
+    );
+    let _ = server_thread.join();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "oversize response must not print/truncate to success"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("maximum size"), "{stderr}");
+    assert!(!stderr.contains("patrol_pat_"));
+}
+
+#[test]
+fn online_cli_start_stop_retry_approve_and_conflict_display() {
+    run_async(async {
+        let dir = TestDir::new("online-card-commands");
+        let state = dir.state();
+        bootstrap_state(&dir, &state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let url = server.url();
+        let token_file = dir.path.join("admin.token");
+        let (result, _, _) = run_lib(
+            &[
+                "login",
+                "--url",
+                &url,
+                "--username",
+                "admin",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ],
+            dir.uid(),
+            true,
+            &["admin-password-123"],
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let token_path = token_file.to_str().unwrap();
+        let add = run_binary(
+            &[
+                "add",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--repo",
+                "cli-cmd",
+                "--key",
+                "CMD",
+                "--title",
+                "CLI Command",
+            ],
+            &[],
+        );
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let add_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(add.stdout).unwrap().trim()).unwrap();
+        let card_id = add_json["card"]["id"].as_str().unwrap().to_string();
+        let start = run_binary(
+            &[
+                "start",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--card-id",
+                &card_id,
+                "--expected-version",
+                "0",
+                "--request-id",
+                "cli-start-1",
+            ],
+            &[],
+        );
+        assert!(
+            start.status.success(),
+            "{}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let start_out = String::from_utf8(start.stdout).unwrap();
+        assert!(!start_out.contains("patrol_pat_"));
+        let start_json: serde_json::Value = serde_json::from_str(start_out.trim()).unwrap();
+        assert_eq!(start_json["card"]["state"], "running");
+        assert_eq!(start_json["card"]["version"], 1);
+        assert_eq!(
+            start_json["dispatch_key"],
+            format!("{card_id}:spec:a0:fake")
+        );
+        // Replay same start id returns identical body.
+        let replay = run_binary(
+            &[
+                "start",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--id",
+                &card_id,
+                "--version",
+                "0",
+                "--request-id",
+                "cli-start-1",
+            ],
+            &[],
+        );
+        assert!(
+            replay.status.success(),
+            "{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        assert_eq!(String::from_utf8(replay.stdout).unwrap(), start_out);
+
+        // Poll show until awaiting-approval.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let awaiting = loop {
+            let show = run_binary(
+                &[
+                    "show",
+                    "--url",
+                    &url,
+                    "--token-file",
+                    token_path,
+                    "--card-id",
+                    &card_id,
+                ],
+                &[],
+            );
+            assert!(show.status.success());
+            let text = String::from_utf8(show.stdout).unwrap();
+            let json: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+            if json["card"]["state"] == "awaiting-approval" {
+                break json;
+            }
+            if Instant::now() > deadline {
+                panic!("card not awaiting-approval: {text}");
+            }
+        };
+        let selection_id = awaiting["selection_id"].as_str().unwrap().to_string();
+        let digest = awaiting["digest"].as_str().unwrap().to_string();
+        assert_eq!(awaiting["card"]["version"], 2);
+        // Digest mismatch -> conflict display with card state/version and request_id.
+        let wrong_approve = run_binary(
+            &[
+                "approve",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--card-id",
+                &card_id,
+                "--expected-version",
+                "2",
+                "--selection-id",
+                &selection_id,
+                "--digest",
+                &"0".repeat(64),
+            ],
+            &[],
+        );
+        assert_eq!(wrong_approve.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&wrong_approve.stderr);
+        assert!(stderr.contains("invalid_transition"), "{stderr}");
+        assert!(stderr.contains("state=awaiting-approval"), "{stderr}");
+        assert!(stderr.contains("version=2"), "{stderr}");
+        assert!(stderr.contains("request_id="), "{stderr}");
+        assert!(!stderr.contains("patrol_pat_"));
+        let approve = run_binary(
+            &[
+                "approve",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--card-id",
+                &card_id,
+                "--expected-version",
+                "2",
+                "--selection-id",
+                &selection_id,
+                "--digest",
+                &digest,
+                "--request-id",
+                "cli-approve-1",
+            ],
+            &[],
+        );
+        assert!(
+            approve.status.success(),
+            "{}",
+            String::from_utf8_lossy(&approve.stderr)
+        );
+        let approve_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(approve.stdout).unwrap().trim()).unwrap();
+        assert_eq!(approve_json["card"]["state"], "done");
+        assert_eq!(approve_json["card"]["version"], 3);
+        assert_eq!(approve_json["self_approved"], true);
+
+        // Failed attempt 0 via CLI payload trigger -> retry attempt 1 -> stop awaiting-approval.
+        let fail_add = run_binary(
+            &[
+                "add",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--repo",
+                "cli-cmd",
+                "--key",
+                "RETRY",
+                "--title",
+                "Retry Card",
+                "--payload",
+                r#"{"fake_fail_attempt":0}"#,
+            ],
+            &[],
+        );
+        assert!(
+            fail_add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fail_add.stderr)
+        );
+        let fail_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(fail_add.stdout).unwrap().trim()).unwrap();
+        let retry_card = fail_json["card"]["id"].as_str().unwrap().to_string();
+        let start_fail = run_binary(
+            &[
+                "start",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--card-id",
+                &retry_card,
+                "--expected-version",
+                "0",
+            ],
+            &[],
+        );
+        assert!(start_fail.status.success());
+        let blocked = loop {
+            let show = run_binary(
+                &[
+                    "show",
+                    "--url",
+                    &url,
+                    "--token-file",
+                    token_path,
+                    "--id",
+                    &retry_card,
+                ],
+                &[],
+            );
+            let json: serde_json::Value =
+                serde_json::from_str(String::from_utf8(show.stdout).unwrap().trim()).unwrap();
+            if json["card"]["state"] == "blocked" {
+                break json;
+            }
+            if Instant::now() > deadline {
+                panic!("card not blocked: {json}");
+            }
+        };
+        assert_eq!(blocked["executions"][0]["state"], "failed");
+        let retry = run_binary(
+            &[
+                "retry",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--card-id",
+                &retry_card,
+                "--expected-version",
+                "2",
+            ],
+            &[],
+        );
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        let retry_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(retry.stdout).unwrap().trim()).unwrap();
+        assert_eq!(retry_json["card"]["state"], "running");
+        assert_eq!(retry_json["card"]["attempt"], 1);
+        assert_eq!(
+            retry_json["dispatch_key"],
+            format!("{retry_card}:spec:a1:fake")
+        );
+        // Wait awaiting-approval then stop via CLI.
+        let stop_version = loop {
+            let show = run_binary(
+                &[
+                    "show",
+                    "--url",
+                    &url,
+                    "--token-file",
+                    token_path,
+                    "--id",
+                    &retry_card,
+                ],
+                &[],
+            );
+            let json: serde_json::Value =
+                serde_json::from_str(String::from_utf8(show.stdout).unwrap().trim()).unwrap();
+            if json["card"]["state"] == "awaiting-approval" {
+                break json["card"]["version"].as_i64().unwrap();
+            }
+            if Instant::now() > deadline {
+                panic!("retry card not awaiting-approval: {json}");
+            }
+        };
+        let stop = run_binary(
+            &[
+                "stop",
+                "--url",
+                &url,
+                "--token-file",
+                token_path,
+                "--card-id",
+                &retry_card,
+                "--expected-version",
+                &stop_version.to_string(),
+            ],
+            &[],
+        );
+        assert!(
+            stop.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+        let stop_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(stop.stdout).unwrap().trim()).unwrap();
+        assert_eq!(stop_json["card"]["state"], "stopped");
+        assert_eq!(stop_json["card"]["version"], stop_version + 1);
+        server.shutdown().await;
     });
 }

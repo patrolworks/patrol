@@ -9,11 +9,21 @@ use patrol_auth::{
     validate_host, validate_login_headers, validate_origin_required, Action, AuthError, Principal,
     RequestContext, ValidatedHost,
 };
+use patrol_engine::{
+    dispatch_key as fake_dispatch_key, next_attempt as fake_next_attempt, FAKE_HARNESS, FAKE_MODEL,
+    FAKE_SLOT, FAKE_STAGE,
+};
+use patrol_kernel::{
+    apply_intent, CardCursor, CardIntent, CardState as KernelCardState, Command, CommandKind,
+    Stage as KernelStage,
+};
 use patrol_store::{
-    AddCardOutcome, Card, CardKind, CardState, NewCard, RequestInput, StoreError,
-    Token as StoreToken, UserRole,
+    AddCardOutcome, AuditRecord, Card, CardKind, CardState, CardUpdate, ExecState, Execution,
+    ExecutionUpdate, NewApproval, NewCard, NewExecution, NewOutbox, RequestInput,
+    Stage as StoreStage, StoreError, Token as StoreToken, UserRole,
 };
 
+use crate::hooks::{EngineCheckpoint, HookAction};
 use crate::server::{api_error_response, AppState, MAX_BOARD_LIMIT, MAX_BODY_BYTES};
 use crate::wire::{
     as_strs, csrf_values, extract_session_cookie, header_values, parse_bearer, parse_query,
@@ -80,6 +90,18 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
         ("POST", "/api/auth/tokens/revoke") => handle_token_revoke_body(state, &request, now),
         ("POST", "/api/auth/tokens/revoke-all") => handle_tokens_revoke_all(state, &request, now),
         ("POST", "/api/cards") => handle_add_card(state, &request, now),
+        ("POST", path) if card_command_target(path, "/start").is_some() => {
+            handle_launch_card(state, &request, now, LaunchKind::Start)
+        }
+        ("POST", path) if card_command_target(path, "/retry").is_some() => {
+            handle_launch_card(state, &request, now, LaunchKind::Retry)
+        }
+        ("POST", path) if card_command_target(path, "/stop").is_some() => {
+            handle_stop_card(state, &request, now)
+        }
+        ("POST", path) if card_command_target(path, "/approve").is_some() => {
+            handle_approve_card(state, &request, now)
+        }
         ("GET", "/api/board") => handle_board(state, &request, now),
         ("GET", path) if path.starts_with("/api/cards/") => handle_show_card(state, &request, now),
         ("POST", path) if path.starts_with("/api/auth/tokens/") => {
@@ -171,6 +193,12 @@ fn map_auth_error(error: AuthError) -> ApiResponse {
         AuthError::Store(StoreError::Conflict(_)) | AuthError::Store(StoreError::StaleClaim) => {
             error_response(status, "invalid_transition", "conflict")
         }
+        AuthError::Store(StoreError::Busy) => api_error_response(
+            status,
+            "unavailable",
+            "service unavailable",
+            Some(("retry-after", "1".to_string())),
+        ),
         _ => match status {
             500 => error_response(500, "internal", "internal error"),
             503 => error_response(503, "unavailable", "service unavailable"),
@@ -253,9 +281,66 @@ fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiResponse> {
     validate_content_type_json(&refs).map_err(map_auth_error)
 }
 
+/// Validate every raw JSON number token before serde_json parses it: integers must fit i64/u64
+/// and decimal/exponent numbers must be finite f64. This rejects (400) silent precision loss
+/// (e.g. 30-digit integers or 1e400) without enabling `serde_json`'s shared `arbitrary_precision`
+/// feature (which would alter the frozen `patrol-contracts` parsing behavior).
+fn validate_json_numbers(input: &[u8]) -> Result<(), ()> {
+    let mut index = 0usize;
+    let mut in_string = false;
+    while index < input.len() {
+        let byte = input[index];
+        if in_string {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let start = index;
+            while index < input.len()
+                && matches!(input[index], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                index += 1;
+            }
+            let token = std::str::from_utf8(&input[start..index]).map_err(|_| ())?;
+            if token.contains(['.', 'e', 'E']) {
+                let mantissa = token.split(['e', 'E']).next().unwrap_or(token);
+                let mantissa_nonzero = mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'));
+                match token.parse::<f64>() {
+                    Ok(value) if value.is_finite() && !(value == 0.0 && mantissa_nonzero) => {}
+                    _ => return Err(()),
+                }
+            } else if token.starts_with('-') {
+                if token.parse::<i64>().is_err() {
+                    return Err(());
+                }
+            } else if token.parse::<u64>().is_err() {
+                return Err(());
+            }
+            continue;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, ApiResponse> {
     if body.is_empty() {
         return Err(validation_error("request body is required"));
+    }
+    if validate_json_numbers(body).is_err() {
+        return Err(validation_error("invalid JSON body or unsupported number"));
     }
     serde_json::from_slice(body).map_err(|_| validation_error("invalid JSON body or unknown field"))
 }
@@ -304,6 +389,45 @@ impl CardDto {
 }
 
 #[derive(Clone, Serialize)]
+struct ExecutionDto {
+    id: String,
+    card_id: String,
+    stage: String,
+    slot: String,
+    harness: String,
+    model: String,
+    attempt: i64,
+    infra_retry: i64,
+    state: String,
+    dispatch_key: String,
+    result_status: Option<String>,
+    candidate_sha: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl ExecutionDto {
+    fn from_execution(execution: &Execution) -> Self {
+        Self {
+            id: execution.id.clone(),
+            card_id: execution.card_id.clone(),
+            stage: execution.stage.as_str().to_string(),
+            slot: execution.slot.clone(),
+            harness: execution.harness.clone(),
+            model: execution.model.clone(),
+            attempt: execution.attempt,
+            infra_retry: execution.infra_retry,
+            state: execution.state.as_str().to_string(),
+            dispatch_key: execution.dispatch_key.clone(),
+            result_status: execution.result_status.clone(),
+            candidate_sha: execution.candidate_sha.clone(),
+            created_at: execution.created_at,
+            updated_at: execution.updated_at,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
 struct CardSnapshot {
     id: String,
     version: i64,
@@ -322,6 +446,30 @@ fn conflict_with_card(code: &str, card: &Card) -> ApiResponse {
         409,
         serde_json::json!({"error": {"code": code, "message": code}, "card": snapshot}),
     )
+}
+
+/// Current selection for a card: the selection whose `revision` matches the accepted execution of
+/// the card's current attempt. Selections from earlier attempts (even sharing a timestamp) are
+/// obsolete and never shown as current or accepted by approve.
+fn current_selection<'a>(
+    card: &Card,
+    executions: &[Execution],
+    selections: &'a [patrol_store::Selection],
+) -> Option<&'a patrol_store::Selection> {
+    let attempt = card.attempt?;
+    let dispatch_key = &executions
+        .iter()
+        .rev()
+        .find(|execution| {
+            execution.stage == StoreStage::Spec
+                && execution.attempt == attempt
+                && execution.state == ExecState::Accepted
+        })?
+        .dispatch_key;
+    selections
+        .iter()
+        .rev()
+        .find(|selection| &selection.revision == dispatch_key)
 }
 
 #[derive(Clone, Serialize)]
@@ -684,6 +832,11 @@ fn handle_token_revoke_path(state: &AppState, request: &WireRequest, now: i64) -
         Ok(auth) => auth,
         Err(response) => return response,
     };
+    if request.method == "POST" {
+        if let Err(response) = require_json_content_type(&request.headers) {
+            return response;
+        }
+    }
     revoke_own_token(state, auth, &token_id, now)
 }
 
@@ -990,22 +1143,35 @@ fn handle_show_card(state: &AppState, request: &WireRequest, now: i64) -> ApiRes
         &auth.principal,
         &operation,
         now,
-        move |txn, _audit| -> Result<Card, StoreError> {
-            txn.card_by_id(&lookup_id)?
-                .ok_or_else(|| StoreError::NotFound("card".to_string()))
+        move |txn,
+              _audit|
+              -> Result<(Card, Vec<Execution>, Vec<patrol_store::Selection>), StoreError> {
+            let card = txn
+                .card_by_id(&lookup_id)?
+                .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+            let executions = txn.executions_by_card(&lookup_id)?;
+            let selections = txn.selections_for_card(&lookup_id)?;
+            Ok((card, executions, selections))
         },
     );
     match result {
-        Ok(card) => json_value(
-            200,
-            serde_json::json!({
-                "card": CardDto::from_card(&card),
-                "executions": [],
-                "selection_id": Value::Null,
-                "digest": Value::Null,
-                "revision": Value::Null,
-            }),
-        ),
+        Ok((card, executions, selections)) => {
+            let selection = current_selection(&card, &executions, &selections);
+            let executions_json: Vec<ExecutionDto> = executions
+                .iter()
+                .map(ExecutionDto::from_execution)
+                .collect();
+            json_value(
+                200,
+                serde_json::json!({
+                    "card": CardDto::from_card(&card),
+                    "executions": executions_json,
+                    "selection_id": selection.map(|item| item.id.clone()),
+                    "digest": selection.map(|item| item.digest.clone()),
+                    "revision": selection.map(|item| item.revision.clone()),
+                }),
+            )
+        }
         Err(error) => map_auth_error(error),
     }
 }
@@ -1078,6 +1244,999 @@ fn handle_board(state: &AppState, request: &WireRequest, now: i64) -> ApiRespons
         }
         Err(error) => map_auth_error(error),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopBody {
+    request_id: String,
+    expected_version: i64,
+    #[serde(default)]
+    execution_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CanonicalStop<'a> {
+    method: &'static str,
+    path: String,
+    target: &'a str,
+    dto: CanonicalStopDto<'a>,
+}
+
+#[derive(Serialize)]
+struct CanonicalStopDto<'a> {
+    request_id: &'a str,
+    expected_version: i64,
+    execution_id: Option<&'a str>,
+}
+
+fn handle_stop_card(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let Some(card_id) = card_command_target(&request.path, "/stop") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, true) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: StopBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() {
+        return validation_error("request_id must not be empty");
+    }
+    if body.expected_version < 0 {
+        return validation_error("expected_version must be non-negative");
+    }
+    if body
+        .execution_id
+        .as_deref()
+        .is_some_and(|execution_id| execution_id.is_empty())
+    {
+        return validation_error("execution_id must not be empty");
+    }
+    let canonical = {
+        let canonical_path = format!("/api/cards/{card_id}/stop");
+        let dto = CanonicalStopDto {
+            request_id: &body.request_id,
+            expected_version: body.expected_version,
+            execution_id: body.execution_id.as_deref(),
+        };
+        let canonical_cmd = CanonicalStop {
+            method: "POST",
+            path: canonical_path,
+            target: &card_id,
+            dto,
+        };
+        match serde_json::to_string(&canonical_cmd) {
+            Ok(text) => text,
+            Err(_) => return map_auth_error(AuthError::Crypto),
+        }
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let context = RequestContext {
+        host,
+        csrf_values: &csrf_refs,
+    };
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Command,
+        context,
+        repo: "",
+        audit_action: "card.stop",
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let expected_version = body.expected_version;
+    let request_id = body.request_id.clone();
+    let execution_id_filter = body.execution_id.clone();
+    // Stop acquires the shared effect gate before opening the store transaction
+    // (fixed lock order effect_gate -> Store::write) so it is serialized with witness publication.
+    let gate = state
+        .engine
+        .effect_gate()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            match check_request_gate(
+                txn,
+                &request_id,
+                "card.stop",
+                Some(&card_id_effect),
+                Some(expected_version),
+                &canonical,
+            )? {
+                GateState::Replay(body) => return Ok(CommandResult::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::RequestMismatch,
+                        card: None,
+                    });
+                }
+                GateState::Fresh => {}
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            if card.version != expected_version {
+                return Ok(CommandResult::Conflict {
+                    code: ConflictCode::VersionMismatch,
+                    card: Some(Box::new(card)),
+                });
+            }
+            let cursor = kernel_cursor_from_card(&card);
+            let stopped = match apply_intent(
+                &CardIntent::Command(Command {
+                    kind: CommandKind::Stop,
+                    arg: None,
+                }),
+                &cursor,
+            ) {
+                patrol_kernel::CardIntentResult::Ok { to, .. } => to,
+                patrol_kernel::CardIntentResult::Err { .. } => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::InvalidTransition,
+                        card: Some(Box::new(card)),
+                    });
+                }
+            };
+            let executions = txn.executions_by_card(&card_id_effect)?;
+            let target: Option<Execution> = match execution_id_filter.as_deref() {
+                Some(requested) => match executions.iter().find(|item| item.id == requested) {
+                    Some(execution) => Some(execution.clone()),
+                    None => {
+                        return Ok(CommandResult::Conflict {
+                            code: ConflictCode::InvalidTransition,
+                            card: Some(Box::new(card)),
+                        });
+                    }
+                },
+                None => executions
+                    .iter()
+                    .rev()
+                    .find(|item| !item.state.is_terminal())
+                    .cloned(),
+            };
+            txn.set_request_id(&request_id)?;
+            let mut updated_execution: Option<Execution> = None;
+            if let Some(execution) = target {
+                let outbox_uncertain = txn
+                    .outbox_by_dispatch_key(&execution.dispatch_key)?
+                    .is_some_and(|entry| entry.status == patrol_store::OutboxStatus::Uncertain);
+                if execution.state.is_terminal() {
+                    updated_execution = Some(execution);
+                } else if execution.state == ExecState::Uncertain || outbox_uncertain {
+                    if execution.state != ExecState::Uncertain {
+                        let audit = new_api_audit(
+                            "engine.execution.uncertain",
+                            "execution",
+                            Some(&execution.id),
+                            "uncertain",
+                        )?;
+                        updated_execution = Some(txn.update_execution(
+                            &audit,
+                            ExecutionUpdate {
+                                id: execution.id.clone(),
+                                expected_state: execution.state,
+                                state: ExecState::Uncertain,
+                                result_status: Some("uncertain".to_string()),
+                                candidate_sha: None,
+                            },
+                        )?);
+                        let outbox_audit = new_api_audit(
+                            "engine.outbox.uncertain",
+                            "outbox",
+                            Some(&execution.dispatch_key),
+                            "uncertain",
+                        )?;
+                        txn.mark_outbox_uncertain(
+                            &outbox_audit,
+                            &execution.dispatch_key,
+                            "execution_uncertain",
+                        )?;
+                    } else {
+                        updated_execution = Some(execution);
+                    }
+                } else {
+                    let audit = new_api_audit(
+                        "engine.execution.cancel",
+                        "execution",
+                        Some(&execution.id),
+                        "cancelled",
+                    )?;
+                    let cancelled = txn.update_execution(
+                        &audit,
+                        ExecutionUpdate {
+                            id: execution.id.clone(),
+                            expected_state: execution.state,
+                            state: ExecState::Cancelled,
+                            result_status: Some("cancelled".to_string()),
+                            candidate_sha: None,
+                        },
+                    )?;
+                    let outbox_audit = new_api_audit(
+                        "engine.outbox.cancel",
+                        "outbox",
+                        Some(&execution.dispatch_key),
+                        "cancelled",
+                    )?;
+                    txn.cancel_outbox(&outbox_audit, &execution.dispatch_key, "cancelled")?;
+                    updated_execution = Some(cancelled);
+                }
+            }
+            let card_audit = new_api_audit("card.stop", "card", Some(&card_id_effect), "ok")?;
+            let updated_card = txn.update_card(
+                &card_audit,
+                CardUpdate {
+                    id: card_id_effect.clone(),
+                    expected_version,
+                    title: card.title.clone(),
+                    state: store_state_from_kernel(stopped.state),
+                    stage: stopped.stage.map(store_stage_from_kernel),
+                    attempt: card.attempt,
+                    workflow: card.workflow.clone(),
+                    payload: card.payload.clone(),
+                },
+            )?;
+            let execution_json = updated_execution.as_ref().map(ExecutionDto::from_execution);
+            let body = serde_json::json!({
+                "card": CardDto::from_card(&updated_card),
+                "execution": execution_json,
+            })
+            .to_string();
+            let input = RequestInput {
+                id: new_api_id("req")?,
+                request_id: request_id.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: "card.stop".to_string(),
+                expected_version: Some(expected_version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            Ok(CommandResult::Applied {
+                body,
+                checkpoint: EngineCheckpoint::AfterStopCommit,
+            })
+        },
+    );
+    drop(gate);
+    finish_command_result(state, result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveBody {
+    request_id: String,
+    expected_version: i64,
+    selection_id: String,
+    digest: String,
+}
+
+#[derive(Serialize)]
+struct CanonicalApprove<'a> {
+    method: &'static str,
+    path: String,
+    target: &'a str,
+    dto: CanonicalApproveDto<'a>,
+}
+
+#[derive(Serialize)]
+struct CanonicalApproveDto<'a> {
+    request_id: &'a str,
+    expected_version: i64,
+    selection_id: &'a str,
+    digest: &'a str,
+}
+
+fn handle_approve_card(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let Some(card_id) = card_command_target(&request.path, "/approve") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, true) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: ApproveBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() {
+        return validation_error("request_id must not be empty");
+    }
+    if body.expected_version < 0 {
+        return validation_error("expected_version must be non-negative");
+    }
+    if body.selection_id.is_empty() || body.digest.is_empty() {
+        return validation_error("selection_id and digest are required");
+    }
+    let canonical = {
+        let canonical_path = format!("/api/cards/{card_id}/approve");
+        let dto = CanonicalApproveDto {
+            request_id: &body.request_id,
+            expected_version: body.expected_version,
+            selection_id: &body.selection_id,
+            digest: &body.digest,
+        };
+        let canonical_cmd = CanonicalApprove {
+            method: "POST",
+            path: canonical_path,
+            target: &card_id,
+            dto,
+        };
+        match serde_json::to_string(&canonical_cmd) {
+            Ok(text) => text,
+            Err(_) => return map_auth_error(AuthError::Crypto),
+        }
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let context = RequestContext {
+        host,
+        csrf_values: &csrf_refs,
+    };
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Approve,
+        context,
+        repo: "",
+        audit_action: "card.approve",
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let expected_version = body.expected_version;
+    let request_id = body.request_id.clone();
+    let selection_id = body.selection_id.clone();
+    let digest = body.digest.clone();
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            match check_request_gate(
+                txn,
+                &request_id,
+                "card.approve",
+                Some(&card_id_effect),
+                Some(expected_version),
+                &canonical,
+            )? {
+                GateState::Replay(body) => return Ok(CommandResult::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::RequestMismatch,
+                        card: None,
+                    });
+                }
+                GateState::Fresh => {}
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            if card.version != expected_version {
+                return Ok(CommandResult::Conflict {
+                    code: ConflictCode::VersionMismatch,
+                    card: Some(Box::new(card)),
+                });
+            }
+            let cursor = kernel_cursor_from_card(&card);
+            let approved = match apply_intent(
+                &CardIntent::Command(Command {
+                    kind: CommandKind::Approve,
+                    arg: Some(selection_id.clone()),
+                }),
+                &cursor,
+            ) {
+                patrol_kernel::CardIntentResult::Ok { to, .. } => to,
+                patrol_kernel::CardIntentResult::Err { .. } => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::InvalidTransition,
+                        card: Some(Box::new(card)),
+                    });
+                }
+            };
+            let finished = match apply_intent(
+                &CardIntent::FinishStage {
+                    outcome: "done".to_string(),
+                },
+                &approved,
+            ) {
+                patrol_kernel::CardIntentResult::Ok { to, .. } => to,
+                patrol_kernel::CardIntentResult::Err { .. } => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::InvalidTransition,
+                        card: Some(Box::new(card)),
+                    });
+                }
+            };
+            let conflict = || CommandResult::Conflict {
+                code: ConflictCode::InvalidTransition,
+                card: Some(Box::new(card.clone())),
+            };
+            let Some(selection) = txn.selection_by_id(&selection_id)? else {
+                return Ok(conflict());
+            };
+            let selections = txn.selections_for_card(&card_id_effect)?;
+            let executions = txn.executions_by_card(&card_id_effect)?;
+            let is_current = current_selection(&card, &executions, &selections)
+                .is_some_and(|item| item.id == selection_id);
+            let unapproved = selection.approver_id.is_none()
+                && txn.approval_for_selection(&selection_id)?.is_none();
+            let revision_sha_ok = patrol_store::sha256_hex(selection.revision.as_bytes())
+                == selection.revision_sha256;
+            let exec_matches = executions.iter().any(|execution| {
+                execution.dispatch_key == selection.revision
+                    && execution.state == ExecState::Accepted
+            });
+            let result_digest_matches = match txn.outbox_by_dispatch_key(&selection.revision)? {
+                Some(outbox) => outbox.result.as_deref().is_some_and(|result| {
+                    patrol_store::sha256_hex(result.as_bytes()) == selection.digest
+                }),
+                None => false,
+            };
+            if selection.card_id != card_id_effect
+                || !is_current
+                || !unapproved
+                || !revision_sha_ok
+                || !exec_matches
+                || !result_digest_matches
+                || digest != selection.digest
+            {
+                return Ok(conflict());
+            }
+            txn.set_request_id(&request_id)?;
+            let card_audit = new_api_audit("card.approve", "card", Some(&card_id_effect), "ok")?;
+            let updated_card = txn.update_card(
+                &card_audit,
+                CardUpdate {
+                    id: card_id_effect.clone(),
+                    expected_version,
+                    title: card.title.clone(),
+                    state: store_state_from_kernel(finished.state),
+                    stage: finished.stage.map(store_stage_from_kernel),
+                    attempt: card.attempt,
+                    workflow: card.workflow.clone(),
+                    payload: card.payload.clone(),
+                },
+            )?;
+            let approval_id = new_api_id("appr")?;
+            let approval_audit = new_api_audit(
+                "engine.approval.create",
+                "approval",
+                Some(&approval_id),
+                "ok",
+            )?;
+            let approval = txn.approve_selection(
+                &approval_audit,
+                NewApproval {
+                    id: approval_id.clone(),
+                    selection_id: selection_id.clone(),
+                    card_id: card_id_effect.clone(),
+                    revision: selection.revision.clone(),
+                    revision_sha256: selection.revision_sha256.clone(),
+                    digest: selection.digest.clone(),
+                },
+            )?;
+            let body = serde_json::json!({
+                "card": CardDto::from_card(&updated_card),
+                "selection_id": selection_id,
+                "digest": selection.digest,
+                "revision": selection.revision,
+                "self_approved": approval.self_approved,
+                "approval": {
+                    "id": approval.id,
+                    "selection_id": approval.selection_id,
+                    "initiator_id": approval.initiator_id,
+                    "approver_id": approval.approver_id,
+                    "self_approved": approval.self_approved,
+                },
+            })
+            .to_string();
+            let input = RequestInput {
+                id: new_api_id("req")?,
+                request_id: request_id.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: "card.approve".to_string(),
+                expected_version: Some(expected_version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            Ok(CommandResult::Applied {
+                body,
+                checkpoint: EngineCheckpoint::AfterApproveCommit,
+            })
+        },
+    );
+    finish_command_result(state, result)
+}
+
+// ---------------- card commands (start/stop/retry/approve) ----------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchKind {
+    Start,
+    Retry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictCode {
+    RequestMismatch,
+    VersionMismatch,
+    InvalidTransition,
+    ExecutionActive,
+    ExecutionUncertain,
+}
+
+impl ConflictCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ConflictCode::RequestMismatch => "request_mismatch",
+            ConflictCode::VersionMismatch => "version_mismatch",
+            ConflictCode::InvalidTransition => "invalid_transition",
+            ConflictCode::ExecutionActive => "execution_active",
+            ConflictCode::ExecutionUncertain => "execution_uncertain",
+        }
+    }
+}
+
+enum CommandResult {
+    Applied {
+        body: String,
+        checkpoint: EngineCheckpoint,
+    },
+    Replayed {
+        body: String,
+    },
+    Conflict {
+        code: ConflictCode,
+        card: Option<Box<Card>>,
+    },
+}
+
+enum GateState {
+    Fresh,
+    Replay(String),
+    Mismatch,
+}
+
+fn new_api_id(prefix: &str) -> Result<String, StoreError> {
+    let hex = patrol_auth::random_hex_bytes(16)
+        .map_err(|_| StoreError::Database("id generation".to_string()))?;
+    Ok(format!("{prefix}_{hex}"))
+}
+
+fn new_api_audit(
+    action: &str,
+    target_type: &str,
+    target_id: Option<&str>,
+    result: &str,
+) -> Result<AuditRecord, StoreError> {
+    let mut audit = AuditRecord::new(new_api_id("aud")?, action, target_type, result);
+    audit.target_id = target_id.map(str::to_string);
+    Ok(audit)
+}
+
+fn kernel_state_from_store(state: CardState) -> KernelCardState {
+    match state {
+        CardState::Backlog => KernelCardState::Backlog,
+        CardState::Running => KernelCardState::Running,
+        CardState::AwaitingApproval => KernelCardState::AwaitingApproval,
+        CardState::Blocked => KernelCardState::Blocked,
+        CardState::Ready => KernelCardState::Ready,
+        CardState::Deploying => KernelCardState::Deploying,
+        CardState::Done => KernelCardState::Done,
+        CardState::Stopped => KernelCardState::Stopped,
+        CardState::Discarded => KernelCardState::Discarded,
+    }
+}
+
+fn store_state_from_kernel(state: KernelCardState) -> CardState {
+    match state {
+        KernelCardState::Backlog => CardState::Backlog,
+        KernelCardState::Running => CardState::Running,
+        KernelCardState::AwaitingApproval => CardState::AwaitingApproval,
+        KernelCardState::Blocked => CardState::Blocked,
+        KernelCardState::Ready => CardState::Ready,
+        KernelCardState::Deploying => CardState::Deploying,
+        KernelCardState::Done => CardState::Done,
+        KernelCardState::Stopped => CardState::Stopped,
+        KernelCardState::Discarded => CardState::Discarded,
+    }
+}
+
+fn kernel_stage_from_store(stage: StoreStage) -> KernelStage {
+    match stage {
+        StoreStage::Spec => KernelStage::Spec,
+        StoreStage::SpecReview => KernelStage::SpecReview,
+        StoreStage::Plan => KernelStage::Plan,
+        StoreStage::PlanReview => KernelStage::PlanReview,
+        StoreStage::Build => KernelStage::Build,
+        StoreStage::BuildReview => KernelStage::BuildReview,
+    }
+}
+
+fn store_stage_from_kernel(stage: KernelStage) -> StoreStage {
+    match stage {
+        KernelStage::Spec => StoreStage::Spec,
+        KernelStage::SpecReview => StoreStage::SpecReview,
+        KernelStage::Plan => StoreStage::Plan,
+        KernelStage::PlanReview => StoreStage::PlanReview,
+        KernelStage::Build => StoreStage::Build,
+        KernelStage::BuildReview => StoreStage::BuildReview,
+    }
+}
+
+fn kernel_cursor_from_card(card: &Card) -> CardCursor {
+    CardCursor {
+        state: kernel_state_from_store(card.state),
+        stage: card.stage.map(kernel_stage_from_store),
+    }
+}
+
+/// Extract and decode the card id from `/api/cards/<id><suffix>` when it matches exactly.
+fn card_command_target(path: &str, suffix: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/cards/")?;
+    let id = rest.strip_suffix(suffix)?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    percent_decode(id, false)
+}
+
+fn check_request_gate(
+    txn: &patrol_store::WriteTxn<'_>,
+    request_id: &str,
+    action: &str,
+    card_id: Option<&str>,
+    expected_version: Option<i64>,
+    canonical: &str,
+) -> Result<GateState, StoreError> {
+    let Some(existing) = txn.request_by_actor_request(request_id)? else {
+        return Ok(GateState::Fresh);
+    };
+    let same_intent = existing.action == action
+        && existing.card_id.as_deref() == card_id
+        && existing.expected_version == expected_version
+        && existing.payload_sha256 == patrol_store::sha256_hex(canonical.as_bytes());
+    if same_intent {
+        Ok(GateState::Replay(existing.result.unwrap_or_default()))
+    } else {
+        Ok(GateState::Mismatch)
+    }
+}
+
+fn finish_command_result(
+    state: &AppState,
+    result: Result<CommandResult, AuthError>,
+) -> ApiResponse {
+    match result {
+        Ok(CommandResult::Applied { body, checkpoint }) => {
+            if state.engine.hooks().checkpoint(checkpoint) == HookAction::Abort {
+                return error_response(500, "internal", "internal error");
+            }
+            state.worker.notify();
+            ApiResponse::json(200, body)
+        }
+        Ok(CommandResult::Replayed { body }) => {
+            state.worker.notify();
+            ApiResponse::json(200, body)
+        }
+        Ok(CommandResult::Conflict { code, card }) => match (code, card) {
+            (ConflictCode::RequestMismatch, _) => request_mismatch(),
+            (_, Some(card)) => conflict_with_card(code.as_str(), card.as_ref()),
+            (_, None) => error_response(409, code.as_str(), code.as_str()),
+        },
+        Err(error) => map_auth_error(error),
+    }
+}
+
+fn command_context_parts(auth: &RequestAuth) -> (Option<&ValidatedHost>, Vec<&str>) {
+    if auth.is_web {
+        (
+            Some(&auth.host),
+            auth.csrf_values.iter().map(String::as_str).collect(),
+        )
+    } else {
+        (None, Vec::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchBody {
+    request_id: String,
+    expected_version: i64,
+}
+
+#[derive(Serialize)]
+struct CanonicalLaunch<'a> {
+    method: &'static str,
+    path: String,
+    target: &'a str,
+    dto: CanonicalLaunchDto<'a>,
+}
+
+#[derive(Serialize)]
+struct CanonicalLaunchDto<'a> {
+    request_id: &'a str,
+    expected_version: i64,
+}
+
+fn handle_launch_card(
+    state: &AppState,
+    request: &WireRequest,
+    now: i64,
+    kind: LaunchKind,
+) -> ApiResponse {
+    let suffix = match kind {
+        LaunchKind::Start => "/start",
+        LaunchKind::Retry => "/retry",
+    };
+    let Some(card_id) = card_command_target(&request.path, suffix) else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, true) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: LaunchBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() {
+        return validation_error("request_id must not be empty");
+    }
+    if body.expected_version < 0 {
+        return validation_error("expected_version must be non-negative");
+    }
+    let action = match kind {
+        LaunchKind::Start => "card.start",
+        LaunchKind::Retry => "card.retry",
+    };
+    let canonical = {
+        let canonical_path = format!("/api/cards/{card_id}{suffix}");
+        let dto = CanonicalLaunchDto {
+            request_id: &body.request_id,
+            expected_version: body.expected_version,
+        };
+        let canonical_cmd = CanonicalLaunch {
+            method: "POST",
+            path: canonical_path,
+            target: &card_id,
+            dto,
+        };
+        match serde_json::to_string(&canonical_cmd) {
+            Ok(text) => text,
+            Err(_) => return map_auth_error(AuthError::Crypto),
+        }
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let context = RequestContext {
+        host,
+        csrf_values: &csrf_refs,
+    };
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Command,
+        context,
+        repo: "",
+        audit_action: action,
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let expected_version = body.expected_version;
+    let request_id = body.request_id.clone();
+    let card_id_effect = card_id.clone();
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            match check_request_gate(
+                txn,
+                &request_id,
+                action,
+                Some(&card_id_effect),
+                Some(expected_version),
+                &canonical,
+            )? {
+                GateState::Replay(body) => return Ok(CommandResult::Replayed { body }),
+                GateState::Mismatch => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::RequestMismatch,
+                        card: None,
+                    });
+                }
+                GateState::Fresh => {}
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            if card.version != expected_version {
+                return Ok(CommandResult::Conflict {
+                    code: ConflictCode::VersionMismatch,
+                    card: Some(Box::new(card)),
+                });
+            }
+            let executions = txn.executions_by_card(&card_id_effect)?;
+            if executions
+                .iter()
+                .any(|execution| execution.state == ExecState::Uncertain)
+            {
+                return Ok(CommandResult::Conflict {
+                    code: ConflictCode::ExecutionUncertain,
+                    card: Some(Box::new(card)),
+                });
+            }
+            if executions
+                .iter()
+                .any(|execution| !execution.state.is_terminal())
+            {
+                return Ok(CommandResult::Conflict {
+                    code: ConflictCode::ExecutionActive,
+                    card: Some(Box::new(card)),
+                });
+            }
+            let cursor = kernel_cursor_from_card(&card);
+            let command = Command {
+                kind: match kind {
+                    LaunchKind::Start => CommandKind::Start,
+                    LaunchKind::Retry => CommandKind::Retry,
+                },
+                arg: None,
+            };
+            let started = match apply_intent(&CardIntent::Command(command), &cursor) {
+                patrol_kernel::CardIntentResult::Ok { to, .. } => to,
+                patrol_kernel::CardIntentResult::Err { .. } => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::InvalidTransition,
+                        card: Some(Box::new(card)),
+                    });
+                }
+            };
+            let staged = match apply_intent(
+                &CardIntent::EnterStage {
+                    stage: "spec".to_string(),
+                },
+                &started,
+            ) {
+                patrol_kernel::CardIntentResult::Ok { to, .. } => to,
+                patrol_kernel::CardIntentResult::Err { .. } => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::InvalidTransition,
+                        card: Some(Box::new(card)),
+                    });
+                }
+            };
+            let max_attempt = executions
+                .iter()
+                .filter(|execution| execution.stage == StoreStage::Spec)
+                .map(|execution| execution.attempt)
+                .max();
+            let Some(attempt) = fake_next_attempt(max_attempt) else {
+                return Ok(CommandResult::Conflict {
+                    code: ConflictCode::InvalidTransition,
+                    card: Some(Box::new(card)),
+                });
+            };
+            let dispatch_key = fake_dispatch_key(&card_id_effect, attempt);
+            if executions
+                .iter()
+                .any(|execution| execution.dispatch_key == dispatch_key)
+            {
+                return Ok(CommandResult::Conflict {
+                    code: ConflictCode::InvalidTransition,
+                    card: Some(Box::new(card)),
+                });
+            }
+            let request_row_id = new_api_id("req")?;
+            let execution_id = new_api_id("exec")?;
+            let outbox_id = new_api_id("out")?;
+            txn.set_request_id(&request_id)?;
+            let card_audit = new_api_audit(action, "card", Some(&card_id_effect), "ok")?;
+            let updated_card = txn.update_card(
+                &card_audit,
+                CardUpdate {
+                    id: card_id_effect.clone(),
+                    expected_version,
+                    title: card.title.clone(),
+                    state: store_state_from_kernel(staged.state),
+                    stage: staged.stage.map(store_stage_from_kernel),
+                    attempt: Some(attempt),
+                    workflow: card.workflow.clone(),
+                    payload: card.payload.clone(),
+                },
+            )?;
+            let execution_audit = new_api_audit(
+                "engine.execution.create",
+                "execution",
+                Some(&execution_id),
+                "ok",
+            )?;
+            let execution = txn.create_execution(
+                &execution_audit,
+                NewExecution {
+                    id: execution_id.clone(),
+                    card_id: card_id_effect.clone(),
+                    stage: StoreStage::Spec,
+                    slot: FAKE_SLOT.to_string(),
+                    harness: FAKE_HARNESS.to_string(),
+                    model: FAKE_MODEL.to_string(),
+                    attempt,
+                    infra_retry: 0,
+                    result_status: None,
+                    candidate_sha: None,
+                    state: ExecState::Intent,
+                    dispatch_key: dispatch_key.clone(),
+                },
+            )?;
+            let outbox_audit =
+                new_api_audit("engine.outbox.enqueue", "outbox", Some(&dispatch_key), "ok")?;
+            let outbox_payload = serde_json::json!({
+                "attempt": attempt,
+                "card_id_effect": card_id_effect.clone(),
+                "dispatch_key": dispatch_key,
+                "execution_id": execution_id,
+                "harness": FAKE_HARNESS,
+                "model": FAKE_MODEL,
+                "slot": FAKE_SLOT,
+                "stage": FAKE_STAGE,
+            })
+            .to_string();
+            let _outbox = txn.enqueue_outbox(
+                &outbox_audit,
+                NewOutbox {
+                    id: outbox_id,
+                    dispatch_key: dispatch_key.clone(),
+                    effect_type: "fake".to_string(),
+                    payload: outbox_payload,
+                },
+            )?;
+            let body = serde_json::json!({
+                "card": CardDto::from_card(&updated_card),
+                "execution": ExecutionDto::from_execution(&execution),
+                "execution_id": execution_id,
+                "dispatch_key": dispatch_key,
+            })
+            .to_string();
+            let input = RequestInput {
+                id: request_row_id,
+                request_id: request_id.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: action.to_string(),
+                expected_version: Some(expected_version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            Ok(CommandResult::Applied {
+                body,
+                checkpoint: match kind {
+                    LaunchKind::Start => EngineCheckpoint::AfterStartCommit,
+                    LaunchKind::Retry => EngineCheckpoint::AfterRetryCommit,
+                },
+            })
+        },
+    );
+    finish_command_result(state, result)
 }
 
 #[cfg(test)]

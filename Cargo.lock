@@ -400,6 +400,10 @@ dependencies = [
 [[package]]
 name = "patrol-engine"
 version = "0.1.0"
+dependencies = [
+ "patrol-contracts",
+ "patrol-kernel",
+]
 
 [[package]]
 name = "patrol-kernel"
@@ -414,6 +418,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "patrol-auth",
+ "patrol-engine",
+ "patrol-kernel",
  "patrol-store",
  "rusqlite",
  "rustix",

@@ -42,6 +42,18 @@ Online commands (HTTP loopback only; never accept --state-dir):
       [--kind card|wave] [--parent <CARD_ID>] [--payload <JSON>] [--workflow <NAME>]
       [--request-id <ID>]
       Add a card through the daemon API. Reuse --request-id to replay an identical request.
+  start --url <URL> --token-file <PATH> --card-id <CARD_ID> --expected-version <N>
+      [--request-id <ID>]
+      Start a card (choose --request-id for idempotent retries).
+  stop --url <URL> --token-file <PATH> --card-id <CARD_ID> --expected-version <N>
+      [--execution-id <ID>] [--request-id <ID>]
+      Stop a card (and optionally cite an execution).
+  retry --url <URL> --token-file <PATH> --card-id <CARD_ID> --expected-version <N>
+      [--request-id <ID>]
+      Retry a blocked/stopped card with a new attempt/dispatch_key.
+  approve --url <URL> --token-file <PATH> --card-id <CARD_ID> --expected-version <N>
+      --selection-id <ID> --digest <SHA256> [--request-id <ID>]
+      Approve the current selection (finish the fake stage).
   show --url <URL> --token-file <PATH> --card-id <CARD_ID>
       Show one card through the daemon API.
   board --url <URL> --token-file <PATH> --repo <REPO> [--limit <N>]
@@ -281,6 +293,167 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                 parent,
                 flag(&flags, "--payload"),
                 flag(&flags, "--workflow"),
+                flag(&flags, "--request-id"),
+            )
+        }
+        Some(command) if command == "start" || command == "retry" => {
+            ensure_offline_not_root(ctx)?;
+            let command = command.to_string();
+            let flags = parse_flags(
+                args.collect(),
+                &[
+                    "--url",
+                    "--token-file",
+                    "--card-id",
+                    "--id",
+                    "--expected-version",
+                    "--version",
+                    "--request-id",
+                ],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            let card_id = match (flag(&flags, "--card-id"), flag(&flags, "--id")) {
+                (Some(card_id), None) | (None, Some(card_id)) => card_id,
+                _ => {
+                    return Err(CliError::Usage(
+                        "card command requires exactly one of --card-id or --id".to_string(),
+                    ))
+                }
+            };
+            let expected_raw = match (
+                flag(&flags, "--expected-version"),
+                flag(&flags, "--version"),
+            ) {
+                (Some(value), None) | (None, Some(value)) => value,
+                _ => {
+                    return Err(CliError::Usage(
+                        "requires exactly one of --expected-version or --version".to_string(),
+                    ))
+                }
+            };
+            let expected_version: i64 = expected_raw
+                .parse()
+                .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
+            let request_id = flag(&flags, "--request-id");
+            if command == "start" {
+                online::start(
+                    ctx,
+                    &target,
+                    token_file,
+                    card_id,
+                    expected_version,
+                    request_id,
+                )
+            } else {
+                online::retry(
+                    ctx,
+                    &target,
+                    token_file,
+                    card_id,
+                    expected_version,
+                    request_id,
+                )
+            }
+        }
+        Some("stop") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(
+                args.collect(),
+                &[
+                    "--url",
+                    "--token-file",
+                    "--card-id",
+                    "--id",
+                    "--expected-version",
+                    "--version",
+                    "--execution-id",
+                    "--request-id",
+                ],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            let card_id = match (flag(&flags, "--card-id"), flag(&flags, "--id")) {
+                (Some(card_id), None) | (None, Some(card_id)) => card_id,
+                _ => {
+                    return Err(CliError::Usage(
+                        "stop requires exactly one of --card-id or --id".to_string(),
+                    ))
+                }
+            };
+            let expected_raw = match (
+                flag(&flags, "--expected-version"),
+                flag(&flags, "--version"),
+            ) {
+                (Some(value), None) | (None, Some(value)) => value,
+                _ => {
+                    return Err(CliError::Usage(
+                        "stop requires exactly one of --expected-version or --version".to_string(),
+                    ))
+                }
+            };
+            let expected_version: i64 = expected_raw
+                .parse()
+                .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
+            online::stop(
+                ctx,
+                &target,
+                token_file,
+                card_id,
+                expected_version,
+                flag(&flags, "--execution-id"),
+                flag(&flags, "--request-id"),
+            )
+        }
+        Some("approve") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(
+                args.collect(),
+                &[
+                    "--url",
+                    "--token-file",
+                    "--card-id",
+                    "--id",
+                    "--expected-version",
+                    "--version",
+                    "--selection-id",
+                    "--digest",
+                    "--request-id",
+                ],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            let card_id = match (flag(&flags, "--card-id"), flag(&flags, "--id")) {
+                (Some(card_id), None) | (None, Some(card_id)) => card_id,
+                _ => {
+                    return Err(CliError::Usage(
+                        "approve requires exactly one of --card-id or --id".to_string(),
+                    ))
+                }
+            };
+            let expected_raw = match (
+                flag(&flags, "--expected-version"),
+                flag(&flags, "--version"),
+            ) {
+                (Some(value), None) | (None, Some(value)) => value,
+                _ => {
+                    return Err(CliError::Usage(
+                        "approve requires exactly one of --expected-version or --version"
+                            .to_string(),
+                    ))
+                }
+            };
+            let expected_version: i64 = expected_raw
+                .parse()
+                .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
+            online::approve(
+                ctx,
+                &target,
+                token_file,
+                card_id,
+                expected_version,
+                required_flag(&flags, "--selection-id")?,
+                required_flag(&flags, "--digest")?,
                 flag(&flags, "--request-id"),
             )
         }

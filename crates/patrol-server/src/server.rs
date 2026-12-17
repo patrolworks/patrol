@@ -3,7 +3,8 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -21,6 +22,8 @@ use patrol_auth::{AdminKey, AuthService};
 use patrol_store::{Store, StoreConfig, StoreError, DEFAULT_MAX_READERS};
 
 use crate::api::{handle_sync, ApiResponse, WireRequest};
+use crate::engine_core::EngineCore;
+use crate::hooks::{EngineHooks, NoopHooks};
 
 /// Maximum request body accepted on any route (64 KiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -70,7 +73,7 @@ impl BindAddr {
 
 /// Server configuration. `euid` is supplied by the caller (the binary uses `geteuid`) so tests
 /// can exercise root refusal without privileges or side effects.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub state_dir: PathBuf,
     pub port: u16,
@@ -80,12 +83,17 @@ pub struct ServerConfig {
     pub body_timeout: Duration,
     pub connection_timeout: Duration,
     /// Maximum concurrent store/auth jobs admitted before `spawn_blocking`; also the
-    /// `StoreConfig.max_readers` cap so normal operations never hit `ReaderLimit`.
+    /// request reader cap; the store gets one extra reader slot for the background engine
+    /// worker so normal operations never hit `ReaderLimit`.
     pub max_readers: usize,
     /// Maximum simultaneous accepted connections (excess connections are closed unserved).
     pub max_connections: usize,
     /// Bounded wait for an admission slot; exceeding it returns 503 + Retry-After.
     pub admission_timeout: Duration,
+    /// Deterministic test hooks (no-op in production; no environment failpoints).
+    pub hooks: Arc<dyn EngineHooks>,
+    /// Short claim lease for the fake engine outbox.
+    pub engine_lease_ms: i64,
 }
 
 impl ServerConfig {
@@ -101,7 +109,28 @@ impl ServerConfig {
             max_readers: DEFAULT_MAX_READERS,
             max_connections: MAX_CONCURRENT_CONNECTIONS,
             admission_timeout: DEFAULT_ADMISSION_TIMEOUT,
+            hooks: Arc::new(NoopHooks),
+            engine_lease_ms: crate::engine_core::ENGINE_LEASE_MS,
         }
+    }
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("state_dir", &self.state_dir)
+            .field("port", &self.port)
+            .field("bind", &self.bind)
+            .field("euid", &self.euid)
+            .field("header_read_timeout", &self.header_read_timeout)
+            .field("body_timeout", &self.body_timeout)
+            .field("connection_timeout", &self.connection_timeout)
+            .field("max_readers", &self.max_readers)
+            .field("max_connections", &self.max_connections)
+            .field("admission_timeout", &self.admission_timeout)
+            .field("engine_lease_ms", &self.engine_lease_ms)
+            .field("hooks", &"<hooks>")
+            .finish()
     }
 }
 
@@ -112,6 +141,7 @@ pub enum ServerError {
     Bind(std::io::Error),
     AdminKey,
     Auth,
+    Engine,
 }
 
 impl fmt::Display for ServerError {
@@ -125,6 +155,7 @@ impl fmt::Display for ServerError {
             ServerError::Bind(_) => write!(f, "cannot bind loopback HTTP listener"),
             ServerError::AdminKey => write!(f, "admin key initialization failed"),
             ServerError::Auth => write!(f, "authentication service initialization failed"),
+            ServerError::Engine => write!(f, "engine recovery failed"),
         }
     }
 }
@@ -154,6 +185,70 @@ pub(crate) struct AppState {
     pub header_read_timeout: Duration,
     pub job_semaphore: Arc<Semaphore>,
     pub admission_timeout: Duration,
+    pub engine: Arc<EngineCore>,
+    pub worker: Arc<WorkerControl>,
+}
+
+#[derive(Default)]
+struct WorkerState {
+    stop: bool,
+    wake: bool,
+}
+
+pub(crate) struct WorkerControl {
+    state: Mutex<WorkerState>,
+    condvar: Condvar,
+}
+
+impl WorkerControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkerState::default()),
+            condvar: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.wake = true;
+        self.condvar.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.stop = true;
+        self.condvar.notify_all();
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stop
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.wake && !state.stop {
+            let (next, _) = self
+                .condvar
+                .wait_timeout(state, timeout)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        let notified = state.wake;
+        state.wake = false;
+        notified
+    }
 }
 
 /// Running daemon handle. `shutdown` stops accepting, drains connections and releases
@@ -163,6 +258,8 @@ pub struct RunningServer {
     port: u16,
     shutdown_tx: watch::Sender<bool>,
     join: Option<JoinHandle<()>>,
+    worker: Option<ThreadJoinHandle<()>>,
+    worker_control: Option<Arc<WorkerControl>>,
 }
 
 impl RunningServer {
@@ -186,8 +283,20 @@ impl RunningServer {
     /// lock. Consumes the handle so callers can await lock release deterministically.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(control) = self.worker_control.take() {
+            control.stop();
+        }
         if let Some(join) = self.join.take() {
             let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let _ = worker.join();
+                }),
+            )
+            .await;
         }
     }
 }
@@ -195,8 +304,14 @@ impl RunningServer {
 impl Drop for RunningServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(control) = self.worker_control.take() {
+            control.stop();
+        }
         if let Some(join) = self.join.take() {
             join.abort();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -210,8 +325,10 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
     }
     let now = system_now_ms();
     let mut store_config = StoreConfig::new(&config.state_dir);
-    store_config.max_readers = config.max_readers;
-    let store = Store::open(store_config, now)?;
+    // One extra reader slot is reserved for the engine worker's periodic recovery reads so the
+    // HTTP admission permits (`config.max_readers`) cannot be starved into `ReaderLimit`.
+    store_config.max_readers = config.max_readers.saturating_add(1);
+    let store = Arc::new(Store::open(store_config, now)?);
     let listener = TcpListener::bind(SocketAddr::new(config.bind.ip(), config.port))
         .await
         .map_err(ServerError::Bind)?;
@@ -226,8 +343,29 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
     let admin_key =
         AdminKey::generate_in_state_dir(store.state_dir()).map_err(|_| ServerError::AdminKey)?;
     let auth = AuthService::new(admin_key).map_err(|_| ServerError::Auth)?;
+    let engine = Arc::new(
+        EngineCore::new_with_instance(
+            Arc::clone(&store),
+            config.euid,
+            Arc::clone(&config.hooks),
+            config.engine_lease_ms,
+        )
+        .map_err(|_| ServerError::Engine)?,
+    );
+    // Boot recovery runs under patrol.lock after admin/auth initialization and before worker or
+    // HTTP acceptance; it cleans `.tmp-*` before classifying finals.
+    engine
+        .recover_on_boot(now)
+        .map_err(|_| ServerError::Engine)?;
+    let worker_control = Arc::new(WorkerControl::new());
+    let worker_engine = Arc::clone(&engine);
+    let worker_signal = Arc::clone(&worker_control);
+    let worker = std::thread::Builder::new()
+        .name("patrol-engine-worker".to_string())
+        .spawn(move || worker_loop(worker_engine, worker_signal))
+        .map_err(|_| ServerError::Engine)?;
     let state = Arc::new(AppState {
-        store: Arc::new(store),
+        store: Arc::clone(&store),
         auth: Arc::new(auth),
         port,
         body_timeout: config.body_timeout,
@@ -235,6 +373,8 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         header_read_timeout: config.header_read_timeout,
         job_semaphore: Arc::new(Semaphore::new(config.max_readers)),
         admission_timeout: config.admission_timeout,
+        engine,
+        worker: Arc::clone(&worker_control),
     });
     let connection_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -249,7 +389,35 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         port,
         shutdown_tx,
         join: Some(join),
+        worker: Some(worker),
+        worker_control: Some(worker_control),
     })
+}
+
+fn worker_loop(engine: Arc<EngineCore>, control: Arc<WorkerControl>) {
+    loop {
+        if control.stop_requested() {
+            break;
+        }
+        loop {
+            if control.stop_requested() {
+                return;
+            }
+            let now = system_now_ms();
+            match engine.process_next(now) {
+                Ok(crate::engine_core::ProcessOutcome::Idle)
+                | Ok(crate::engine_core::ProcessOutcome::Stopped)
+                | Ok(crate::engine_core::ProcessOutcome::Aborted)
+                | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        if control.stop_requested() {
+            break;
+        }
+        let _ = engine.reconcile_periodic(system_now_ms());
+        let _ = control.wait(Duration::from_millis(50));
+    }
 }
 
 async fn accept_loop(
@@ -401,8 +569,9 @@ pub(crate) async fn handle_http(
         body: body_bytes.to_vec(),
     };
     // Admission semaphore before spawn_blocking for every route that can touch the store/auth
-    // service (all except stateless health). Permits equal StoreConfig.max_readers so normal
-    // operations never exhaust readers; waiting is bounded and mapped to 503 + Retry-After.
+    // service (all except stateless health). Permits equal the server's `max_readers`; the store
+    // adds one extra reader for the background engine worker, so normal operations never exhaust
+    // readers; waiting is bounded and mapped to 503 + Retry-After.
     let is_stateless_health = wire.method == "GET" && wire.path == "/api/health";
     let admission_permit = if is_stateless_health {
         None

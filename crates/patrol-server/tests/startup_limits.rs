@@ -430,3 +430,73 @@ fn connection_deadline_closes_stalled_client() {
         server.shutdown().await;
     });
 }
+
+fn read_http_response_from_stream(stream: &mut TcpStream) -> Vec<u8> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let mut expected = None;
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&buffer[..n]);
+                if expected.is_none() {
+                    if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&data[..pos]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok());
+                        if let Some(length) = length {
+                            expected = Some(pos + 4 + length);
+                        }
+                    }
+                }
+                if let Some(total) = expected {
+                    if data.len() >= total {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    data
+}
+
+#[test]
+fn graceful_shutdown_closes_idle_keepalive_and_releases_lock() {
+    run_async(async {
+        let dir = TestDir::new("graceful-shutdown");
+        let state = dir.state();
+        seed_admin(&state);
+        let mut config = ServerConfig::new(&state, 0);
+        config.header_read_timeout = Duration::from_secs(10);
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        let request =
+            format!("GET /api/health HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let response = read_http_response_from_stream(&mut stream);
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        server.shutdown().await;
+        assert!(Store::open(StoreConfig::new(&state), 1_700_000_000_000).is_ok());
+        let mut byte = [0u8; 1];
+        let result = stream.read(&mut byte);
+        assert!(
+            matches!(result, Ok(0) | Err(_)),
+            "keep-alive connection should close after shutdown: {result:?}"
+        );
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err());
+    });
+}

@@ -18,7 +18,7 @@ use patrol_store::{
 
 const TOKEN_TMP_PREFIX: &str = ".patrol-token-tmp-";
 const PAT_FILE_LEN: usize = 11 + 64 + 1;
-const RESERVED_STATE_NAMES: [&str; 8] = [
+const RESERVED_STATE_NAMES: [&str; 9] = [
     "patrol.db",
     "patrol.db-journal",
     "patrol.db-wal",
@@ -27,6 +27,7 @@ const RESERVED_STATE_NAMES: [&str; 8] = [
     "admin.key",
     "blind.key",
     "backups",
+    "fake-effects",
 ];
 
 #[cfg(target_os = "macos")]

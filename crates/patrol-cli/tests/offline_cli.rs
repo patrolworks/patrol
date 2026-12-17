@@ -1851,3 +1851,48 @@ fn doctor_points_out_missing_patrol_lock_without_creating_it() {
     assert_eq!(before.len(), after.len());
     assert_eq!(after.len(), 2);
 }
+
+#[test]
+fn token_file_rejects_fake_effects_reserved_name_and_component() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    for target in [
+        state.join("fake-effects"),
+        state.join("S").join("FAKE-EFFECTS").join("x"),
+        dir.path.join("FAKE-EFFECTS"),
+    ] {
+        let args = strings(&[
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            "fake-effects-reserved",
+            "--token-file",
+            target.to_str().unwrap(),
+        ]);
+        let (result, out, _) = run_cli(&args, uid, false, NOW, &[]);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{target:?}");
+        assert!(
+            format!("{result:?}").contains("reserved"),
+            "{target:?}: {result:?}"
+        );
+        assert!(out.is_empty());
+        assert!(!target.exists());
+    }
+    let list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    assert!(run_cli(&list_args, uid, false, NOW + 1, &[]).0.is_ok());
+    let doctor_args = strings(&["doctor", "--state-dir", state_text]);
+    assert!(run_cli(&doctor_args, uid, false, NOW + 2, &[]).0.is_ok());
+}
