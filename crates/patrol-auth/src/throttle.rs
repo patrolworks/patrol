@@ -12,6 +12,8 @@ pub const ACCOUNT_WINDOW_MS: i64 = 15 * 60 * 1000;
 pub const GLOBAL_MAX_FAILURES: u32 = 60;
 pub const GLOBAL_WINDOW_MS: i64 = 60 * 1000;
 pub const MAX_TRACKED_ACCOUNTS: usize = 4096;
+/// Short retry hint when a request is blocked only by in-progress attempts (no failures at limit).
+pub const IN_PROGRESS_RETRY_AFTER_MS: i64 = 1_000;
 
 /// Typed throttle namespace so login usernames and own-password user IDs can never collide even
 /// when their raw text happens to match (for example a user named `own-password:bob`).
@@ -136,13 +138,21 @@ impl ThrottleState {
                 >= u64::from(ACCOUNT_MAX_FAILURES)
     }
 
-    fn global_blocked(window: &GlobalWindow, now: i64) -> Option<i64> {
+    fn global_blocked(window: &GlobalWindow, now: i64) -> Option<ThrottleBlock> {
         if Self::global_window_active(window, now)
             && u64::from(window.failures) + u64::from(window.in_progress)
                 >= u64::from(GLOBAL_MAX_FAILURES)
         {
-            let deadline = window.window_start.saturating_add(GLOBAL_WINDOW_MS);
-            Some((deadline - now).max(1))
+            let retry_after_ms = if window.failures >= GLOBAL_MAX_FAILURES {
+                let deadline = window.window_start.saturating_add(GLOBAL_WINDOW_MS);
+                (deadline - now).max(1)
+            } else {
+                IN_PROGRESS_RETRY_AFTER_MS
+            };
+            Some(ThrottleBlock {
+                scope: ThrottleScope::Global,
+                retry_after_ms,
+            })
         } else {
             None
         }
@@ -320,19 +330,21 @@ impl Throttle {
         let now = state.effective_now(now);
         if let Some(entry) = state.accounts.get(&account_key) {
             if ThrottleState::account_blocked(entry, now) {
-                let deadline = entry.window_start.saturating_add(ACCOUNT_WINDOW_MS);
+                let retry_after_ms = if entry.failures >= ACCOUNT_MAX_FAILURES {
+                    let deadline = entry.window_start.saturating_add(ACCOUNT_WINDOW_MS);
+                    (deadline - now).max(1)
+                } else {
+                    IN_PROGRESS_RETRY_AFTER_MS
+                };
                 return Err(ThrottleBlock {
                     scope: ThrottleScope::Account,
-                    retry_after_ms: (deadline - now).max(1),
+                    retry_after_ms,
                 });
             }
         }
         if let Some(window) = state.global.as_ref() {
-            if let Some(retry_after_ms) = ThrottleState::global_blocked(window, now) {
-                return Err(ThrottleBlock {
-                    scope: ThrottleScope::Global,
-                    retry_after_ms,
-                });
+            if let Some(block) = ThrottleState::global_blocked(window, now) {
+                return Err(block);
             }
         }
         state.ensure_account(&account_key, now)?;
@@ -758,5 +770,49 @@ mod tests {
                 .scope,
             ThrottleScope::Account
         );
+    }
+
+    #[test]
+    fn in_progress_only_blocks_report_short_retry() {
+        let throttle = Throttle::new();
+        let t0 = 11_000_000;
+        for _ in 0..4 {
+            throttle
+                .reserve("alice", t0)
+                .expect("slot")
+                .confirm_failure();
+        }
+        let held = throttle.reserve("alice", t0).expect("in-progress slot");
+        let block = throttle
+            .reserve("alice", t0 + 1)
+            .expect_err("blocked only by in-progress");
+        assert_eq!(block.scope, ThrottleScope::Account);
+        assert_eq!(block.retry_after_ms, IN_PROGRESS_RETRY_AFTER_MS);
+        assert!(block.retry_after_ms < ACCOUNT_WINDOW_MS);
+        drop(held);
+        throttle
+            .reserve("alice", t0 + 2)
+            .expect("slot released")
+            .release();
+
+        let global = Throttle::new();
+        for index in 0..59 {
+            global
+                .reserve(format!("g-{index}"), t0)
+                .expect("slot")
+                .confirm_failure();
+        }
+        let held = global.reserve("g-held", t0).expect("in-progress slot");
+        let block = global
+            .reserve("g-blocked", t0 + 1)
+            .expect_err("global blocked only by in-progress");
+        assert_eq!(block.scope, ThrottleScope::Global);
+        assert_eq!(block.retry_after_ms, IN_PROGRESS_RETRY_AFTER_MS);
+        assert!(block.retry_after_ms < GLOBAL_WINDOW_MS);
+        drop(held);
+        global
+            .reserve("g-ok", t0 + 2)
+            .expect("slot released")
+            .release();
     }
 }

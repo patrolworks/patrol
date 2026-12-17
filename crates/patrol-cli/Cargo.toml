@@ -9,3 +9,7 @@ name = "patrol"
 path = "src/main.rs"
 
 [dependencies]
+patrol-auth = { path = "../patrol-auth" }
+patrol-store = { path = "../patrol-store" }
+rpassword = "=7.5.5"
+rustix = { version = "=1.1.4", default-features = false, features = ["process"] }

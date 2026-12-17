@@ -163,13 +163,51 @@ impl fmt::Debug for VerifiedPasswordChange {
     }
 }
 
+/// Monotonic decision clock for admin CLI failure audit windows (logical time only).
+#[derive(Default)]
+struct AdminCliAuditClock {
+    base: Option<i64>,
+    last_raw: Option<i64>,
+    logical: i64,
+    last_audit: Option<i64>,
+}
+
+impl AdminCliAuditClock {
+    /// Advance the monotonic logical clock by forward wall deltas (backward steps contribute zero)
+    /// and return whether a new audit is due in this 60s window. The logical clock is used only
+    /// for this window decision; audit timestamps always use the caller's real `now`.
+    fn due(&mut self, now: i64) -> bool {
+        let base = match self.base {
+            Some(base) => base,
+            None => {
+                self.base = Some(now);
+                now
+            }
+        };
+        let delta = self
+            .last_raw
+            .map_or(0, |previous| now.saturating_sub(previous).max(0));
+        self.last_raw = Some(now);
+        self.logical = self.logical.saturating_add(delta);
+        let logical_now = base.saturating_add(self.logical);
+        if self
+            .last_audit
+            .is_some_and(|last| logical_now.saturating_sub(last) < GLOBAL_WINDOW_MS)
+        {
+            return false;
+        }
+        self.last_audit = Some(logical_now);
+        true
+    }
+}
+
 /// Authentication service bound to one admin key generation and one Argon2id parameter set.
 pub struct AuthService {
     hasher: PasswordHasher,
     throttle: Throttle,
     admin_key: AdminKey,
     dummy_phc: String,
-    admin_cli_audit_window: std::sync::Mutex<Option<i64>>,
+    admin_cli_audit_window: std::sync::Mutex<AdminCliAuditClock>,
 }
 
 impl AuthService {
@@ -187,7 +225,7 @@ impl AuthService {
             throttle: Throttle::new(),
             admin_key,
             dummy_phc,
-            admin_cli_audit_window: std::sync::Mutex::new(None),
+            admin_cli_audit_window: std::sync::Mutex::new(AdminCliAuditClock::default()),
         })
     }
 
@@ -232,17 +270,14 @@ impl AuthService {
         reason: &str,
         now: i64,
     ) -> Result<(), AuthError> {
-        let mut window = self
+        let mut clock = self
             .admin_cli_audit_window
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(start) = *window {
-            if now < start.saturating_add(GLOBAL_WINDOW_MS) {
-                return Ok(());
-            }
+        if !clock.due(now) {
+            return Ok(());
         }
-        *window = Some(now);
-        drop(window);
+        drop(clock);
         let actor = ActorContext::new("anonymous", StoreActorKind::System, Origin::Cli);
         let audit = Self::audit_record(
             "auth.admin_cli",
@@ -1835,5 +1870,54 @@ mod tests {
         );
         assert!(matches!(too_short, Err(AuthError::InvalidCredentials)));
         assert_eq!(crate::password::verify_call_count(), 0);
+    }
+
+    #[test]
+    fn password_change_dummy_verify_runs_for_disabled_user() {
+        let env = TestEnv::new();
+        let phc = env
+            .hasher
+            .hash("disabled-change-password-123")
+            .expect("phc");
+        env.create_user("u-pw-dummy", "pwdummy", &phc, UserRole::Operator, None);
+        let pat = env
+            .service
+            .login_cli(
+                &env.store,
+                "pwdummy",
+                "disabled-change-password-123",
+                env.now,
+            )
+            .expect("cli login");
+        let raw = pat.raw_token().expose().to_string();
+        let principal = env
+            .service
+            .authenticate_pat(&env.store, &raw, env.now + 1)
+            .expect("principal");
+        let audit = AuditRecord::new("aud-service-disable-pw", "user.disable", "user", "ok");
+        let actor = ActorContext::new("u-admin", StoreActorKind::Human, Origin::Cli);
+        env.store
+            .write(actor, env.now + 2, move |txn| {
+                txn.disable_user(&audit, "u-pw-dummy")
+            })
+            .expect("disable user");
+        crate::password::reset_verify_calls();
+        let result = env.service.verify_password_change(
+            &env.store,
+            &principal,
+            "wrong-current-password-123",
+            "new-password-123456",
+            RequestContext {
+                host: None,
+                csrf_values: &[],
+            },
+            env.now + 3,
+        );
+        assert!(matches!(result, Err(AuthError::InvalidCredentials)));
+        assert_eq!(
+            crate::password::verify_call_count(),
+            1,
+            "disabled-user password change must run the dummy Argon2 verification"
+        );
     }
 }

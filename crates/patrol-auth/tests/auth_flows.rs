@@ -4418,3 +4418,301 @@ fn own_password_throttle_key_does_not_collide_with_login_names() {
         .is_ok());
     let _ = &env.dir;
 }
+
+#[test]
+fn admin_cli_invalid_pat_with_valid_key_is_audited() {
+    let env = AuthEnv::new();
+    let t0 = NOW + 80_000;
+    let unknown_pat = format!("patrol_pat_{}", "0".repeat(64));
+    let audits = |env: &AuthEnv| -> Vec<patrol_store::AuditEntry> {
+        audit_entries(env)
+            .into_iter()
+            .filter(|entry| entry.action == "auth.admin_cli" && entry.result == "denied")
+            .collect()
+    };
+    for (index, raw) in ["", "not-a-pat", unknown_pat.as_str()].iter().enumerate() {
+        assert!(matches!(
+            env.service
+                .authenticate_admin_cli(&env.store, &env.key_bytes, raw, t0 + index as i64,),
+            Err(AuthError::Forbidden)
+        ));
+    }
+    let collected = audits(&env);
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected[0].reason.as_deref(), Some("invalid_admin_pat"));
+    assert_eq!(collected[0].actor_id, "anonymous");
+    assert_eq!(collected[0].actor_kind, StoreActorKind::System);
+    assert_eq!(collected[0].origin, Origin::Cli);
+    let next_window = t0 + 60_000;
+    assert!(matches!(
+        env.service.authenticate_admin_cli(
+            &env.store,
+            &env.key_bytes,
+            unknown_pat.as_str(),
+            next_window,
+        ),
+        Err(AuthError::Forbidden)
+    ));
+    assert_eq!(audits(&env).len(), 2);
+    let _ = &env.dir;
+}
+
+#[test]
+fn web_login_success_clears_account_failures() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-web-clear",
+        "webclear",
+        "webclear-password-123",
+        UserRole::Operator,
+    );
+    let t0 = NOW + 90_000;
+    for index in 0..4 {
+        assert!(matches!(
+            env.service.login_web(
+                &env.store,
+                "webclear",
+                "wrong-webclear-123",
+                PORT,
+                t0 + index,
+            ),
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    env.service
+        .login_web(
+            &env.store,
+            "webclear",
+            "webclear-password-123",
+            PORT,
+            t0 + 10,
+        )
+        .expect("correct web login clears failures");
+    for index in 0..4 {
+        assert!(
+            matches!(
+                env.service.login_web(
+                    &env.store,
+                    "webclear",
+                    "wrong-webclear-123",
+                    PORT,
+                    t0 + 20 + index,
+                ),
+                Err(AuthError::InvalidCredentials)
+            ),
+            "new failure {index} must be tested, not throttled"
+        );
+    }
+    env.service
+        .login_web(
+            &env.store,
+            "webclear",
+            "webclear-password-123",
+            PORT,
+            t0 + 30,
+        )
+        .expect("another correct web login after four more failures");
+    let _ = &env.dir;
+}
+
+#[test]
+fn own_password_success_clears_account_failures() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-own-clear",
+        "ownclear",
+        "ownclear-password-123",
+        UserRole::Operator,
+    );
+    let t0 = NOW + 100_000;
+    let first_login = env
+        .service
+        .login_web(&env.store, "ownclear", "ownclear-password-123", PORT, t0)
+        .expect("login");
+    let first_principal = env
+        .service
+        .authenticate_session(&env.store, first_login.raw_token().expose(), t0 + 1)
+        .expect("principal");
+    let first_csrf = first_login.csrf_token(validated_host());
+    let first_csrf_values = [first_csrf.as_str()];
+    for index in 0..4 {
+        assert!(matches!(
+            env.service.change_own_password(
+                &env.store,
+                &first_principal,
+                "wrong-ownclear-123",
+                "ownclear-password-456",
+                web_context(&first_csrf_values),
+                t0 + 2 + index,
+            ),
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    env.service
+        .change_own_password(
+            &env.store,
+            &first_principal,
+            "ownclear-password-123",
+            "ownclear-password-456",
+            web_context(&first_csrf_values),
+            t0 + 10,
+        )
+        .expect("successful own-password change clears failures");
+    let second_login = env
+        .service
+        .login_web(
+            &env.store,
+            "ownclear",
+            "ownclear-password-456",
+            PORT,
+            t0 + 20,
+        )
+        .expect("login with new password");
+    let second_principal = env
+        .service
+        .authenticate_session(&env.store, second_login.raw_token().expose(), t0 + 21)
+        .expect("second principal");
+    let second_csrf = second_login.csrf_token(validated_host());
+    let second_csrf_values = [second_csrf.as_str()];
+    for index in 0..4 {
+        assert!(
+            matches!(
+                env.service.change_own_password(
+                    &env.store,
+                    &second_principal,
+                    "wrong-ownclear-999",
+                    "ownclear-password-789",
+                    web_context(&second_csrf_values),
+                    t0 + 30 + index,
+                ),
+                Err(AuthError::InvalidCredentials)
+            ),
+            "new own-password failure {index} must be tested, not throttled"
+        );
+    }
+    env.service
+        .change_own_password(
+            &env.store,
+            &second_principal,
+            "ownclear-password-456",
+            "ownclear-password-789",
+            web_context(&second_csrf_values),
+            t0 + 40,
+        )
+        .expect("correct own-password change after four more failures");
+    let _ = &env.dir;
+}
+
+#[test]
+fn admin_cli_failure_audit_clock_is_monotonic() {
+    let env = AuthEnv::new();
+    let admin_pat = env
+        .service
+        .login_cli(&env.store, "admin", &env.admin_password, NOW)
+        .expect("admin pat");
+    let raw_admin_pat = admin_pat.raw_token().expose().to_string();
+    let mut wrong_key = env.key_bytes.clone();
+    wrong_key[0] ^= 0xff;
+    let t0 = NOW + 200_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, t0),
+        Err(AuthError::Forbidden)
+    ));
+    let admin_audits = |env: &AuthEnv| -> Vec<patrol_store::AuditEntry> {
+        audit_entries(env)
+            .into_iter()
+            .filter(|entry| entry.action == "auth.admin_cli" && entry.result == "denied")
+            .collect()
+    };
+    assert_eq!(admin_audits(&env).len(), 1);
+    // Clock moves backwards 10 minutes: logical time does not move, so still one audit.
+    let rolled_back = t0 - 600_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, rolled_back),
+        Err(AuthError::Forbidden)
+    ));
+    assert_eq!(admin_audits(&env).len(), 1);
+    assert!(matches!(
+        env.service.authenticate_admin_cli(
+            &env.store,
+            &wrong_key,
+            &raw_admin_pat,
+            rolled_back + 59_999
+        ),
+        Err(AuthError::Forbidden)
+    ));
+    assert_eq!(admin_audits(&env).len(), 1);
+    // 60s of forward movement after the rollback reaches the new logical window.
+    assert!(matches!(
+        env.service.authenticate_admin_cli(
+            &env.store,
+            &wrong_key,
+            &raw_admin_pat,
+            rolled_back + 60_000
+        ),
+        Err(AuthError::Forbidden)
+    ));
+    let audits = admin_audits(&env);
+    assert_eq!(audits.len(), 2);
+    // Audit timestamps use the real clock even though the decision window is monotonic;
+    // audit_entries orders by created_at, so the rolled-back real timestamp sorts first.
+    assert_eq!(audits[0].created_at, rolled_back + 60_000);
+    assert_eq!(audits[1].created_at, t0);
+    let _ = &env.dir;
+}
+
+#[test]
+fn admin_cli_audit_timestamps_use_real_clock_across_jumps() {
+    let env = AuthEnv::new();
+    let admin_pat = env
+        .service
+        .login_cli(&env.store, "admin", &env.admin_password, NOW)
+        .expect("admin pat");
+    let raw_admin_pat = admin_pat.raw_token().expose().to_string();
+    let mut wrong_key = env.key_bytes.clone();
+    wrong_key[0] ^= 0xff;
+    let admin_audits = |env: &AuthEnv| -> Vec<patrol_store::AuditEntry> {
+        audit_entries(env)
+            .into_iter()
+            .filter(|entry| entry.action == "auth.admin_cli" && entry.result == "denied")
+            .collect()
+    };
+    let t0 = NOW + 300_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, t0),
+        Err(AuthError::Forbidden)
+    ));
+    let year = 365_i64 * 24 * 60 * 60 * 1000;
+    let jumped = t0 + year;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, jumped),
+        Err(AuthError::Forbidden)
+    ));
+    // Clock back to normal shortly after t0: monotonic window stays closed and no audit is faked
+    // with a future timestamp.
+    let back = t0 + 240_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, back),
+        Err(AuthError::Forbidden)
+    ));
+    let audits = admin_audits(&env);
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].created_at, t0);
+    assert_eq!(audits[1].created_at, jumped);
+    // Later a new logical window is due; its timestamp is the real now, not logical time.
+    let later = jumped + 120_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, later),
+        Err(AuthError::Forbidden)
+    ));
+    let audits = admin_audits(&env);
+    assert_eq!(audits.len(), 3);
+    assert_eq!(audits[2].created_at, later);
+    let _ = &env.dir;
+}
