@@ -17,12 +17,12 @@ pub const ADMIN_KEY_BYTES: usize = 32;
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(all(
     target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64")
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
 ))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 const O_NOFOLLOW: i32 = 0x8000;
 #[cfg(all(
     target_os = "linux",
@@ -222,6 +222,19 @@ impl AdminKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nofollow_constant_matches_target_platform() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(O_NOFOLLOW, 0x0100);
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+        ))]
+        assert_eq!(O_NOFOLLOW, 0o400000);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        assert_eq!(O_NOFOLLOW, 0x8000);
+    }
 
     #[test]
     fn wipe_zeroizes_admin_key_bytes() {

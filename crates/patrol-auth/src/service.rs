@@ -18,7 +18,7 @@ use crate::policy::{
     authorize, authorize_parts, Action, ActorKind, AdminProof, CredentialKind, Principal,
 };
 use crate::secret::SecretString;
-use crate::throttle::{Throttle, ThrottleScope, GLOBAL_WINDOW_MS};
+use crate::throttle::{Throttle, ThrottleKey, ThrottleScope, GLOBAL_WINDOW_MS};
 use crate::token::{
     generate_pat_token, generate_session_token, hash_token, is_valid_pat, new_opaque_id,
     session_cookie_header, session_idle_expired, MAX_SESSIONS_PER_USER, PAT_DEFAULT_TTL_MS,
@@ -128,7 +128,7 @@ struct Revalidation {
 /// Opaque: fields are private and only `AuthService` can construct it.
 pub struct VerifiedLogin {
     origin: Origin,
-    account_key: String,
+    account_key: ThrottleKey,
     user_id: String,
     verified_phc: String,
     new_phc: Option<String>,
@@ -565,13 +565,13 @@ impl AuthService {
         origin: Origin,
         now: i64,
     ) -> Result<VerifiedLogin, AuthError> {
-        let account_key = username.to_ascii_lowercase();
-        let permit = match self.throttle.reserve(&account_key, now) {
+        let throttle_key = ThrottleKey::login(username);
+        let permit = match self.throttle.reserve(&throttle_key, now) {
             Ok(permit) => permit,
             Err(block) => {
                 if self
                     .throttle
-                    .note_throttle_audit(&account_key, now, block.scope)
+                    .note_throttle_audit(&throttle_key, now, block.scope)
                 {
                     self.record_login_denial(store, origin, throttle_reason(block.scope), now)?;
                 }
@@ -616,7 +616,7 @@ impl AuthService {
         permit.release();
         Ok(VerifiedLogin {
             origin,
-            account_key,
+            account_key: throttle_key,
             user_id: user.id,
             verified_phc,
             new_phc,
@@ -752,7 +752,7 @@ impl AuthService {
 
     fn build_login_issued(
         &self,
-        account_key: &str,
+        account_key: &ThrottleKey,
         issued: LoginIssuedInternal,
         raw_token: SecretString,
         port_opt: Option<u16>,
@@ -1088,7 +1088,7 @@ impl AuthService {
         };
         self.check_operation_preconditions(store, principal, &request, now)?;
         validate_password(new_password)?;
-        let throttle_key = own_password_throttle_key(&user_id);
+        let throttle_key = ThrottleKey::own_password(&user_id);
         let permit = match self.throttle.reserve(&throttle_key, now) {
             Ok(permit) => permit,
             Err(block) => {
@@ -1188,7 +1188,7 @@ impl AuthService {
         match result {
             Ok(()) => {
                 self.throttle
-                    .record_success(&own_password_throttle_key(&actor_id));
+                    .record_success(ThrottleKey::own_password(&actor_id));
                 Ok(())
             }
             Err(AuthError::Store(StoreError::Conflict(message)))
@@ -1475,10 +1475,6 @@ fn throttle_reason(scope: ThrottleScope) -> &'static str {
         ThrottleScope::Global => "throttled_global",
         ThrottleScope::Capacity => "throttled_capacity",
     }
-}
-
-fn own_password_throttle_key(user_id: &str) -> String {
-    format!("own-password:{user_id}")
 }
 
 fn audit_record_inner(

@@ -4297,3 +4297,124 @@ fn cli_login_success_clears_account_failures() {
         .expect("another correct cli login after four more failures");
     let _ = &env.dir;
 }
+
+#[test]
+fn own_password_throttle_key_does_not_collide_with_login_names() {
+    let env = AuthEnv::new();
+    env.create_user("bob", "bob", "bob-password-123", UserRole::Operator);
+    env.create_user(
+        "u-collide",
+        "own-password:bob",
+        "collide-password-123",
+        UserRole::Operator,
+    );
+    let t0 = NOW + 30_000;
+    for index in 0..5 {
+        assert!(matches!(
+            env.service.login_web(
+                &env.store,
+                "own-password:bob",
+                "wrong-collide-password-123",
+                PORT,
+                t0 + index,
+            ),
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    assert!(matches!(
+        env.service.login_web(
+            &env.store,
+            "own-password:bob",
+            "collide-password-123",
+            PORT,
+            t0 + 10,
+        ),
+        Err(AuthError::Throttled { .. })
+    ));
+    // Failed logins for username "own-password:bob" are in the Login namespace and do not block
+    // bob's own-password change (OwnPassword namespace).
+    let bob_login = env
+        .service
+        .login_web(&env.store, "bob", "bob-password-123", PORT, t0 + 20)
+        .expect("bob login");
+    let bob = env
+        .service
+        .authenticate_session(&env.store, bob_login.raw_token().expose(), t0 + 21)
+        .expect("bob principal");
+    let bob_csrf = bob_login.csrf_token(validated_host());
+    let bob_csrf_values = [bob_csrf.as_str()];
+    env.service
+        .change_own_password(
+            &env.store,
+            &bob,
+            "bob-password-123",
+            "bob-new-password-123",
+            web_context(&bob_csrf_values),
+            t0 + 22,
+        )
+        .expect("bob own-password change unaffected by colliding login name");
+    assert!(env
+        .service
+        .login_web(&env.store, "bob", "bob-new-password-123", PORT, t0 + 23)
+        .is_ok());
+
+    // Reverse direction: own-password failures for dave do not block login for username
+    // "own-password:dave" or login for dave.
+    env.create_user("dave", "dave", "dave-password-123", UserRole::Operator);
+    env.create_user(
+        "u-collide-dave",
+        "own-password:dave",
+        "dave-collide-password-123",
+        UserRole::Operator,
+    );
+    let dave_login = env
+        .service
+        .login_web(&env.store, "dave", "dave-password-123", PORT, t0 + 30)
+        .expect("dave login");
+    let dave = env
+        .service
+        .authenticate_session(&env.store, dave_login.raw_token().expose(), t0 + 31)
+        .expect("dave principal");
+    let dave_csrf = dave_login.csrf_token(validated_host());
+    let dave_csrf_values = [dave_csrf.as_str()];
+    for index in 0..5 {
+        assert!(matches!(
+            env.service.change_own_password(
+                &env.store,
+                &dave,
+                "wrong-dave-current-123",
+                "dave-new-password-123",
+                web_context(&dave_csrf_values),
+                t0 + 40 + index,
+            ),
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    assert!(matches!(
+        env.service.change_own_password(
+            &env.store,
+            &dave,
+            "dave-password-123",
+            "dave-new-password-123",
+            web_context(&dave_csrf_values),
+            t0 + 50,
+        ),
+        Err(AuthError::Throttled { .. })
+    ));
+    // Colliding username login still succeeds (own-password throttle did not enter its namespace).
+    assert!(env
+        .service
+        .login_web(
+            &env.store,
+            "own-password:dave",
+            "dave-collide-password-123",
+            PORT,
+            t0 + 51,
+        )
+        .is_ok());
+    assert!(env
+        .service
+        .login_web(&env.store, "dave", "dave-password-123", PORT, t0 + 52)
+        .is_ok());
+    let _ = &env.dir;
+}

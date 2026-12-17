@@ -282,12 +282,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn global_argon2_gate_allows_at_most_two_concurrent_permits() {
-        let first = gate().acquire();
-        let second = gate().acquire();
-        assert!(gate().try_acquire().is_none());
+    fn argon2_gate_allows_at_most_two_concurrent_permits() {
+        let test_gate: &'static Argon2Gate = Box::leak(Box::new(Argon2Gate::new()));
+        let first = test_gate.acquire();
+        let second = test_gate.acquire();
+        assert!(test_gate.try_acquire().is_none());
         drop(first);
-        let third = gate().try_acquire().expect("permit after release");
+        let third = test_gate.try_acquire().expect("permit after release");
         drop(second);
         drop(third);
     }

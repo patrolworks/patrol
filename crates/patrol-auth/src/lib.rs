@@ -31,7 +31,7 @@ pub use service::{
     VerifiedPasswordChange, WebLogin,
 };
 pub use throttle::{
-    Throttle, ThrottleBlock, ThrottlePermit, ThrottleScope, ACCOUNT_MAX_FAILURES,
+    Throttle, ThrottleBlock, ThrottleKey, ThrottlePermit, ThrottleScope, ACCOUNT_MAX_FAILURES,
     ACCOUNT_WINDOW_MS, GLOBAL_MAX_FAILURES, GLOBAL_WINDOW_MS, MAX_TRACKED_ACCOUNTS,
 };
 pub use token::{

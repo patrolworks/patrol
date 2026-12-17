@@ -13,6 +13,48 @@ pub const GLOBAL_MAX_FAILURES: u32 = 60;
 pub const GLOBAL_WINDOW_MS: i64 = 60 * 1000;
 pub const MAX_TRACKED_ACCOUNTS: usize = 4096;
 
+/// Typed throttle namespace so login usernames and own-password user IDs can never collide even
+/// when their raw text happens to match (for example a user named `own-password:bob`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ThrottleKey {
+    Login(String),
+    OwnPassword(String),
+}
+
+impl ThrottleKey {
+    pub fn login(username: &str) -> Self {
+        Self::Login(username.to_ascii_lowercase())
+    }
+
+    pub fn own_password(user_id: &str) -> Self {
+        Self::OwnPassword(user_id.to_string())
+    }
+}
+
+impl From<&str> for ThrottleKey {
+    fn from(value: &str) -> Self {
+        Self::login(value)
+    }
+}
+
+impl From<String> for ThrottleKey {
+    fn from(value: String) -> Self {
+        Self::Login(value.to_ascii_lowercase())
+    }
+}
+
+impl From<&String> for ThrottleKey {
+    fn from(value: &String) -> Self {
+        Self::login(value)
+    }
+}
+
+impl From<&ThrottleKey> for ThrottleKey {
+    fn from(value: &ThrottleKey) -> Self {
+        value.clone()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThrottleScope {
     Account,
@@ -44,7 +86,7 @@ struct GlobalWindow {
 #[derive(Debug)]
 struct ThrottleState {
     last_now: i64,
-    accounts: HashMap<String, AccountEntry>,
+    accounts: HashMap<ThrottleKey, AccountEntry>,
     global: Option<GlobalWindow>,
     global_audit_window: Option<i64>,
     capacity_audit_window: Option<i64>,
@@ -106,7 +148,7 @@ impl ThrottleState {
         }
     }
 
-    fn ensure_account(&mut self, account_key: &str, now: i64) -> Result<(), ThrottleBlock> {
+    fn ensure_account(&mut self, account_key: &ThrottleKey, now: i64) -> Result<(), ThrottleBlock> {
         if let Some(entry) = self.accounts.get_mut(account_key) {
             if !Self::account_window_active(entry, now) {
                 entry.window_start = now;
@@ -127,7 +169,7 @@ impl ThrottleState {
             }
         }
         self.accounts.insert(
-            account_key.to_string(),
+            account_key.clone(),
             AccountEntry {
                 window_start: now,
                 failures: 0,
@@ -138,7 +180,7 @@ impl ThrottleState {
         Ok(())
     }
 
-    fn release_in_progress(&mut self, account_key: &str, global_window_start: i64) {
+    fn release_in_progress(&mut self, account_key: &ThrottleKey, global_window_start: i64) {
         if let Some(entry) = self.accounts.get_mut(account_key) {
             entry.in_progress = entry.in_progress.saturating_sub(1);
         }
@@ -166,7 +208,7 @@ impl Default for Throttle {
 /// dropping it (error/panic/before completion) releases the reservation without counting a failure.
 pub struct ThrottlePermit<'a> {
     throttle: &'a Throttle,
-    account_key: Option<String>,
+    account_key: Option<ThrottleKey>,
     global_window_start: i64,
     reserved_at: i64,
 }
@@ -270,12 +312,13 @@ impl Throttle {
     /// in-progress slot for the account and globally until confirmed or dropped.
     pub fn reserve(
         &self,
-        account_key: &str,
+        account_key: impl Into<ThrottleKey>,
         now: i64,
     ) -> Result<ThrottlePermit<'_>, ThrottleBlock> {
+        let account_key = account_key.into();
         let mut state = self.lock();
         let now = state.effective_now(now);
-        if let Some(entry) = state.accounts.get(account_key) {
+        if let Some(entry) = state.accounts.get(&account_key) {
             if ThrottleState::account_blocked(entry, now) {
                 let deadline = entry.window_start.saturating_add(ACCOUNT_WINDOW_MS);
                 return Err(ThrottleBlock {
@@ -292,7 +335,7 @@ impl Throttle {
                 });
             }
         }
-        state.ensure_account(account_key, now)?;
+        state.ensure_account(&account_key, now)?;
         let global_expired = state
             .global
             .as_ref()
@@ -309,25 +352,26 @@ impl Throttle {
             window.in_progress = window.in_progress.saturating_add(1);
             window.window_start
         };
-        if let Some(entry) = state.accounts.get_mut(account_key) {
+        if let Some(entry) = state.accounts.get_mut(&account_key) {
             entry.in_progress = entry.in_progress.saturating_add(1);
         }
         Ok(ThrottlePermit {
             throttle: self,
-            account_key: Some(account_key.to_string()),
+            account_key: Some(account_key),
             global_window_start,
             reserved_at: now,
         })
     }
 
     /// Successful authentication clears the account's failure window (global is time-bounded only).
-    pub fn record_success(&self, account_key: &str) {
+    pub fn record_success(&self, account_key: impl Into<ThrottleKey>) {
+        let account_key = account_key.into();
         let mut state = self.lock();
-        if let Some(entry) = state.accounts.get_mut(account_key) {
+        if let Some(entry) = state.accounts.get_mut(&account_key) {
             entry.failures = 0;
             entry.throttle_audit_window = None;
             if entry.in_progress == 0 {
-                state.accounts.remove(account_key);
+                state.accounts.remove(&account_key);
             }
         }
     }
@@ -335,7 +379,13 @@ impl Throttle {
     /// Returns true at most once per account/window, per global window, or per capacity window for
     /// throttle denial audit aggregation. Attempts during a block do not renew the window or this
     /// marker.
-    pub fn note_throttle_audit(&self, account_key: &str, now: i64, scope: ThrottleScope) -> bool {
+    pub fn note_throttle_audit(
+        &self,
+        account_key: impl Into<ThrottleKey>,
+        now: i64,
+        scope: ThrottleScope,
+    ) -> bool {
+        let account_key = account_key.into();
         let mut state = self.lock();
         let now = state.effective_now(now);
         match scope {
@@ -363,7 +413,7 @@ impl Throttle {
                 due
             }
             ThrottleScope::Account => {
-                if let Some(entry) = state.accounts.get_mut(account_key) {
+                if let Some(entry) = state.accounts.get_mut(&account_key) {
                     if !ThrottleState::account_window_active(entry, now) {
                         return false;
                     }
@@ -468,7 +518,10 @@ mod tests {
         assert_eq!(block.scope, ThrottleScope::Global);
         assert_eq!(block.retry_after_ms, GLOBAL_WINDOW_MS - 1000);
         // A globally blocked attempt does not create an account entry.
-        assert!(!throttle.lock().accounts.contains_key("new-user"));
+        assert!(!throttle
+            .lock()
+            .accounts
+            .contains_key(&ThrottleKey::Login("new-user".to_string())));
         assert!(throttle.reserve("new-user", t0 + GLOBAL_WINDOW_MS).is_ok());
     }
 
@@ -480,7 +533,7 @@ mod tests {
         for index in 0..60 {
             permits.push(
                 throttle
-                    .reserve(&format!("reserved-{index}"), t0)
+                    .reserve(format!("reserved-{index}"), t0)
                     .expect("slot"),
             );
         }
@@ -517,7 +570,7 @@ mod tests {
             let mut state = full.lock();
             for index in 0..MAX_TRACKED_ACCOUNTS {
                 state.accounts.insert(
-                    format!("retained-{index}"),
+                    ThrottleKey::Login(format!("retained-{index}")),
                     AccountEntry {
                         window_start: t0,
                         failures: 1,
@@ -586,7 +639,7 @@ mod tests {
             let mut state = throttle.lock();
             for index in 0..MAX_TRACKED_ACCOUNTS {
                 state.accounts.insert(
-                    format!("expired-{index}"),
+                    ThrottleKey::Login(format!("expired-{index}")),
                     AccountEntry {
                         window_start: t0,
                         failures: 1,
@@ -603,7 +656,9 @@ mod tests {
             .release();
         let state = throttle.lock();
         assert_eq!(state.accounts.len(), 1);
-        assert!(state.accounts.contains_key("fresh-after-expiry"));
+        assert!(state
+            .accounts
+            .contains_key(&ThrottleKey::Login("fresh-after-expiry".to_string())));
     }
 
     #[test]
@@ -665,5 +720,43 @@ mod tests {
         assert_eq!(block.scope, ThrottleScope::Global);
         assert!(throttle.note_throttle_audit("new-overflow", next + 1, ThrottleScope::Global));
         assert!(!throttle.note_throttle_audit("new-other", next + 2, ThrottleScope::Global));
+    }
+
+    #[test]
+    fn login_and_own_password_keys_are_independent() {
+        let throttle = Throttle::new();
+        let t0 = 10_000_000;
+        let login = ThrottleKey::login("own-password:bob");
+        let own = ThrottleKey::own_password("bob");
+        for _ in 0..5 {
+            throttle
+                .reserve(&login, t0)
+                .expect("login slot")
+                .confirm_failure();
+        }
+        assert_eq!(
+            throttle
+                .reserve(&login, t0 + 1)
+                .expect_err("login blocked")
+                .scope,
+            ThrottleScope::Account
+        );
+        throttle
+            .reserve(&own, t0 + 1)
+            .expect("own-password key unaffected by login key")
+            .confirm_failure();
+        for _ in 0..4 {
+            throttle
+                .reserve(&own, t0 + 1)
+                .expect("own slot")
+                .confirm_failure();
+        }
+        assert_eq!(
+            throttle
+                .reserve(&own, t0 + 2)
+                .expect_err("own password blocked independently")
+                .scope,
+            ThrottleScope::Account
+        );
     }
 }
