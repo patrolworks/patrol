@@ -45,7 +45,13 @@ fn mode_text(mode: u32) -> String {
 }
 
 fn validate_dir_meta(path: &Path, expected_uid: u32, label: &str) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|_| format!("{label} unavailable"))?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("{label} does not exist"));
+        }
+        Err(_) => return Err(format!("{label} unavailable")),
+    };
     if meta.file_type().is_symlink() {
         return Err(format!("{label} must not be a symlink"));
     }
@@ -108,6 +114,13 @@ fn validate_state_permissions(
     euid: u32,
 ) -> Result<(), String> {
     validate_dir_meta(state_dir, euid, "state directory")?;
+    match fs::symlink_metadata(state_dir.join("patrol.db")) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("database file is missing".to_string());
+        }
+        Err(_) => return Err("database file unavailable".to_string()),
+    }
     if let Some(token_file) = token_file {
         validate_token_file_permissions(token_file, euid)?;
     }

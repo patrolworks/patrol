@@ -149,9 +149,145 @@ fn open_store(state_dir: &Path, now: i64) -> Result<Store, CliError> {
     Store::open(StoreConfig::new(state_dir), now).map_err(map_store_error)
 }
 
+fn validate_existing_store_file(
+    path: &Path,
+    expected_uid: u32,
+    label: &str,
+) -> Result<(), CliError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::Failed(format!("{label} is missing")));
+        }
+        Err(_) => return Err(CliError::Failed(format!("{label} unavailable"))),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CliError::Failed(format!("{label} must not be a symlink")));
+    }
+    if !meta.is_file() {
+        return Err(CliError::Failed(format!("{label} must be a regular file")));
+    }
+    if meta.nlink() != 1 {
+        return Err(CliError::Failed(format!("{label} must not be hard linked")));
+    }
+    if meta.uid() != expected_uid {
+        return Err(CliError::Failed(format!("{label} owner mismatch")));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(CliError::Failed(format!(
+            "{label} permissions must be 0600 (found {mode:04o})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_existing_store(state_dir: &Path, expected_uid: u32) -> Result<(), CliError> {
+    let meta = match fs::symlink_metadata(state_dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::Failed(
+                "state directory does not exist".to_string(),
+            ));
+        }
+        Err(_) => return Err(CliError::Failed("state directory unavailable".to_string())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CliError::Failed(
+            "state directory must not be a symlink".to_string(),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(CliError::Failed(
+            "state path is not a directory".to_string(),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o700 {
+        return Err(CliError::Failed(format!(
+            "state directory permissions must be 0700 (found {mode:04o})"
+        )));
+    }
+    if meta.uid() != expected_uid {
+        return Err(CliError::Failed(
+            "state directory owner mismatch".to_string(),
+        ));
+    }
+    let db_path = state_dir.join("patrol.db");
+    validate_existing_store_file(&db_path, expected_uid, "database file")?;
+    validate_existing_store_file(
+        &state_dir.join("patrol.lock"),
+        expected_uid,
+        "store lock file",
+    )?;
+    for sidecar in ["patrol.db-wal", "patrol.db-shm"] {
+        let path = state_dir.join(sidecar);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => validate_existing_store_file(&path, expected_uid, "store file")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CliError::Failed("store file unavailable".to_string())),
+        }
+    }
+    let before = fs::symlink_metadata(&db_path)
+        .map_err(|_| CliError::Failed("database file unavailable".to_string()))?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(&db_path)
+        .map_err(|_| CliError::Failed("cannot open database file".to_string()))?;
+    let after = file
+        .metadata()
+        .map_err(|_| CliError::Failed("database file metadata unavailable".to_string()))?;
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(CliError::Failed(
+            "database file changed while opening".to_string(),
+        ));
+    }
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).map_err(|_| {
+        CliError::Failed("database file is not a valid Patrol database".to_string())
+    })?;
+    if &header != b"SQLite format 3\0" {
+        return Err(CliError::Failed(
+            "database file is not a valid Patrol database".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_existing_store(state_dir: &Path, now: i64, expected_uid: u32) -> Result<Store, CliError> {
+    validate_existing_store(state_dir, expected_uid)?;
+    Store::open(StoreConfig::new(state_dir), now).map_err(map_store_error)
+}
+
 fn new_audit_id(prefix: &str) -> Result<String, CliError> {
     let random = random_hex_bytes(16).map_err(map_auth_error)?;
     Ok(format!("{prefix}_{random}"))
+}
+
+fn escape_output_field(value: &str) -> String {
+    let mut escaped = String::new();
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}'
+                        | '\u{200e}' | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                ) =>
+            {
+                escaped.push_str(&format!("\\u{{{:x}}}", ch as u32));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 fn validate_identifier(field: &str, value: &str) -> Result<(), CliError> {
@@ -247,7 +383,7 @@ pub fn recover(ctx: &mut CliContext<'_>, state_dir: &Path, username: &str) -> Re
     validate_identifier("username", username)?;
     require_tty(ctx.tty)?;
     let now = ctx.now;
-    let store = open_store(state_dir, now)?;
+    let store = open_existing_store(state_dir, now, ctx.euid)?;
     let user = store
         .read_view()
         .map_err(map_store_error)?
@@ -531,7 +667,7 @@ pub fn token_create(
     validate_reserved_token_path(token_file)?;
     let now = ctx.now;
     let euid = ctx.euid;
-    let store = open_store(state_dir, now)?;
+    let store = open_existing_store(state_dir, now, ctx.euid)?;
     let user = store
         .read_view()
         .map_err(map_store_error)?
@@ -597,7 +733,7 @@ pub fn token_list(
     ensure_not_root(ctx.euid)?;
     validate_identifier("user-id", user_id)?;
     let now = ctx.now;
-    let store = open_store(state_dir, now)?;
+    let store = open_existing_store(state_dir, now, ctx.euid)?;
     let view = store.read_view().map_err(map_store_error)?;
     if view.user_by_id(user_id).map_err(map_store_error)?.is_none() {
         return Err(CliError::Failed("user was not found".to_string()));
@@ -618,8 +754,12 @@ pub fn token_list(
         write_line(
             ctx.out,
             &format!(
-                "{}\t{}\t{}\t{}\t{}",
-                token.id, token.user_id, token.label, expires, status
+                "token-id={} | user-id={} | label={} | expires-at={} | status={}",
+                escape_output_field(&token.id),
+                escape_output_field(&token.user_id),
+                escape_output_field(&token.label),
+                escape_output_field(&expires),
+                escape_output_field(status),
             ),
         )?;
     }
@@ -634,7 +774,7 @@ pub fn token_revoke(
     ensure_not_root(ctx.euid)?;
     validate_identifier("token-id", token_id)?;
     let now = ctx.now;
-    let store = open_store(state_dir, now)?;
+    let store = open_existing_store(state_dir, now, ctx.euid)?;
     let audit_id = new_audit_id("aud")?;
     let mut audit = AuditRecord::new(audit_id, "auth.pat.revoke", "token", "ok");
     audit.target_id = Some(token_id.to_string());
@@ -657,7 +797,7 @@ pub fn token_revoke_all(
     ensure_not_root(ctx.euid)?;
     validate_identifier("user-id", user_id)?;
     let now = ctx.now;
-    let store = open_store(state_dir, now)?;
+    let store = open_existing_store(state_dir, now, ctx.euid)?;
     let audit_id = new_audit_id("aud")?;
     let mut audit = AuditRecord::new(audit_id, "auth.pat.revoke_all", "user", "ok");
     audit.target_id = Some(user_id.to_string());

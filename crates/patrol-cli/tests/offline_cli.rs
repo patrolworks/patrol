@@ -584,12 +584,13 @@ fn token_lifecycle_writes_0600_file_shows_once_and_audits_system() {
     assert!(result.is_ok(), "{result:?}");
     let listed: Vec<&str> = out.lines().collect();
     assert_eq!(listed.len(), 1);
-    let fields: Vec<&str> = listed[0].split('\t').collect();
-    assert_eq!(fields[0], token_id);
-    assert_eq!(fields[1], "admin");
-    assert_eq!(fields[2], "cli-login");
-    assert_eq!(fields[3], (NOW + PAT_DEFAULT_TTL_MS).to_string());
-    assert_eq!(fields[4], "active");
+    assert_eq!(
+        listed[0],
+        format!(
+            "token-id={token_id} | user-id=admin | label=cli-login | expires-at={} | status=active",
+            NOW + PAT_DEFAULT_TTL_MS
+        )
+    );
     assert!(!out.contains(&raw_token));
     assert!(!out.contains(&raw_hash));
     // Revoke one token.
@@ -670,7 +671,7 @@ fn token_lifecycle_writes_0600_file_shows_once_and_audits_system() {
     let (result, out, _) = run_cli(&list_args, uid, false, NOW + 13, &[]);
     assert!(result.is_ok());
     assert_eq!(out.lines().count(), 3);
-    assert!(out.lines().all(|line| line.ends_with("\trevoked")));
+    assert!(out.lines().all(|line| line.ends_with("status=revoked")));
     assert!(!out.contains(&raw_token));
 }
 
@@ -1084,7 +1085,7 @@ fn token_commands_refuse_root_unknown_user_disabled_user_and_extremes() {
     ]);
     let (result, out, _) = run_cli(&list_args, uid, false, i64::MAX, &[]);
     assert!(result.is_ok(), "{result:?}");
-    assert!(out.ends_with("\texpired\n"));
+    assert!(out.ends_with("status=expired\n"));
 }
 
 #[test]
@@ -1224,7 +1225,7 @@ fn doctor_prints_exact_local_trusted_text_and_validates_all_permissions() {
     let missing_state = dir.path.join("state-missing");
     let missing_state_args = strings(&["doctor", "--state-dir", missing_state.to_str().unwrap()]);
     let (result, _, _) = run_cli(&missing_state_args, uid, false, NOW, &[]);
-    assert!(format!("{result:?}").contains("unavailable"));
+    assert!(format!("{result:?}").contains("does not exist"));
 }
 
 #[test]
@@ -1333,4 +1334,224 @@ fn root_is_refused_for_every_offline_command_without_side_effects() {
         assert!(!state.exists());
         assert!(!token_file.exists());
     }
+}
+
+#[test]
+fn token_list_escapes_control_characters_and_cannot_inject_lines() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    let token_file = dir.path.join("escaped.token");
+    let fake_token_line = format!("patrol_pat_{}", "a".repeat(64));
+    let label = format!(
+        "evil\n{fake_token_line}\x1b[2J\t\r\u{9b}31m\x01\x7f\u{2028}\\ \"quoted\" --dash café 😀"
+    );
+    let create_args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+        "--label",
+        &label,
+        "--token-file",
+        token_file.to_str().unwrap(),
+    ]);
+    let (result, create_out, _) = run_cli(&create_args, uid, false, NOW, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!create_out.contains(&fake_token_line));
+    let list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    let (result, out, _) = run_cli(&list_args, uid, false, NOW + 1, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 1, "label must not create extra lines: {out:?}");
+    assert!(lines[0].starts_with("token-id=tok_"), "{:?}", lines[0]);
+    assert!(!out.lines().any(|line| line.starts_with("patrol_pat_")));
+    assert!(
+        out.chars()
+            .all(|ch| ch == '\n' || (!ch.is_control() && ch != '\u{2028}' && ch != '\u{2029}')),
+        "raw control/line separator in output: {out:?}"
+    );
+    assert!(
+        out.bytes()
+            .all(|byte| byte == b'\n' || (byte >= 0x20 && byte != 0x7f)),
+        "raw control byte in output: {out:?}"
+    );
+    for escaped in [
+        "\\n",
+        "\\t",
+        "\\r",
+        "\\u{1b}",
+        "\\u{9b}",
+        "\\u{1}",
+        "\\u{7f}",
+        "\\u{2028}",
+        "\\\\",
+    ] {
+        assert!(
+            out.contains(escaped),
+            "missing visible escape {escaped} in {out:?}"
+        );
+    }
+    assert!(out.contains("patrol_pat_"));
+    assert!(out.contains("\"quoted\""));
+    assert!(out.contains("--dash"));
+    assert!(out.contains("café"));
+    assert!(out.contains("😀"));
+    assert!(out.contains(" | label=evil\\n"));
+    // A label that is exactly a token-looking line still appears as an escaped/structured field,
+    // never as its own token line.
+    let token_file2 = dir.path.join("escaped2.token");
+    let create_args2 = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+        "--label",
+        &fake_token_line,
+        "--token-file",
+        token_file2.to_str().unwrap(),
+    ]);
+    assert!(run_cli(&create_args2, uid, false, NOW + 2, &[]).0.is_ok());
+    let (result, out2, _) = run_cli(&list_args, uid, false, NOW + 3, &[]);
+    assert!(result.is_ok());
+    assert_eq!(out2.lines().count(), 2);
+    assert!(!out2.lines().any(|line| line.starts_with("patrol_pat_")));
+    assert!(out2
+        .lines()
+        .all(|line| line.starts_with("token-id=tok_") && line.contains(" | label=")));
+}
+
+#[test]
+fn non_bootstrap_commands_never_create_state_directories_or_files() {
+    let dir = TestDir::new();
+    let uid = dir.uid();
+    let token_file = dir.path.join("never-created.token");
+    let build_commands = |state: &Path| -> Vec<Vec<String>> {
+        let state_text = state.to_str().unwrap();
+        let token_text = token_file.to_str().unwrap();
+        vec![
+            strings(&[
+                "token",
+                "list",
+                "--state-dir",
+                state_text,
+                "--user-id",
+                "admin",
+            ]),
+            strings(&[
+                "token",
+                "create",
+                "--state-dir",
+                state_text,
+                "--user-id",
+                "admin",
+                "--label",
+                "x",
+                "--token-file",
+                token_text,
+            ]),
+            strings(&[
+                "token",
+                "revoke",
+                "--state-dir",
+                state_text,
+                "--token-id",
+                "tok_x",
+            ]),
+            strings(&[
+                "token",
+                "revoke-all",
+                "--state-dir",
+                state_text,
+                "--user-id",
+                "admin",
+            ]),
+            strings(&["recover", "--state-dir", state_text, "--username", "admin"]),
+            strings(&["doctor", "--state-dir", state_text]),
+        ]
+    };
+    // Completely missing state-dir (typo): all fail without creating anything.
+    let missing = dir.state("typo-missing");
+    for args in build_commands(&missing) {
+        let (result, out, prompts) = run_cli(&args, uid, true, NOW, &[]);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{args:?}");
+        assert!(
+            format!("{result:?}").contains("does not exist"),
+            "{result:?}"
+        );
+        assert!(!missing.exists(), "{args:?}");
+        assert!(!token_file.exists(), "{args:?}");
+        assert!(prompts.is_empty(), "{args:?}");
+        if args[0] != "doctor" {
+            assert!(out.is_empty(), "{args:?}");
+        }
+    }
+    // Existing empty typo directory (no database): all fail and leave the directory empty.
+    let empty = dir.state("typo-empty");
+    DirBuilder::new().mode(0o700).create(&empty).unwrap();
+    for args in build_commands(&empty) {
+        let (result, _, prompts) = run_cli(&args, uid, true, NOW, &[]);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{args:?}");
+        assert!(format!("{result:?}").contains("missing"), "{result:?}");
+        let entries: Vec<_> = fs::read_dir(&empty).unwrap().collect();
+        assert!(entries.is_empty(), "{args:?} created files");
+        assert!(!token_file.exists(), "{args:?}");
+        assert!(prompts.is_empty(), "{args:?}");
+    }
+    // Existing state dir with invalid DB (not SQLite): no sidecars or writes are created.
+    let invalid = dir.state("typo-invalid");
+    DirBuilder::new().mode(0o700).create(&invalid).unwrap();
+    let invalid_db = invalid.join("patrol.db");
+    let invalid_lock = invalid.join("patrol.lock");
+    let invalid_db_bytes = b"definitely not a sqlite database";
+    write_mode(&invalid_db, 0o600, invalid_db_bytes);
+    write_mode(&invalid_lock, 0o600, b"");
+    for args in build_commands(&invalid) {
+        if args[0] == "doctor" {
+            // Doctor validates permissions but does not open/modify the database.
+            continue;
+        }
+        let (result, out, prompts) = run_cli(&args, uid, true, NOW, &[]);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{args:?}");
+        assert!(
+            format!("{result:?}").contains("valid Patrol database"),
+            "{result:?}"
+        );
+        assert!(out.is_empty(), "{args:?}");
+        assert!(prompts.is_empty(), "{args:?}");
+        assert_eq!(fs::read(&invalid_db).unwrap(), invalid_db_bytes);
+        assert_eq!(fs::read(&invalid_lock).unwrap(), b"");
+        let names: Vec<String> = fs::read_dir(&invalid)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 2, "{args:?} created extra files: {names:?}");
+        assert!(!token_file.exists());
+    }
+    // Bootstrap still creates the missing state dir, database and lock as needed.
+    let fresh = dir.state("fresh-bootstrap");
+    let (uid, _) = bootstrap_admin(&dir, &fresh);
+    assert!(fresh.join("patrol.db").is_file());
+    assert!(fresh.join("patrol.lock").is_file());
+    // Doctor on a typo state dir with invalid/missing DB fails without creating files.
+    let doctor_state = dir.state("doctor-db-missing");
+    DirBuilder::new().mode(0o700).create(&doctor_state).unwrap();
+    let doctor_args = strings(&["doctor", "--state-dir", doctor_state.to_str().unwrap()]);
+    let (result, out, _) = run_cli(&doctor_args, uid, false, NOW, &[]);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    assert!(format!("{result:?}").contains("database file is missing"));
+    assert!(out.contains("runtime: local-trusted"));
+    assert!(fs::read_dir(&doctor_state).unwrap().next().is_none());
 }

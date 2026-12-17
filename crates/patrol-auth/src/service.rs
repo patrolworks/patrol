@@ -163,7 +163,7 @@ impl fmt::Debug for VerifiedPasswordChange {
     }
 }
 
-/// Authentication service bound to one admin key generation and one Argon2id parameter set.
+/// Monotonic decision clock for admin CLI failure audit windows (logical time only).
 #[derive(Default)]
 struct AdminCliAuditClock {
     base: Option<i64>,
@@ -201,6 +201,7 @@ impl AdminCliAuditClock {
     }
 }
 
+/// Authentication service bound to one admin key generation and one Argon2id parameter set.
 pub struct AuthService {
     hasher: PasswordHasher,
     throttle: Throttle,

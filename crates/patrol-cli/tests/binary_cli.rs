@@ -291,7 +291,7 @@ fn token_binary_commands_create_list_and_revoke() {
     assert!(String::from_utf8(list.stdout)
         .unwrap()
         .lines()
-        .all(|line| line.ends_with("\trevoked")));
+        .all(|line| line.ends_with("status=revoked")));
 }
 
 #[test]

@@ -137,8 +137,12 @@ the HTTP layer must retry/translate it.
   path (no home-directory default; refuses loose modes, symlinks, hardlinks and reserved Patrol state
   names such as `patrol.db`, `patrol.lock`, `admin.key`, `blind.key`, `backups` case-insensitively;
   an existing destination is only replaced when its whole content is one valid PAT line), prints the
-  raw token once, and never logs/stores it in audit. `token list` prints metadata only (no raw token/hash);
+  raw token once, and never logs/stores it in audit. `token list` prints one structured metadata line
+  per token (`token-id=... | user-id=... | label=... | expires-at=... | status=...`) with control
+  characters/line separators visibly escaped and no raw tabs/control bytes (never raw token/hash);
   `token revoke --token-id <ID>` and `token revoke-all --user-id <ID>` revoke offline.
+  Except for `bootstrap`, offline commands require an existing 0700 state directory with a valid
+  `patrol.db`/`patrol.lock` and never create missing state directories, databases, locks or files.
 - `patrol doctor --state-dir <DIR> [--token-file <PATH>]` — prints the local-trusted runtime text
   (`runtime: local-trusted`, `same-uid`, `sandbox`, `readable-by-local-agent: database, token files,
   admin.key, blind.key`), warns that loopback HTTP is not TLS, cookies are visible to other local
