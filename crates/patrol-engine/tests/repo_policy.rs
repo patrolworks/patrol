@@ -95,7 +95,7 @@ fn has_exact_line(workflow: &str, expected: &str) -> bool {
 fn ci_matrix_violations(workflow: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for required in [
-        "os: [ubuntu-latest, macos-latest]",
+        "os: [ubuntu-latest, macos-15]",
         "fail-fast: false",
         "name: check (${{ matrix.os }})",
         "runs-on: ${{ matrix.os }}",
@@ -387,7 +387,7 @@ fn ci_workflow_enforces_the_quality_matrix_and_scanners() {
         );
     }
     for required in [
-        "os: [ubuntu-latest, macos-latest]",
+        "os: [ubuntu-latest, macos-15]",
         "rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy",
         "rustup default 1.95.0",
         "- name: Install kernel target",
@@ -584,15 +584,15 @@ fn ci_policy_rejects_disabled_or_soft_steps() {
         ci_policy_violations("      run: |\n        if [ -z x ]; then echo y; fi\n").is_empty()
     );
     // Altered/softened matrix shapes must be rejected.
-    let altered_matrix = "jobs:\n  check:\n    name: check (${{ matrix.os }})\n    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, macos-latest, windows-latest]\n    runs-on: ${{ matrix.os }}\n";
+    let altered_matrix = "jobs:\n  check:\n    name: check (${{ matrix.os }})\n    strategy:\n      fail-fast: false\n      matrix:\n        os: [ubuntu-latest, macos-15, windows-latest]\n    runs-on: ${{ matrix.os }}\n";
     let matrix_violations = ci_matrix_violations(altered_matrix);
     assert!(
         matrix_violations
             .iter()
-            .any(|violation| violation.contains("os: [ubuntu-latest, macos-latest]")),
+            .any(|violation| violation.contains("os: [ubuntu-latest, macos-15]")),
         "altered matrix must be refused: {matrix_violations:?}"
     );
-    let soft_fail = "jobs:\n  check:\n    name: check (${{ matrix.os }})\n    strategy:\n      fail-fast: true\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n    runs-on: ${{ matrix.os }}\n";
+    let soft_fail = "jobs:\n  check:\n    name: check (${{ matrix.os }})\n    strategy:\n      fail-fast: true\n      matrix:\n        os: [ubuntu-latest, macos-15]\n    runs-on: ${{ matrix.os }}\n";
     let soft_violations = ci_matrix_violations(soft_fail);
     assert!(
         soft_violations
