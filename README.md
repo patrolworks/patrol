@@ -223,11 +223,14 @@ only by `patrol-cli`.
   valid JSON `\uXXXX`/surrogate escapes; the response body is capped at 1 MiB via `ureq`
   `BodyExceedsLimit`; `ONLINE_REQUEST_TIMEOUT` (10 s) is applied to the `ureq` agent.
   `serde_json` `arbitrary_precision` is not enabled: raw JSON numbers outside i64/u64 integers,
-  non-finite/underflowing decimals, or decimal/exponent literals that do not round-trip the
-  canonical shortest f64 decimal (for example `9007199254740993.0` or `0.1234567890123456789`) are
-  rejected before parsing (HTTP 400 validation; CLI payload error); exact integers, canonical
-  `1.10`/`1.50`/`0.1` decimals, ordinary scientific literals and JSON objects (including the old
-  private-number sentinel shape) remain supported. `online.rs` has no storage/SQLite dependency.
+  non-finite/underflowing decimals, extreme exponents (i32 bounds / outside safe range), or
+  decimal/exponent literals that do not match the f64 rendered with the same number of significant
+  digits (`format!("{:.*e}", n-1, value)`) are rejected before parsing with checked exponent
+  arithmetic (HTTP 400 validation; CLI payload error; no panic/wrap). This accepts exact short and
+  tie forms such as `1.10`/`1.50`/`0.1`, `811212085039910.2` and `2.9802322387695312e-08`, while
+  rejecting real precision loss such as `9007199254740993.0` and `0.1234567890123456789`; JSON
+  objects (including the old private-number sentinel shape) remain supported. `online.rs` has no
+  storage/SQLite dependency.
   `--url` accepts only literal `http://127.0.0.1:<port>` or `http://[::1]:<port>` (no localhost, DNS,
   non-loopback, userinfo, path/query/fragment or invalid port); `ureq =3.6.0` is built with
   `default-features = false` and disables environment proxies and redirects in code (tested with

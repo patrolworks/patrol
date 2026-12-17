@@ -752,3 +752,69 @@ fn same_request_id_differing_repo_key_kind_parent_payload_or_workflow_is_request
         drop(store);
     });
 }
+
+#[test]
+fn extreme_exponent_and_tie_decimal_card_payloads() {
+    run_async(async {
+        let dir = TestDir::new("cards-extreme-exponents");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let admin_pat = pat_for(addr, "admin", "admin-password-123");
+        let invalid_tokens = [
+            "0.0e-2147483648",
+            "1.5e-2147483648",
+            "0e-2147483648",
+            "1.5e2147483647",
+            "0.0e2147483647",
+            "0e2147483647",
+            "1.5e-2147483647",
+            "1.5e2147483646",
+            "9007199254740993.0",
+            "0.1234567890123456789",
+        ];
+        for (index, token) in invalid_tokens.iter().enumerate() {
+            let body = format!(
+                r#"{{"request_id":"exp-bad-{index}","repo":"repo","key":"EXPBAD{index}","title":"T","payload":{{"v":{token}}}}}"#
+            );
+            let response = post_card(addr, &admin_pat, &body);
+            assert_eq!(response.status, 400, "{token}: {}", response.body_text());
+            assert_eq!(response.json()["error"]["code"], "validation");
+            assert!(!response.body_text().contains("panic"));
+            assert!(!response.body_text().contains("overflow"));
+        }
+        // Valid tie/rounded representations from Python repr are accepted.
+        for (index, payload) in [
+            r#"{"a":811212085039910.2}"#,
+            r#"{"a":2.9802322387695312e-08}"#,
+            r#"{"a":811212085039910.2,"b":2.9802322387695312e-08,"c":1.10,"d":1.50}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let body = format!(
+                r#"{{"request_id":"tie-ok-{index}","repo":"repo","key":"TIEOK{index}","title":"T","payload":{payload}}}"#
+            );
+            let response = post_card(addr, &admin_pat, &body);
+            assert_eq!(response.status, 200, "{payload}: {}", response.body_text());
+            assert_eq!(response.json()["card"]["state"], "backlog");
+        }
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        let cards = view.cards_by_repo("repo").unwrap();
+        assert_eq!(cards.len(), 3);
+        let tie_card = cards
+            .iter()
+            .find(|card| card.key == "TIEOK0")
+            .expect("tie card");
+        let stored: Value = serde_json::from_str(&tie_card.payload).unwrap();
+        assert_eq!(
+            stored["a"].as_f64().unwrap(),
+            "811212085039910.2".parse::<f64>().unwrap()
+        );
+        drop(view);
+        drop(store);
+    });
+}

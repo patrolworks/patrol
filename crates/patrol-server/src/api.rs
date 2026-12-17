@@ -283,6 +283,7 @@ fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiResponse> {
 
 /// Normalize a JSON decimal/exponent token into canonical base-10 digits + exponent
 /// (sign, digits without leading/trailing zeros, exponent), treating all zero forms equally.
+/// Exponent arithmetic is checked and extreme exponents are rejected without panicking.
 fn canonical_decimal_parts(token: &str) -> Option<(bool, String, i32)> {
     let (negative, rest) = match token.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -307,7 +308,10 @@ fn canonical_decimal_parts(token: &str) -> Option<(bool, String, i32)> {
     if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    exponent -= i32::try_from(fraction_part.len()).ok()?;
+    exponent = exponent.checked_sub(i32::try_from(fraction_part.len()).ok()?)?;
+    if !(-10_000..=10_000).contains(&exponent) {
+        return None;
+    }
     let mut trimmed = digits.trim_start_matches('0').to_string();
     if trimmed.is_empty() {
         return Some((false, String::new(), 0));
@@ -319,14 +323,22 @@ fn canonical_decimal_parts(token: &str) -> Option<(bool, String, i32)> {
     Some((negative, trimmed, exponent))
 }
 
-/// A decimal/exponent literal is accepted only when its exact decimal value matches the canonical
-/// shortest decimal of its parsed finite f64 (so 1.10/1.50/0.1 round-trip, while extra precision
-/// such as 9007199254740993.0 or 0.1234567890123456789 is rejected instead of silently rounded).
+/// A decimal/exponent literal is accepted only when its exact decimal value matches the f64
+/// rendered with the same number of significant digits (`format!("{:.*e}", n-1, value)`), which
+/// accepts tie/rounded shortest forms such as 811212085039910.2 and 2.9802322387695312e-08 while
+/// rejecting real precision loss such as 9007199254740993.0 or 0.1234567890123456789.
 fn decimal_token_is_exact(token: &str, value: f64) -> bool {
     let Some(token_parts) = canonical_decimal_parts(token) else {
         return false;
     };
-    let rendered = value.to_string();
+    if token_parts.1.is_empty() {
+        return value == 0.0;
+    }
+    let significant_digits = token_parts.1.len();
+    if significant_digits > 64 {
+        return false;
+    }
+    let rendered = format!("{:.*e}", significant_digits - 1, value);
     let Some(value_parts) = canonical_decimal_parts(&rendered) else {
         return false;
     };
@@ -2316,6 +2328,65 @@ mod tests {
     fn mapped(error: AuthError) -> (u16, String, Vec<(String, String)>) {
         let response = map_auth_error(error);
         (response.status, response.body, response.headers)
+    }
+
+    #[test]
+    fn canonical_decimal_parser_handles_exponents_ties_and_deterministic_fuzz() {
+        for invalid in [
+            "0.0e-2147483648",
+            "1.5e-2147483648",
+            "0e-2147483648",
+            "1.5e2147483647",
+            "0.0e2147483647",
+            "0e2147483647",
+            "1.5e-2147483647",
+            "1.5e2147483646",
+        ] {
+            let body = format!("{{\"v\":{invalid}}}");
+            assert!(
+                validate_json_numbers(body.as_bytes()).is_err(),
+                "{invalid} must be rejected without panic/wrap"
+            );
+        }
+        assert!(canonical_decimal_parts("0.0e-2147483648").is_none());
+        assert!(canonical_decimal_parts("0").is_some());
+        for (token, expected) in [
+            ("811212085039910.2", true),
+            ("2.9802322387695312e-08", true),
+            ("2.98023223876953125e-08", true),
+            ("9007199254740993.0", false),
+            ("0.1234567890123456789", false),
+            ("1.10", true),
+            ("1.50", true),
+            ("0.1", true),
+            ("-1.5e3", true),
+            ("1e-7", true),
+            ("-0.0", true),
+            ("0e3", true),
+        ] {
+            let value: f64 = token.parse().unwrap();
+            assert_eq!(decimal_token_is_exact(token, value), expected, "{token}");
+        }
+        // Deterministic pseudo-random finite f64 bit patterns formatted with 17 significant
+        // digits must round-trip and be accepted; appending extra lossy precision is rejected.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut checked = 0usize;
+        let raw_tie_values: Vec<f64> = [811212085039910.2, 2.9802322387695312e-08].to_vec();
+        assert!(raw_tie_values.iter().all(|value| value.is_finite()));
+        for _ in 0..300 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let value = f64::from_bits(state);
+            if !value.is_finite() {
+                continue;
+            }
+            let token = format!("{:.16e}", value);
+            let body = format!("{{\"v\":{token}}}");
+            assert!(validate_json_numbers(body.as_bytes()).is_ok(), "{token}");
+            checked += 1;
+        }
+        assert!(checked > 250, "checked={checked}");
     }
 
     #[test]

@@ -1309,6 +1309,14 @@ fn online_cli_payload_rejects_unrepresentable_and_preserves_supported() {
             r#"{"neg":-123456789012345678901234567890}"#,
             r#"{"huge":1e400}"#,
             r#"{"huge":-1e400}"#,
+            r#"{"exp":0.0e-2147483648}"#,
+            r#"{"exp":1.5e-2147483648}"#,
+            r#"{"exp":0e-2147483648}"#,
+            r#"{"exp":1.5e2147483647}"#,
+            r#"{"exp":0.0e2147483647}"#,
+            r#"{"exp":0e2147483647}"#,
+            r#"{"exp":9007199254740993.0}"#,
+            r#"{"exp":0.1234567890123456789}"#,
         ]
         .iter()
         .enumerate()
@@ -1389,6 +1397,32 @@ fn online_cli_payload_rejects_unrepresentable_and_preserves_supported() {
         let sentinel_json: serde_json::Value =
             serde_json::from_str(String::from_utf8(sentinel.stdout).unwrap().trim()).unwrap();
         let sentinel_id = sentinel_json["card"]["id"].as_str().unwrap().to_string();
+        let tie = run_binary(
+            &[
+                "add",
+                "--url",
+                &server.url(),
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--repo",
+                "big-cli",
+                "--key",
+                "TIE",
+                "--title",
+                "Tie CLI",
+                "--payload",
+                r#"{"a":811212085039910.2,"b":2.9802322387695312e-08}"#,
+            ],
+            &[],
+        );
+        assert!(
+            tie.status.success(),
+            "{}",
+            String::from_utf8_lossy(&tie.stderr)
+        );
+        let tie_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(tie.stdout).unwrap().trim()).unwrap();
+        let tie_id = tie_json["card"]["id"].as_str().unwrap().to_string();
         server.shutdown().await;
         let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
         let view = store.read_view().unwrap();
@@ -1402,6 +1436,16 @@ fn online_cli_payload_rejects_unrepresentable_and_preserves_supported() {
         assert_eq!(
             sentinel_card.payload,
             r#"{"$serde_json::private::Number":"7"}"#
+        );
+        let tie_card = view.card_by_id(&tie_id).unwrap().unwrap();
+        let tie_payload: serde_json::Value = serde_json::from_str(&tie_card.payload).unwrap();
+        assert_eq!(
+            tie_payload["a"].as_f64().unwrap(),
+            "811212085039910.2".parse::<f64>().unwrap()
+        );
+        assert_eq!(
+            tie_payload["b"].as_f64().unwrap(),
+            "2.9802322387695312e-08".parse::<f64>().unwrap()
         );
         drop(view);
         drop(store);

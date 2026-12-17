@@ -1177,3 +1177,60 @@ fn inherited_origin_content_type_dto_cookie_csrf_and_security_header_rules() {
         server.shutdown().await;
     });
 }
+
+#[test]
+fn extreme_exponent_login_numbers_are_validation_400_without_panic() {
+    run_async(async {
+        let dir = TestDir::new("auth-extreme-exponents");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let port = addr.port();
+        let host = format!("127.0.0.1:{port}");
+        let origin = format!("http://{host}");
+        let tokens = [
+            "0.0e-2147483648",
+            "1.5e-2147483648",
+            "0e-2147483648",
+            "1.5e2147483647",
+            "0.0e2147483647",
+            "0e2147483647",
+            "1.5e-2147483647",
+            "1.5e2147483646",
+            "811212085039910.2",
+            "2.9802322387695312e-08",
+            "9007199254740993.0",
+            "0.1234567890123456789",
+        ];
+        for token in tokens {
+            for body in [
+                format!(r#"{{"username":{token},"password":"admin-password-123"}}"#),
+                format!(r#"{{"username":"admin","password":{token}}}"#),
+            ] {
+                let response = request(
+                    addr,
+                    "POST",
+                    "/api/auth/login",
+                    &[("Origin", origin.as_str())],
+                    Some(&body),
+                );
+                assert_eq!(
+                    response.status,
+                    400,
+                    "{token} / {body}: {}",
+                    response.body_text()
+                );
+                assert_eq!(response.json()["error"]["code"], "validation");
+                assert!(!response.body_text().contains("panic"));
+                assert!(!response.body_text().contains("overflow"));
+            }
+        }
+        // Server stayed alive and normal login works after all rejected requests.
+        let health = request(addr, "GET", "/api/health", &[], None);
+        assert_eq!(health.status, 200, "{}", health.body_text());
+        let (_, _, login) = web_login(addr, "admin", "admin-password-123");
+        assert_eq!(login.status, 200, "{}", login.body_text());
+        server.shutdown().await;
+    });
+}
