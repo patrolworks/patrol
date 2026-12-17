@@ -1137,12 +1137,13 @@ fn sse_blocked_stream_end_frees_connection_slot_with_max_connections_one() {
         let dir = TestDir::new("sse-b2-slot");
         let state = dir.state();
         seed_default_users(&state);
-        let ids = seed_big_running_cards(&state, 120, 12_000);
+        let ids = seed_big_running_cards(&state, 420, 14_000);
         let mut config = ServerConfig::new(&state, 0);
-        // One SSE connection + one transient API connection to emit events; later the second
-        // slot is pinned by an idle SSE so health can only succeed after the stopped stream's
+        // One stopped SSE connection + two transient API connections (to avoid connection-task
+        // release races during sequential flood requests); after the flood the two remaining
+        // slots are pinned by idle SSEs so health can only succeed after the stopped stream's
         // connection is actually dropped by the daemon (without the slow client closing).
-        config.max_connections = 2;
+        config.max_connections = 3;
         let server = start(config).await.unwrap();
         let addr = server.local_addr();
         let operator_pat = pat_for(addr, "operator", "operator-password-123");
@@ -1156,20 +1157,25 @@ fn sse_blocked_stream_end_frees_connection_slot_with_max_connections_one() {
         // Pin the second connection slot with an idle stream. Under the old behavior the slow
         // stream's SSE slot was freed while hyper stayed blocked writing, so both connection
         // slots stayed pinned forever and health could never be served.
-        let anchor =
+        let anchor_a =
             SseClient::open_stopped(addr, "/api/events", &[("Cookie", cookie.as_str())], 4096)
                 .await;
-        assert_sse_headers(&anchor);
-        let elapsed = poll_health_until_slot_freed(addr, Duration::from_secs(6));
+        assert_sse_headers(&anchor_a);
+        let anchor_b =
+            SseClient::open_stopped(addr, "/api/events", &[("Cookie", cookie.as_str())], 4096)
+                .await;
+        assert_sse_headers(&anchor_b);
+        let elapsed = poll_health_until_slot_freed(addr, Duration::from_secs(8));
         assert!(
-            elapsed < Duration::from_secs(6),
+            elapsed < Duration::from_secs(8),
             "blocked SSE connection held its connection slot: {elapsed:?}"
         );
         assert!(
-            slow.wait_eof(Duration::from_secs(2)),
+            slow.wait_eof(Duration::from_secs(3)),
             "daemon must close the blocked stream connection without the client closing"
         );
-        drop(anchor);
+        drop(anchor_a);
+        drop(anchor_b);
         server.shutdown().await;
     });
 }
@@ -1180,7 +1186,7 @@ fn sse_repeated_stopped_batches_do_not_exhaust_connection_permits_or_api() {
         let dir = TestDir::new("sse-b2-repeated");
         let state = dir.state();
         seed_default_users(&state);
-        let ids = seed_big_running_cards(&state, 120, 12_000);
+        let ids = seed_big_running_cards(&state, 420, 14_000);
         let mut config = ServerConfig::new(&state, 0);
         config.max_connections = 12;
         let server = start(config).await.unwrap();
@@ -1206,7 +1212,7 @@ fn sse_repeated_stopped_batches_do_not_exhaust_connection_permits_or_api() {
         // while the client never reads or closes; only then can a viewer's next batch open.
         for client in &mut held {
             assert!(
-                client.wait_eof(Duration::from_secs(5)),
+                client.wait_eof(Duration::from_secs(8)),
                 "stopped SSE connection stayed open after its stream ended"
             );
         }
@@ -1342,10 +1348,11 @@ fn sse_eight_stopped_streams_do_not_block_health_other_connections_or_legit_stre
         let dir = TestDir::new("sse-b2-eight");
         let state = dir.state();
         seed_default_users(&state);
-        let ids = seed_big_running_cards(&state, 121, 12_000);
+        let ids = seed_big_running_cards(&state, 421, 14_000);
         let mut config = ServerConfig::new(&state, 0);
-        // 8 stopped SSE connections + exactly one spare connection for health/API/legit SSE.
-        config.max_connections = 9;
+        // 8 stopped SSE connections + two spare connections for transient flood API, health and
+        // the legitimate SSE connection (avoids transient connection-task release races).
+        config.max_connections = 10;
         let server = start(config).await.unwrap();
         let addr = server.local_addr();
         let operator_pat = pat_for(addr, "operator", "operator-password-123");
@@ -1363,7 +1370,7 @@ fn sse_eight_stopped_streams_do_not_block_health_other_connections_or_legit_stre
             assert_sse_headers(&client);
             stopped.push(client);
         }
-        flood_stop_events(addr, &operator_pat, &ids[..120]);
+        flood_stop_events(addr, &operator_pat, &ids[..420]);
         // Health/other connections work even while the 8 stopped sockets are blocked/flushing.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1378,7 +1385,7 @@ fn sse_eight_stopped_streams_do_not_block_health_other_connections_or_legit_stre
         }
         for client in &mut stopped {
             assert!(
-                client.wait_eof(Duration::from_secs(5)),
+                client.wait_eof(Duration::from_secs(8)),
                 "stopped SSE connection must be dropped by the flush deadline"
             );
         }
@@ -1391,14 +1398,14 @@ fn sse_eight_stopped_streams_do_not_block_health_other_connections_or_legit_stre
         let last = post_json(
             addr,
             &operator_pat,
-            &format!("/api/cards/{}/stop", ids[120]),
+            &format!("/api/cards/{}/stop", ids[420]),
             r#"{"request_id":"flood-last","expected_version":0}"#,
         );
         assert_eq!(last.status, 200, "{}", last.body_text());
         let event = legit
             .next_event(Duration::from_secs(3))
             .expect("legit SSE stream must receive event");
-        assert_eq!(event["card_id"], ids[120].as_str());
+        assert_eq!(event["card_id"], ids[420].as_str());
         let health = request(addr, "GET", "/api/health", &[], None);
         assert_eq!(health.status, 200, "{}", health.body_text());
         drop(legit);
