@@ -370,3 +370,46 @@ fn malformed_admin_key_header_is_audited_as_invalid_admin_key() {
     drop(view);
     drop(store);
 }
+
+#[test]
+fn admin_header_shape_rejections_are_audited_as_invalid_admin_headers_without_secrets() {
+    let dir = TestDir::new("admin-header-shape-audit");
+    let state = dir.state();
+    seed_default_users(&state);
+    let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+    let key = AdminKey::generate_in_state_dir(&state).unwrap();
+    let key_hex = hex_encode(&std::fs::read(state.join("admin.key")).unwrap());
+    let auth = AuthService::new(key).unwrap();
+    let admin_pat = auth
+        .login_cli(&store, "admin", "admin-password-123", NOW)
+        .unwrap()
+        .raw_token()
+        .expose()
+        .to_string();
+    let host = format!("127.0.0.1:{PORT}");
+    // Valid auth + admin key, but forbidden Cookie header: rejected before the service proof.
+    let headers = into_headers(vec![
+        ("host", host),
+        ("content-type", "application/json".to_string()),
+        ("cookie", format!("patrol_session_{PORT}=x")),
+        ("authorization", format!("Bearer {admin_pat}")),
+        (ADMIN_KEY_HEADER, key_hex.clone()),
+    ]);
+    let error = verify_admin_headers(&store, &auth, &headers, PORT, NOW)
+        .expect_err("cookie on admin wire must be rejected");
+    assert!(matches!(error, AuthError::Forbidden));
+    let view = store.read_view().unwrap();
+    let audits = view.audit_entries().unwrap();
+    let denied = audits
+        .iter()
+        .find(|entry| entry.action == "auth.admin_cli" && entry.result == "denied")
+        .expect("header-shape rejection must be audited");
+    assert_eq!(denied.reason.as_deref(), Some("invalid_admin_headers"));
+    assert_eq!(denied.actor_id, "anonymous");
+    assert_eq!(denied.target_type, "login");
+    let rendered = format!("{audits:?}");
+    assert!(!rendered.contains(&key_hex));
+    assert!(!rendered.contains(&admin_pat));
+    drop(view);
+    drop(store);
+}

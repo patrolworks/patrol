@@ -4,10 +4,11 @@
 //! clients, read-only revalidation on tick and before forwarding an event (no session touch),
 //! and prompt close on logout/revocation/disable/role change/expiry/shutdown.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -28,6 +29,9 @@ use crate::wire::{as_strs, extract_session_cookie, header_values};
 /// `unavailable` + `Retry-After: 1` before touching auth/store work; closing a stream releases
 /// its slot for recovery.
 pub const MAX_CONCURRENT_SSE_CONNECTIONS: usize = 8;
+/// Per-user SSE stream cap so one account (even a viewer) cannot occupy every global SSE slot
+/// and 503 other users. Keeps at least half of the global capacity available to other sessions.
+pub const MAX_CONCURRENT_SSE_PER_USER: usize = 4;
 /// Bounded per-connection outbound SSE frame queue (slow clients are closed, never block).
 pub const SSE_CHANNEL_CAPACITY: usize = 16;
 /// Periodic read-only revalidation interval (closes on logout/revocation/disable/role change/
@@ -35,6 +39,60 @@ pub const SSE_CHANNEL_CAPACITY: usize = 16;
 pub const SSE_REVALIDATION_INTERVAL: Duration = Duration::from_millis(200);
 /// Periodic SSE comment heartbeat; also detects dropped clients when idle.
 pub const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// After an SSE stream ends, hyper gets at most this long to flush/close before the daemon
+/// drops the connection/socket (a client that stopped reading can never pin a connection slot
+/// or the SSE slot indefinitely).
+pub const SSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Per-user active SSE stream counts; guards release on response body drop.
+pub(crate) struct SseUserLimits {
+    counts: Mutex<HashMap<String, usize>>,
+}
+
+impl SseUserLimits {
+    pub(crate) fn new() -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, user_id: &str) -> Option<SseUserGuard> {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = counts.get(user_id).copied().unwrap_or(0);
+        if current >= MAX_CONCURRENT_SSE_PER_USER {
+            return None;
+        }
+        counts.insert(user_id.to_string(), current + 1);
+        Some(SseUserGuard {
+            limits: Arc::clone(self),
+            user_id: user_id.to_string(),
+        })
+    }
+}
+
+pub(crate) struct SseUserGuard {
+    limits: Arc<SseUserLimits>,
+    user_id: String,
+}
+
+impl Drop for SseUserGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limits
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(current) = counts.get_mut(&self.user_id) {
+            *current = current.saturating_sub(1);
+            if *current == 0 {
+                counts.remove(&self.user_id);
+            }
+        }
+    }
+}
 
 /// Authenticated SSE session snapshot used for read-only revalidation (raw token zeroizes).
 pub(crate) struct SseSession {
@@ -129,7 +187,6 @@ async fn run_stream(
     mut shutdown: watch::Receiver<bool>,
     tx: mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
     mut disconnect: tokio::sync::oneshot::Receiver<()>,
-    _sse_permit: OwnedSemaphorePermit,
 ) {
     // Initial comment flushes response headers immediately; it is not a data event.
     if tx
@@ -197,16 +254,26 @@ async fn run_stream(
 pub(crate) struct SseBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
     disconnect: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Held until the response body is actually dropped (connection closed or stream body
+    /// finished), so a slow/stopped client cannot free the SSE slot while still pinning a
+    /// connection slot through a blocked socket write.
+    _sse_permit: OwnedSemaphorePermit,
+    /// Released with the body so per-user accounting matches the global SSE slot lifetime.
+    _user_guard: SseUserGuard,
 }
 
 impl SseBody {
     pub(crate) fn new(
         rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
         disconnect: tokio::sync::oneshot::Sender<()>,
+        sse_permit: OwnedSemaphorePermit,
+        user_guard: SseUserGuard,
     ) -> Self {
         Self {
             rx,
             disconnect: Some(disconnect),
+            _sse_permit: sse_permit,
+            _user_guard: user_guard,
         }
     }
 }
@@ -260,6 +327,19 @@ pub(crate) fn json_response(response: ApiResponse) -> hyper::Response<HttpRespon
         })
 }
 
+/// Signals the connection task when the stream task ends (including queue-full/Lagged/logout/
+/// revocation/expiry/shutdown/normal close) via Drop so the connection can flush briefly and
+/// then be forcibly dropped instead of leaving hyper blocked on a non-reading client forever.
+struct StreamEndSignal(Option<watch::Sender<bool>>);
+
+impl Drop for StreamEndSignal {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(true);
+        }
+    }
+}
+
 /// Handle `GET /api/events`: acquire SSE slot first (no work on excess), then initial auth under
 /// admission, subscribe to the live hub, spawn the bounded streaming task and return SSE headers.
 pub(crate) async fn handle_sse(
@@ -267,6 +347,7 @@ pub(crate) async fn handle_sse(
     wire: crate::api::WireRequest,
     shutdown: watch::Receiver<bool>,
     sse_active: Arc<AtomicBool>,
+    sse_ended: watch::Sender<bool>,
 ) -> hyper::Response<HttpResponseBody> {
     let sse_permit = match state.sse_semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
@@ -334,20 +415,35 @@ pub(crate) async fn handle_sse(
             ));
         }
     };
+    let user_guard = match state.sse_users.try_acquire(session.user_id()) {
+        Some(guard) => guard,
+        None => {
+            drop(sse_permit);
+            return json_response(crate::server::api_error_response(
+                503,
+                "unavailable",
+                "SSE per-user connection limit reached",
+                Some(("retry-after", "1".to_string())),
+            ));
+        }
+    };
     let events = state.events.subscribe();
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_CHANNEL_CAPACITY);
     let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(run_stream(
-        Arc::clone(&state),
-        session,
-        events,
-        shutdown.clone(),
-        tx,
-        disconnect_rx,
-        sse_permit,
-    ));
+    tokio::spawn(async move {
+        let _ended = StreamEndSignal(Some(sse_ended));
+        run_stream(
+            Arc::clone(&state),
+            session,
+            events,
+            shutdown.clone(),
+            tx,
+            disconnect_rx,
+        )
+        .await;
+    });
     sse_active.store(true, Ordering::SeqCst);
-    let body = SseBody::new(rx, disconnect_tx).boxed();
+    let body = SseBody::new(rx, disconnect_tx, sse_permit, user_guard).boxed();
     hyper::Response::builder()
         .status(hyper::StatusCode::OK)
         .header("content-type", "text/event-stream")
@@ -367,4 +463,192 @@ pub(crate) async fn handle_sse(
                 )
                 .expect("static response")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine_core::EngineCore;
+    use crate::events::EventHub;
+    use crate::hooks::NoopHooks;
+    use crate::server::{system_now_ms, WorkerControl};
+    use patrol_auth::{hash_password, AdminKey, AuthService, UserRole};
+    use patrol_store::{
+        ActorContext, ActorKind as StoreActorKind, AuditRecord, NewFirstAdmin, Origin, Store,
+        StoreConfig,
+    };
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::{mpsc, watch};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempState {
+        root: PathBuf,
+    }
+
+    impl TempState {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "patrol-sse-unit-{label}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            DirBuilder::new().mode(0o700).create(&root).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for TempState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn test_app_state(root: &Path, now: i64) -> (Arc<AppState>, String, String) {
+        let state_dir = root.join("state");
+        let store = Arc::new(Store::open(StoreConfig::new(&state_dir), now).unwrap());
+        let phc = hash_password("admin-password-123").unwrap();
+        store
+            .write(
+                ActorContext::new("system", StoreActorKind::System, Origin::System),
+                now,
+                move |txn| {
+                    txn.create_first_admin(
+                        &AuditRecord::new(
+                            "aud-sse-unit-admin",
+                            "bootstrap.first_admin",
+                            "user",
+                            "ok",
+                        ),
+                        NewFirstAdmin {
+                            id: "u-admin".to_string(),
+                            username: "admin".to_string(),
+                            password_hash: phc,
+                        },
+                    )
+                },
+            )
+            .unwrap();
+        let key = AdminKey::generate_in_state_dir(&state_dir).unwrap();
+        let auth = Arc::new(AuthService::new(key).unwrap());
+        let login = auth
+            .login_web(&store, "admin", "admin-password-123", 8088, now)
+            .unwrap();
+        let raw_session = login.raw_token().expose().to_string();
+        let session_id = login.session().id.clone();
+        let events = Arc::new(EventHub::new());
+        let uid = std::fs::symlink_metadata(&state_dir).unwrap().uid();
+        let engine = Arc::new(
+            EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 5_000)
+                .unwrap()
+                .with_events(Arc::clone(&events)),
+        );
+        let state = Arc::new(AppState {
+            store,
+            auth,
+            port: 8088,
+            body_timeout: Duration::from_secs(1),
+            connection_timeout: Duration::from_secs(1),
+            header_read_timeout: Duration::from_secs(1),
+            job_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            admission_timeout: Duration::from_millis(500),
+            engine,
+            worker: Arc::new(WorkerControl::new()),
+            events,
+            sse_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SSE_CONNECTIONS)),
+            sse_users: Arc::new(SseUserLimits::new()),
+        });
+        (state, raw_session, session_id)
+    }
+
+    async fn run_event_check(
+        state: Arc<AppState>,
+        raw_session: String,
+        receiver: broadcast::Receiver<CardEvent>,
+    ) -> Vec<Vec<u8>> {
+        let session = SseSession {
+            raw_token: SecretString::new(raw_session),
+            user_id: "u-admin".to_string(),
+            role: UserRole::Admin,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_CHANNEL_CAPACITY);
+        let (_disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+        run_stream(state, session, receiver, shutdown_rx, tx, disconnect_rx).await;
+        drop(shutdown_tx);
+        let mut frames = Vec::new();
+        while let Ok(Ok(frame)) = rx.try_recv() {
+            if let Ok(data) = frame.into_data() {
+                frames.push(data.to_vec());
+            }
+        }
+        frames
+    }
+
+    #[test]
+    fn lagged_broadcast_closes_stream_without_forwarding_after_lag() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let now = system_now_ms();
+            let temp = TempState::new("lagged");
+            let (state, raw_session, _session_id) = test_app_state(&temp.root, now);
+            let receiver = state.events.subscribe();
+            for index in 0..(crate::events::CARD_EVENT_BUFFER + 1) {
+                state
+                    .events
+                    .publish(CardEvent::new(format!("card_lagged_{index}"), index as i64));
+            }
+            // Receiver is already lagged (>64 events queued); run_stream must close, not replay.
+            let frames = run_event_check(Arc::clone(&state), raw_session, receiver).await;
+            assert_eq!(frames, vec![b": connected\n\n".to_vec()]);
+        });
+    }
+
+    #[test]
+    fn revalidation_before_forwarding_closes_revoked_session_without_sending_event() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let now = system_now_ms();
+            let temp = TempState::new("pre-send-revalidate");
+            let (state, raw_session, session_id) = test_app_state(&temp.root, now);
+            state
+                .store
+                .write(
+                    ActorContext::new("system", StoreActorKind::System, Origin::System),
+                    now + 1,
+                    move |txn| {
+                        txn.revoke_session(
+                            &AuditRecord::new(
+                                "aud-sse-unit-revoke",
+                                "test.revoke",
+                                "session",
+                                "ok",
+                            ),
+                            &session_id,
+                        )
+                    },
+                )
+                .unwrap();
+            let receiver = state.events.subscribe();
+            state
+                .events
+                .publish(CardEvent::new("card_revoked_event", 7));
+            let frames = run_event_check(Arc::clone(&state), raw_session, receiver).await;
+            assert_eq!(
+                frames,
+                vec![b": connected\n\n".to_vec()],
+                "revoked session must be revalidated before any event is forwarded"
+            );
+        });
+    }
 }

@@ -2,8 +2,9 @@
 //! add/show/board. This module intentionally has no storage/SQLite dependency and never accepts a
 //! state directory; it only talks HTTP to an explicit `--url` using `--token-file` credentials.
 
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -428,36 +429,67 @@ fn flush_out(out: &mut dyn std::io::Write) -> Result<(), CliError> {
 /// Read and validate the future admin-key file (32 raw bytes, 0600 regular single-link owned by
 /// the current uid) and return the 64-hex header representation. The key is never printed.
 pub fn read_admin_key_file_hex(path: &Path, expected_uid: u32) -> Result<String, CliError> {
-    let meta = fs::symlink_metadata(path)
+    read_admin_key_file_hex_with_hook(path, expected_uid, || {})
+}
+
+fn read_admin_key_file_hex_with_hook<F: FnOnce()>(
+    path: &Path,
+    expected_uid: u32,
+    before_open: F,
+) -> Result<String, CliError> {
+    let before = fs::symlink_metadata(path)
         .map_err(|_| CliError::Failed("admin key file unavailable".to_string()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if before.file_type().is_symlink() || !before.is_file() {
         return Err(CliError::Failed(
             "admin key file must be a regular file".to_string(),
         ));
     }
-    if meta.nlink() != 1 {
+    if before.nlink() != 1 {
         return Err(CliError::Failed(
             "admin key file must not be hard linked".to_string(),
         ));
     }
-    if meta.uid() != expected_uid {
+    if before.uid() != expected_uid {
         return Err(CliError::Failed(
             "admin key file owner mismatch".to_string(),
         ));
     }
-    if meta.permissions().mode() & 0o777 != 0o600 {
+    if before.permissions().mode() & 0o777 != 0o600 {
         return Err(CliError::Failed(
             "admin key file permissions must be 0600".to_string(),
         ));
     }
-    if meta.len() != 32 {
+    if before.len() != 32 {
         return Err(CliError::Failed(
             "admin key file must contain 32 bytes".to_string(),
         ));
     }
-    let bytes =
-        fs::read(path).map_err(|_| CliError::Failed("admin key file unreadable".to_string()))?;
-    if bytes.len() != 32 {
+    before_open();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(offline::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| CliError::Failed("admin key file unreadable".to_string()))?;
+    let after = file
+        .metadata()
+        .map_err(|_| CliError::Failed("admin key file metadata unavailable".to_string()))?;
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || !after.is_file()
+        || after.nlink() != 1
+        || after.uid() != expected_uid
+        || after.permissions().mode() & 0o777 != 0o600
+        || after.len() != 32
+    {
+        return Err(CliError::Failed(
+            "admin key file changed while opening".to_string(),
+        ));
+    }
+    let mut bytes = [0u8; 32];
+    file.read_exact(&mut bytes)
+        .map_err(|_| CliError::Failed("admin key file unreadable".to_string()))?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra).unwrap_or(0) != 0 {
         return Err(CliError::Failed(
             "admin key file must contain 32 bytes".to_string(),
         ));
@@ -466,7 +498,81 @@ pub fn read_admin_key_file_hex(path: &Path, expected_uid: u32) -> Result<String,
     for byte in bytes {
         out.push_str(&format!("{byte:02x}"));
     }
+    bytes.fill(0);
     Ok(out)
+}
+#[cfg(test)]
+mod admin_key_file_tests {
+    use super::*;
+    use std::fs::{self, DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "patrol-online-{label}-{}-{}",
+                std::process::id(),
+                patrol_auth::random_hex_bytes(4).unwrap()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+        fn uid(&self) -> u32 {
+            fs::symlink_metadata(&self.0).unwrap().uid()
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn admin_key_file_rejects_toctou_swap_and_symlink_without_path_or_secret_in_error() {
+        let dir = TempDir::new("admin-key-toctou");
+        let uid = dir.uid();
+        let path = dir.0.join("admin.key");
+        let replacement = dir.0.join("replacement.key");
+        let original: Vec<u8> = (0u8..32).collect();
+        let swapped: Vec<u8> = (32u8..64).collect();
+        fs::write(&path, &original).unwrap();
+        fs::write(&replacement, &swapped).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&replacement, Permissions::from_mode(0o600)).unwrap();
+        let error = read_admin_key_file_hex_with_hook(&path, uid, || {
+            fs::rename(&replacement, &path).unwrap();
+        })
+        .expect_err("swap between lstat and open must fail");
+        let message = error.to_string();
+        assert!(message.contains("changed while opening"), "{message}");
+        assert!(!message.contains(dir.0.to_str().unwrap()));
+        assert!(!message.contains("admin.key"));
+        let hex = original
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert!(!message.contains(&hex));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &original).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let moved = dir.0.join("moved.key");
+        let error = read_admin_key_file_hex_with_hook(&path, uid, || {
+            fs::rename(&path, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &path).unwrap();
+        })
+        .expect_err("symlink swap after lstat must be refused by O_NOFOLLOW");
+        assert!(!error.to_string().contains(dir.0.to_str().unwrap()));
+        assert!(!error.to_string().contains("moved.key"));
+        fs::remove_file(&path).unwrap();
+        let link = dir.0.join("admin-link");
+        std::os::unix::fs::symlink(&moved, &link).unwrap();
+        let error = read_admin_key_file_hex(&link, uid).expect_err("symlink must fail");
+        assert!(!error.to_string().contains(dir.0.to_str().unwrap()));
+        assert!(!error.to_string().contains("admin-link"));
+    }
 }
 
 fn compensate_revoke(agent: &ureq::Agent, target: &OnlineTarget, raw_token: &str) -> bool {
@@ -1074,6 +1180,28 @@ pub fn admin_user_role(
     admin_output(ctx, result, Some(&request_id))
 }
 
+/// A token-create retry/replay returns stored metadata with `"token": null`. Never look like a
+/// silent success: fail with the token_id so the operator can revoke it and create a new token.
+fn validate_created_token_response(body: &str) -> Result<(), CliError> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|_| CliError::Failed("admin token response was not valid JSON".to_string()))?;
+    if parsed
+        .get("token")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty())
+    {
+        return Ok(());
+    }
+    let token_id = parsed
+        .get("token_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown");
+    Err(CliError::Failed(format!(
+        "admin token was already issued and the raw token is unavailable (token_id={token_id}); revoke it with `patrol admin token revoke --token-id {token_id}` and create a new token"
+    )))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn admin_user_disable(
     ctx: &mut CliContext<'_>,
@@ -1237,6 +1365,10 @@ pub fn admin_token_create(
         Some(&body),
         true,
     );
+    let result = match result {
+        Ok(body) => validate_created_token_response(&body).map(|()| body),
+        Err(error) => Err(error),
+    };
     admin_output(ctx, result, Some(&request_id))
 }
 

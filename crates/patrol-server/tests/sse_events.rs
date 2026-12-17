@@ -6,9 +6,12 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use patrol_server::{
-    start, ServerConfig, MAX_CONCURRENT_SSE_CONNECTIONS, SSE_REVALIDATION_INTERVAL,
+    start, ServerConfig, MAX_CONCURRENT_SSE_CONNECTIONS, MAX_CONCURRENT_SSE_PER_USER,
+    SSE_FLUSH_TIMEOUT, SSE_REVALIDATION_INTERVAL,
 };
-use patrol_store::{Store, StoreConfig};
+use patrol_store::{
+    ActorContext, ActorKind, AuditRecord, CardKind, CardState, NewCard, Origin, Store, StoreConfig,
+};
 use serde_json::Value;
 use support::*;
 
@@ -126,13 +129,36 @@ struct SseClient {
 
 impl SseClient {
     fn open(addr: std::net::SocketAddr, path: &str, extra: &[(&str, &str)]) -> Self {
+        let stream = TcpStream::connect(addr).unwrap();
+        Self::from_stream(stream, addr, path, extra)
+    }
+
+    /// Stops reading after headers (small receive buffer fills quickly, blocking server writes).
+    async fn open_stopped(
+        addr: std::net::SocketAddr,
+        path: &str,
+        extra: &[(&str, &str)],
+        recv_buffer: u32,
+    ) -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(recv_buffer).unwrap();
+        let stream = socket.connect(addr).await.unwrap().into_std().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        Self::from_stream(stream, addr, path, extra)
+    }
+
+    fn from_stream(
+        mut stream: TcpStream,
+        addr: std::net::SocketAddr,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> Self {
         let host = format!("127.0.0.1:{}", addr.port());
         let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
         for (name, value) in extra {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
         request.push_str("\r\n");
-        let mut stream = TcpStream::connect(addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -301,6 +327,94 @@ fn assert_sse_headers(client: &SseClient) {
     assert_eq!(client.header("content-type"), Some("text/event-stream"));
     assert_eq!(client.header("cache-control"), Some("no-store"));
     assert_eq!(client.header("x-content-type-options"), Some("nosniff"));
+}
+
+/// Seed running cards with very large ids (within the request line/body limits) whose `stop`
+/// API transitions emit large live `{card_id, version}` SSE events. This lets tests block a
+/// stopped SSE client's socket deterministically with ~1-2 MB of frames without running the
+/// slow fake engine worker.
+fn seed_big_running_cards(state: &std::path::Path, count: usize, id_len: usize) -> Vec<String> {
+    let store = Store::open(StoreConfig::new(state), 1_700_000_000_000).unwrap();
+    let actor = ActorContext::new("system", ActorKind::System, Origin::System);
+    let ids = store
+        .write(actor, 1_700_000_000_000, move |txn| {
+            let mut ids = Vec::new();
+            for index in 0..count {
+                let prefix = format!("bigstop{index:04}_");
+                let card_id = format!("{prefix}{}", "y".repeat(id_len - prefix.len()));
+                let mut card = NewCard::new(
+                    card_id.clone(),
+                    "repo",
+                    format!("BIG{index}"),
+                    CardKind::Card,
+                );
+                card.title = "T".to_string();
+                card.state = CardState::Running;
+                card.stage = Some(patrol_store::Stage::Spec);
+                card.attempt = Some(0);
+                card.version = 0;
+                card.payload = "{}".to_string();
+                let audit =
+                    AuditRecord::new(format!("aud-bigstop-{index}"), "card.seed", "card", "ok");
+                txn.create_card(&audit, card)?;
+                ids.push(card_id);
+            }
+            Ok(ids)
+        })
+        .unwrap();
+    drop(store);
+    ids
+}
+
+fn flood_stop_events(addr: std::net::SocketAddr, pat: &str, card_ids: &[String]) {
+    for (index, card_id) in card_ids.iter().enumerate() {
+        let body = format!(r#"{{"request_id":"flood-{index}","expected_version":0}}"#);
+        let response = post_json(addr, pat, &format!("/api/cards/{card_id}/stop"), &body);
+        assert_eq!(
+            response.status,
+            200,
+            "flood stop {index}: {}",
+            response.body_text()
+        );
+    }
+}
+
+fn try_health(addr: std::net::SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let host = format!("127.0.0.1:{}", addr.port());
+    let request = format!(
+        "GET /api/health HTTP/1.1
+Host: {host}
+Connection: close
+
+"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if stream.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&bytes).starts_with("HTTP/1.1 200")
+}
+
+fn poll_health_until_slot_freed(addr: std::net::SocketAddr, timeout: Duration) -> Duration {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    loop {
+        if try_health(addr) {
+            return started.elapsed();
+        }
+        if Instant::now() >= deadline {
+            panic!("health connection never recovered while slow SSE client stayed open");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
 #[test]
@@ -863,14 +977,21 @@ fn sse_concurrent_limit_rejects_excess_and_recovers_after_close() {
         seed_default_users(&state);
         let server = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr = server.local_addr();
-        let (cookie, _, login) = web_login(addr, "operator", "operator-password-123");
-        assert_eq!(login.status, 200);
+        let (op_cookie, _, op_login) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(op_login.status, 200);
+        let (viewer_cookie, _, viewer_login) = web_login(addr, "viewer", "viewer-password-123");
+        assert_eq!(viewer_login.status, 200);
         let timeout = SSE_REVALIDATION_INTERVAL.max(Duration::from_millis(50));
         assert!(timeout > Duration::ZERO);
 
         let mut clients: Vec<SseClient> = Vec::new();
-        for _ in 0..MAX_CONCURRENT_SSE_CONNECTIONS {
-            let client = SseClient::open(addr, "/api/events", &[("Cookie", cookie.as_str())]);
+        for index in 0..MAX_CONCURRENT_SSE_CONNECTIONS {
+            let cookie = if index < MAX_CONCURRENT_SSE_PER_USER {
+                op_cookie.as_str()
+            } else {
+                viewer_cookie.as_str()
+            };
+            let client = SseClient::open(addr, "/api/events", &[("Cookie", cookie)]);
             assert_eq!(client.status, 200);
             assert_sse_headers(&client);
             clients.push(client);
@@ -879,7 +1000,7 @@ fn sse_concurrent_limit_rejects_excess_and_recovers_after_close() {
             addr,
             "GET",
             "/api/events",
-            &[("Cookie", cookie.as_str())],
+            &[("Cookie", viewer_cookie.as_str())],
             None,
         );
         assert_eq!(excess.status, 503, "{}", excess.body_text());
@@ -891,22 +1012,20 @@ fn sse_concurrent_limit_rejects_excess_and_recovers_after_close() {
         );
         assert_eq!(excess.header("retry-after"), Some("1"));
         assert_eq!(excess.header("cache-control"), Some("no-store"));
-        // Other HTTP routes work while SSE slots are saturated.
         let health = request(addr, "GET", "/api/health", &[], None);
         assert_eq!(health.status, 200);
-        // Closing one stream releases its slot; retry until recovery (heartbeat detects drop).
         drop(clients.pop());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut recovered = false;
         while Instant::now() < deadline {
-            let probe = SseClient::open(addr, "/api/events", &[("Cookie", cookie.as_str())]);
+            let probe = SseClient::open(addr, "/api/events", &[("Cookie", viewer_cookie.as_str())]);
             if probe.status == 200 {
                 recovered = true;
                 let excess_again = request(
                     addr,
                     "GET",
                     "/api/events",
-                    &[("Cookie", cookie.as_str())],
+                    &[("Cookie", op_cookie.as_str())],
                     None,
                 );
                 assert_eq!(excess_again.status, 503);
@@ -922,6 +1041,40 @@ fn sse_concurrent_limit_rejects_excess_and_recovers_after_close() {
 }
 
 #[test]
+fn sse_per_user_limit_keeps_slots_available_for_other_users() {
+    run_async(async {
+        let dir = TestDir::new("sse-per-user");
+        let state = dir.state();
+        seed_default_users(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let (op_cookie, _, op_login) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(op_login.status, 200);
+        let (viewer_cookie, _, viewer_login) = web_login(addr, "viewer", "viewer-password-123");
+        assert_eq!(viewer_login.status, 200);
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SSE_PER_USER {
+            let client = SseClient::open(addr, "/api/events", &[("Cookie", op_cookie.as_str())]);
+            assert_eq!(client.status, 200);
+            assert_sse_headers(&client);
+            held.push(client);
+        }
+        // Use the header-only SSE client here so a mutation that disables the per-user cap
+        // (which would return a live 200 stream) fails fast instead of blocking on a body read.
+        let capped = SseClient::open(addr, "/api/events", &[("Cookie", op_cookie.as_str())]);
+        assert_eq!(capped.status, 503);
+        assert_eq!(capped.header("retry-after"), Some("1"));
+        assert_eq!(capped.header("content-type"), Some("application/json"));
+        let other = SseClient::open(addr, "/api/events", &[("Cookie", viewer_cookie.as_str())]);
+        assert_eq!(other.status, 200);
+        assert_sse_headers(&other);
+        held.push(other);
+        drop(held);
+        server.shutdown().await;
+    });
+}
+
+#[test]
 fn sse_slow_client_is_bounded_and_does_not_block_api_or_writer() {
     run_async(async {
         let dir = TestDir::new("sse-slow-client");
@@ -932,26 +1085,11 @@ fn sse_slow_client_is_bounded_and_does_not_block_api_or_writer() {
         let operator_pat = pat_for(addr, "operator", "operator-password-123");
         let (cookie, _, login) = web_login(addr, "operator", "operator-password-123");
         assert_eq!(login.status, 200);
-        // Connect a real SSE client that stops reading after response headers.
-        let host = format!("127.0.0.1:{}", addr.port());
-        let mut raw = TcpStream::connect(addr).unwrap();
-        raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        raw.write_all(
-            format!(
-                "GET /api/events HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        raw.flush().unwrap();
-        let mut head = [0u8; 512];
-        let n = raw.read(&mut head).unwrap();
-        assert!(
-            String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200"),
-            "{}",
-            String::from_utf8_lossy(&head[..n])
-        );
-        // Generate many events while the slow client does not read.
+        // Normal slow-ish client: stops reading while events accumulate (well below socket
+        // backpressure limit), then must still receive every legitimate event in order.
+        let mut slow = SseClient::open(addr, "/api/events", &[("Cookie", cookie.as_str())]);
+        assert_sse_headers(&slow);
+        let mut expected_ids = Vec::new();
         for index in 0..350 {
             let card = add_card(
                 addr,
@@ -959,7 +1097,7 @@ fn sse_slow_client_is_bounded_and_does_not_block_api_or_writer() {
                 &format!("sse-slow-{index}"),
                 &format!("SLOW{index}"),
             );
-            assert!(!card.is_empty());
+            expected_ids.push(card);
             if index % 50 == 0 {
                 let health = request(addr, "GET", "/api/health", &[], None);
                 assert_eq!(health.status, 200, "slow SSE must not block health");
@@ -967,6 +1105,17 @@ fn sse_slow_client_is_bounded_and_does_not_block_api_or_writer() {
                 assert_eq!(board.status, 200, "{}", board.body_text());
             }
         }
+        // Events were buffered while not read; a reader that resumes before the limit receives
+        // all of them (no lost legitimate events).
+        let mut received = Vec::new();
+        while received.len() < expected_ids.len() {
+            let event = slow
+                .next_event(Duration::from_secs(5))
+                .expect("buffered slow-client events must all arrive");
+            received.push(event["card_id"].as_str().unwrap().to_string());
+            assert_eq!(event["version"], 0);
+        }
+        assert_eq!(received, expected_ids);
         // The server is still fully responsive and accepts a new healthy SSE stream.
         let mut healthy = SseClient::open(addr, "/api/events", &[("Cookie", cookie.as_str())]);
         assert_sse_headers(&healthy);
@@ -975,8 +1124,284 @@ fn sse_slow_client_is_bounded_and_does_not_block_api_or_writer() {
             .next_event(Duration::from_secs(3))
             .expect("healthy client receives live event");
         assert_eq!(event["card_id"], live.as_str());
-        drop(raw);
+        drop(slow);
         drop(healthy);
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn sse_blocked_stream_end_frees_connection_slot_with_max_connections_one() {
+    run_async(async {
+        assert_eq!(SSE_FLUSH_TIMEOUT, Duration::from_secs(2));
+        let dir = TestDir::new("sse-b2-slot");
+        let state = dir.state();
+        seed_default_users(&state);
+        let ids = seed_big_running_cards(&state, 120, 12_000);
+        let mut config = ServerConfig::new(&state, 0);
+        // One SSE connection + one transient API connection to emit events; later the second
+        // slot is pinned by an idle SSE so health can only succeed after the stopped stream's
+        // connection is actually dropped by the daemon (without the slow client closing).
+        config.max_connections = 2;
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let operator_pat = pat_for(addr, "operator", "operator-password-123");
+        let (cookie, _, login) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(login.status, 200);
+        let mut slow =
+            SseClient::open_stopped(addr, "/api/events", &[("Cookie", cookie.as_str())], 4096)
+                .await;
+        assert_sse_headers(&slow);
+        flood_stop_events(addr, &operator_pat, &ids);
+        // Pin the second connection slot with an idle stream. Under the old behavior the slow
+        // stream's SSE slot was freed while hyper stayed blocked writing, so both connection
+        // slots stayed pinned forever and health could never be served.
+        let anchor =
+            SseClient::open_stopped(addr, "/api/events", &[("Cookie", cookie.as_str())], 4096)
+                .await;
+        assert_sse_headers(&anchor);
+        let elapsed = poll_health_until_slot_freed(addr, Duration::from_secs(6));
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "blocked SSE connection held its connection slot: {elapsed:?}"
+        );
+        assert!(
+            slow.wait_eof(Duration::from_secs(2)),
+            "daemon must close the blocked stream connection without the client closing"
+        );
+        drop(anchor);
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn sse_repeated_stopped_batches_do_not_exhaust_connection_permits_or_api() {
+    run_async(async {
+        let dir = TestDir::new("sse-b2-repeated");
+        let state = dir.state();
+        seed_default_users(&state);
+        let ids = seed_big_running_cards(&state, 120, 12_000);
+        let mut config = ServerConfig::new(&state, 0);
+        config.max_connections = 12;
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let operator_pat = pat_for(addr, "operator", "operator-password-123");
+        let (cookie_op, _, login_op) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(login_op.status, 200);
+        let (cookie_viewer, _, login_viewer) = web_login(addr, "viewer", "viewer-password-123");
+        assert_eq!(login_viewer.status, 200);
+        let cookies = [cookie_op, cookie_viewer];
+        let mut held: Vec<SseClient> = Vec::new();
+        for index in 0..MAX_CONCURRENT_SSE_CONNECTIONS {
+            let cookie = &cookies[index % cookies.len()];
+            let client =
+                SseClient::open_stopped(addr, "/api/events", &[("Cookie", cookie.as_str())], 4096)
+                    .await;
+            assert_eq!(client.status, 200);
+            assert_sse_headers(&client);
+            held.push(client);
+        }
+        flood_stop_events(addr, &operator_pat, &ids);
+        // Every stopped stream must actually be closed by the daemon (bounded flush deadline)
+        // while the client never reads or closes; only then can a viewer's next batch open.
+        for client in &mut held {
+            assert!(
+                client.wait_eof(Duration::from_secs(5)),
+                "stopped SSE connection stayed open after its stream ended"
+            );
+        }
+        for index in 0..MAX_CONCURRENT_SSE_CONNECTIONS {
+            let cookie = &cookies[index % cookies.len()];
+            let client =
+                SseClient::open_stopped(addr, "/api/events", &[("Cookie", cookie.as_str())], 4096)
+                    .await;
+            assert_eq!(client.status, 200);
+            assert_sse_headers(&client);
+            held.push(client);
+        }
+        // With 8 fresh stopped streams active (8 connections of 12), health, normal API and a
+        // viewer's check that all 8 SSE slots are available still respond.
+        let health = request(addr, "GET", "/api/health", &[], None);
+        assert_eq!(health.status, 200, "{}", health.body_text());
+        let board = get_json(addr, &operator_pat, "/api/board?repo=repo&limit=1");
+        assert_eq!(board.status, 200, "{}", board.body_text());
+        drop(held);
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn sse_failed_settlement_publishes_blocked_card_event() {
+    run_async(async {
+        let dir = TestDir::new("sse-failed-event");
+        let state = dir.state();
+        seed_default_users(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let operator_pat = pat_for(addr, "operator", "operator-password-123");
+        let (cookie, _, login) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(login.status, 200);
+        let mut client = SseClient::open(addr, "/api/events", &[("Cookie", cookie.as_str())]);
+        assert_sse_headers(&client);
+        let added = post_json(
+            addr,
+            &operator_pat,
+            "/api/cards",
+            r#"{"request_id":"sse-fail-add","repo":"repo","key":"FAIL","title":"T","payload":{"fake_outcome":"failed"}}"#,
+        );
+        assert_eq!(added.status, 200, "{}", added.body_text());
+        let card = added.json()["card"]["id"].as_str().unwrap().to_string();
+        let add_event = client.next_event(Duration::from_secs(2)).unwrap();
+        assert_eq!(add_event["card_id"], card.as_str());
+        assert_eq!(add_event["version"], 0);
+        let started = post_json(
+            addr,
+            &operator_pat,
+            &format!("/api/cards/{card}/start"),
+            r#"{"request_id":"sse-fail-start","expected_version":0}"#,
+        );
+        assert_eq!(started.status, 200, "{}", started.body_text());
+        let start_event = client.next_event(Duration::from_secs(2)).unwrap();
+        assert_eq!(start_event["version"], 1);
+        let blocked = wait_card_state(addr, &operator_pat, &card, "blocked");
+        assert_eq!(blocked.json()["card"]["version"], 2);
+        let settle_event = client
+            .next_event(Duration::from_secs(3))
+            .expect("failed settlement event");
+        assert_eq!(settle_event["card_id"], card.as_str());
+        assert_eq!(settle_event["version"], 2);
+        assert_eq!(settle_event.as_object().unwrap().len(), 2);
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn sse_initial_auth_rejects_idle_expired_session_with_future_expiry() {
+    run_async(async {
+        let dir = TestDir::new("sse-idle-initial");
+        let state = dir.state();
+        seed_default_users(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let (cookie, _, login) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(login.status, 200);
+        let session_id = login.json()["session_id"].as_str().unwrap().to_string();
+        {
+            let external = rusqlite::Connection::open(state.join("patrol.db")).unwrap();
+            external.busy_timeout(Duration::from_secs(2)).unwrap();
+            let changed = external
+                .execute(
+                    "UPDATE sessions SET last_seen_at = 0 WHERE id = ?1",
+                    rusqlite::params![session_id],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+        let response = request(
+            addr,
+            "GET",
+            "/api/events",
+            &[("Cookie", cookie.as_str())],
+            None,
+        );
+        assert_eq!(response.status, 401, "{}", response.body_text());
+        assert_ne!(response.header("content-type"), Some("text/event-stream"));
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn sse_is_exempt_from_ordinary_connection_deadline() {
+    run_async(async {
+        let dir = TestDir::new("sse-deadline-exempt");
+        let state = dir.state();
+        seed_default_users(&state);
+        let mut config = ServerConfig::new(&state, 0);
+        config.connection_timeout = Duration::from_secs(2);
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let operator_pat = pat_for(addr, "operator", "operator-password-123");
+        let (cookie, _, login) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(login.status, 200);
+        let mut client = SseClient::open(addr, "/api/events", &[("Cookie", cookie.as_str())]);
+        assert_sse_headers(&client);
+        std::thread::sleep(Duration::from_millis(2_200));
+        assert!(!client.eof, "live SSE must outlive connection_timeout");
+        let card = add_card(addr, &operator_pat, "sse-deadline-add", "DEADLINE");
+        let event = client
+            .next_event(Duration::from_secs(2))
+            .expect("SSE after connection_timeout must still get live events");
+        assert_eq!(event["card_id"], card.as_str());
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn sse_eight_stopped_streams_do_not_block_health_other_connections_or_legit_stream() {
+    run_async(async {
+        let dir = TestDir::new("sse-b2-eight");
+        let state = dir.state();
+        seed_default_users(&state);
+        let ids = seed_big_running_cards(&state, 121, 12_000);
+        let mut config = ServerConfig::new(&state, 0);
+        // 8 stopped SSE connections + exactly one spare connection for health/API/legit SSE.
+        config.max_connections = 9;
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let operator_pat = pat_for(addr, "operator", "operator-password-123");
+        let (cookie_op, _, login_op) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(login_op.status, 200);
+        let (cookie_viewer, _, login_viewer) = web_login(addr, "viewer", "viewer-password-123");
+        assert_eq!(login_viewer.status, 200);
+        let cookies = [cookie_op, cookie_viewer];
+        let mut stopped = Vec::new();
+        for index in 0..MAX_CONCURRENT_SSE_CONNECTIONS {
+            let cookie = &cookies[index % cookies.len()];
+            let client =
+                SseClient::open_stopped(addr, "/api/events", &[("Cookie", cookie.as_str())], 4096)
+                    .await;
+            assert_sse_headers(&client);
+            stopped.push(client);
+        }
+        flood_stop_events(addr, &operator_pat, &ids[..120]);
+        // Health/other connections work even while the 8 stopped sockets are blocked/flushing.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if try_health(addr) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "health starved with 8 stopped SSE streams"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for client in &mut stopped {
+            assert!(
+                client.wait_eof(Duration::from_secs(5)),
+                "stopped SSE connection must be dropped by the flush deadline"
+            );
+        }
+        // After old connections are dropped, a legitimate SSE stream gets a slot and receives
+        // a fresh event; health still responds alongside the legitimate stream.
+        let (legit_cookie, _, legit_login) = web_login(addr, "operator", "operator-password-123");
+        assert_eq!(legit_login.status, 200);
+        let mut legit = SseClient::open(addr, "/api/events", &[("Cookie", legit_cookie.as_str())]);
+        assert_sse_headers(&legit);
+        let last = post_json(
+            addr,
+            &operator_pat,
+            &format!("/api/cards/{}/stop", ids[120]),
+            r#"{"request_id":"flood-last","expected_version":0}"#,
+        );
+        assert_eq!(last.status, 200, "{}", last.body_text());
+        let event = legit
+            .next_event(Duration::from_secs(3))
+            .expect("legit SSE stream must receive event");
+        assert_eq!(event["card_id"], ids[120].as_str());
+        let health = request(addr, "GET", "/api/health", &[], None);
+        assert_eq!(health.status, 200, "{}", health.body_text());
+        drop(legit);
         server.shutdown().await;
     });
 }

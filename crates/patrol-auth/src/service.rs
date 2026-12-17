@@ -669,6 +669,17 @@ impl AuthService {
         ))
     }
 
+    /// Record an aggregated admin-wire header-shape rejection (throttled like invalid admin
+    /// key/PAT failures). Never stores raw headers/tokens; reason is a fixed label.
+    pub fn audit_admin_wire_rejection(
+        &self,
+        store: &Store,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        self.note_admin_cli_failure_audit(store, reason, now)
+    }
+
     /// Verify the admin wire: exactly one `X-Patrol-Admin-Key: <64 hex>` header value (decoded
     /// into zeroized bytes) plus an active admin PAT. `AdminProof` is created only here through
     /// [`AuthService::authenticate_admin_cli`]; decode failures are audited as aggregated admin

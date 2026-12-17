@@ -31,14 +31,14 @@ const RESERVED_STATE_NAMES: [&str; 9] = [
 ];
 
 #[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
+pub(crate) const O_NOFOLLOW: i32 = 0x0100;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
 ))]
-const O_NOFOLLOW: i32 = 0o400000;
+pub(crate) const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0x8000;
+pub(crate) const O_NOFOLLOW: i32 = 0x8000;
 #[cfg(all(
     target_os = "linux",
     not(any(

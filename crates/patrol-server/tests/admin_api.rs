@@ -1062,9 +1062,8 @@ fn admin_create_user_never_persists_password_or_fast_derivative_and_replay_uses_
         assert_eq!(replay.body_text(), created_text);
         // Divergent password/username/role are 409 request_mismatch without effect.
         for changed in [
-            format!(
-                r#"{{"request_id":"summer-create","username":"summer","role":"operator","password":"winter-holiday-2026"}}"#
-            ),
+            r#"{"request_id":"summer-create","username":"summer","role":"operator","password":"winter-holiday-2026"}"#
+                .to_string(),
             format!(
                 r#"{{"request_id":"summer-create","username":"summer2","role":"operator","password":"{password}"}}"#
             ),
@@ -1145,7 +1144,8 @@ fn admin_create_user_never_persists_password_or_fast_derivative_and_replay_uses_
             let mut audit_stmt = external
                 .prepare("SELECT actor_id, action, target_id, result, reason FROM audit_log")
                 .unwrap();
-            let audits: Vec<(String, String, Option<String>, String, Option<String>)> = audit_stmt
+            type AuditRow = (String, String, Option<String>, String, Option<String>);
+            let audits: Vec<AuditRow> = audit_stmt
                 .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,

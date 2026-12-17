@@ -11,17 +11,10 @@ use patrol_store::Store;
 
 use crate::wire::{as_strs, header_values, parse_bearer};
 
-/// Verify admin wire headers against the current daemon admin key generation and store.
-/// Requires exactly one canonical Host, JSON Content-Type, no Origin, no Cookie and exactly one
-/// `Authorization: Bearer <patrol_pat_...>` plus exactly one `X-Patrol-Admin-Key: <64 hex>`.
-/// Any failure is `Forbidden` (admin failures are aggregated-audited by the service).
-pub fn verify_admin_headers(
-    store: &Store,
-    auth: &AuthService,
+fn validate_admin_wire_headers(
     headers: &HeaderMap,
     port: u16,
-    now: i64,
-) -> Result<Principal, AuthError> {
+) -> Result<(Vec<String>, String), AuthError> {
     let hosts = header_values(headers, "host")?;
     let origins = header_values(headers, "origin")?;
     let content_types = header_values(headers, "content-type")?;
@@ -37,12 +30,37 @@ pub fn verify_admin_headers(
         return Err(AuthError::Forbidden);
     }
     let admin_key_values = header_values(headers, ADMIN_KEY_HEADER)?;
-    let admin_key_refs = as_strs(&admin_key_values);
     let raw_pat = match parse_bearer(&authorizations) {
         Ok(token) => token,
         Err(_) => {
             return Err(AuthError::Forbidden);
         }
     };
+    Ok((admin_key_values, raw_pat))
+}
+
+/// Verify admin wire headers against the current daemon admin key generation and store.
+/// Requires exactly one canonical Host, JSON Content-Type, no Origin, no Cookie and exactly one
+/// `Authorization: Bearer <patrol_pat_...>` plus exactly one `X-Patrol-Admin-Key: <64 hex>`.
+/// Header-shape failures are aggregated-audited as `auth.admin_cli`/`invalid_admin_headers`
+/// before returning `Forbidden`; service key/PAT failures are aggregated-audited by the service
+/// as `invalid_admin_key`/`invalid_admin_pat`. Never stores raw headers, key or PAT material.
+pub fn verify_admin_headers(
+    store: &Store,
+    auth: &AuthService,
+    headers: &HeaderMap,
+    port: u16,
+    now: i64,
+) -> Result<Principal, AuthError> {
+    let (admin_key_values, raw_pat) = match validate_admin_wire_headers(headers, port) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            if matches!(error, AuthError::Forbidden) {
+                auth.audit_admin_wire_rejection(store, "invalid_admin_headers", now)?;
+            }
+            return Err(error);
+        }
+    };
+    let admin_key_refs = as_strs(&admin_key_values);
     auth.authenticate_admin_wire(store, &admin_key_refs, &raw_pat, now)
 }

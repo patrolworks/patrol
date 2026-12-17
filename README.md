@@ -202,8 +202,12 @@ only by `patrol-cli`.
   `authenticate_admin_cli`; `AdminProof` is created only by that verifier and never via Cookie,
   Origin, header alone or non-Admin routes. All `/api/admin/*` routes require exactly that CLI wire
   (Host canonical + JSON Content-Type, no Origin/Cookie, one Authorization + one admin key header);
-  wrong/malformed/duplicate/mixed/non-admin credentials are 403 and audited aggregated as
-  `auth.admin_cli` without key/PAT material. `admin.key` rotates on each daemon start (old key fails;
+  wrong/malformed/duplicate/mixed/non-admin header shapes (Host/Origin/Content-Type/Cookie/
+  Authorization) are 403 and included in the aggregated `auth.admin_cli` denied audit with reason
+  `invalid_admin_headers`; invalid admin key/PAT values are 403 and aggregated-audited by the auth
+  service as `invalid_admin_key`/`invalid_admin_pat`; no key/PAT/header material is stored. The
+  `authorizations.len() != 1` check in `admin.rs` is declared defense-in-depth redundant with
+  `parse_bearer`'s own single-value check. `admin.key` rotates on each daemon start (old key fails;
   user PATs/sessions remain). Every route goes through `AuthService::execute_operation` with
   `Action::AdminUsers`/`AdminSessions`/`AdminTokens`, revalidating admin role + `AdminProof`
   fingerprint inside the `WriteTxn`; denials are audited in a separate commit. All mutations take a
@@ -252,10 +256,23 @@ only by `patrol-cli`.
   (never changes `last_seen_at`/idle timeout); logout, session revocation, role change, disable,
   expiry and shutdown close the stream promptly. Concurrency is capped by exported
   `MAX_CONCURRENT_SSE_CONNECTIONS = 8` (excess `GET /api/events` returns 503 `unavailable` +
-  `Retry-After: 1` before auth/store work; closing a stream releases its slot); each stream has a
-  bounded outbound queue (`SSE_CHANNEL_CAPACITY = 16`) and `try_send`, so a slow client is closed
-  without blocking API/store/writer, and body drop signals the stream task. SSE streams are exempt
-  from the ordinary 30 s HTTP connection deadline; shutdown closes them through the watch channel.
+  `Retry-After: 1` before auth/store work; closing a stream releases its slot) and per user by
+  `MAX_CONCURRENT_SSE_PER_USER = 4` (one account, even a viewer, cannot occupy all 8 slots; excess
+  authenticated stream gets 503 `unavailable` with the per-user limit message, leaving slots for
+  other users); each stream has a bounded outbound queue (`SSE_CHANNEL_CAPACITY = 16`) and
+  `try_send`, so a slow client is closed without blocking API/store/writer, and body drop signals
+  the stream task. SSE streams are exempt from the ordinary 30 s HTTP connection deadline; shutdown
+  closes them through the watch channel. When `run_stream` ends for any cause (bounded queue full,
+  broadcast `Lagged`, logout/revocation/disable/role change/expiry/shutdown, disconnect), it
+  signals the connection task; hyper gets `SSE_FLUSH_TIMEOUT = 2 s` to flush/close and the daemon
+  then drops the blocked connection, while the global SSE slot and per-user guard stay held in the
+  response body until that body is dropped. A stopped/non-reading client therefore cannot pin a
+  connection slot or pile up replacement SSE connections past `max_connections`; a normal slow
+  client below the queue limit still receives every buffered legitimate event, and health/other
+  connections remain responsive with stopped streams. The disabled-user check inside
+  `revalidate_sse_session` is declared defense-in-depth (disable already revokes target sessions);
+  the heartbeat and the body-drop disconnect signal are overlapping liveness probes (either closes
+  a dropped/slow client).
 - Supervisor shutdown contract: `RunningServer::shutdown` signals shutdown, stops the worker, waits
   for accept-loop/connection drain with an internal 30 s timeout then aborts the loop, and then awaits
   the worker join via `spawn_blocking` with no internal timeout (worker polls stop every <=50 ms and
@@ -301,8 +318,13 @@ only by `patrol-cli`.
   (prints JSON with the raw new PAT once), `admin token list [--user-id]`,
   `admin token revoke --token-id`; `--request-id` is preserved across the single transport retry and
   included in errors. `--admin-key-file` must be a 0600 32-byte regular single-owner file read from
-  disk (never argv/env/log); admin key header/PAT header/body buffers are zeroized after use; errors
-  never print keys/PATs/passwords; `token create` replay omits the raw PAT (`"token":null`).
+  disk (never argv/env/log), opened with `O_NOFOLLOW` and verified by `fstat` (`dev`/`ino`/regular/
+  nlink=1/owner/0600/32 bytes) against the pre-open `lstat` so a symlink/hardlink/path swap fails
+  with no path/secret in the error, and the 32 raw bytes are zeroized after hex encoding; admin key
+  header/PAT header/body buffers are zeroized after use; errors never print keys/PATs/passwords;
+  `token create` replay omits the raw PAT (`"token":null`) and the CLI treats that retry/replay as
+  a non-zero error on stderr naming the `token_id` to revoke and recreate (never a silent success,
+  never printing the token).
   `--url` accepts only literal `http://127.0.0.1:<port>` or `http://[::1]:<port>` (no localhost, DNS,
   non-loopback, userinfo, path/query/fragment or invalid port); `ureq =3.6.0` is built with
   `default-features = false` and disables environment proxies and redirects in code (tested with

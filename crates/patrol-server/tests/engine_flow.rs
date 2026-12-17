@@ -1643,8 +1643,8 @@ fn settlement_with_stopped_card_closes_only_execution_and_outbox() {
 
 #[test]
 fn recovery_closes_claimed_terminal_outboxes_without_effect() {
-    use patrol_server::hooks::NoopHooks;
     use patrol_server::EngineCore;
+    use patrol_server::NoopHooks;
     use std::sync::Arc;
 
     let dir = TestDir::new("engine-terminal-outbox");
@@ -1985,8 +1985,8 @@ fn restart_replays_stop_and_approve_without_duplicate_audit_or_approval() {
 
 #[test]
 fn periodic_reconcile_requeues_foreign_claims_even_future_lease_and_expired_local_claims() {
-    use patrol_server::hooks::NoopHooks;
     use patrol_server::EngineCore;
+    use patrol_server::NoopHooks;
     use std::sync::Arc;
 
     let dir = TestDir::new("engine-periodic-reclaim");
@@ -2367,8 +2367,8 @@ fn retry_stop_and_approve_commit_crash_replay_after_restart() {
 
 #[test]
 fn recovery_checkpoints_cleanup_temps_and_close_reopen_keep_claims() {
-    use patrol_server::hooks::NoopHooks;
     use patrol_server::EngineCore;
+    use patrol_server::NoopHooks;
     use std::sync::Arc;
 
     let dir = TestDir::new("recovery-hook-checkpoints");
@@ -3026,9 +3026,9 @@ fn stop_with_terminal_execution_id_rejected_while_active_and_active_stop_cancels
 
 #[test]
 fn recovery_valid_checksum_with_unparseable_fake_result_stays_uncertain() {
-    use patrol_server::hooks::NoopHooks;
     use patrol_server::witness::EffectWitness;
     use patrol_server::EngineCore;
+    use patrol_server::NoopHooks;
     use std::sync::Arc;
 
     let dir = TestDir::new("recovery-invalid-result-parse");
@@ -3236,9 +3236,9 @@ fn seed_direct_store(
 
 #[test]
 fn witness_execution_id_mismatch_recovery_is_uncertain_without_selection() {
-    use patrol_server::hooks::NoopHooks;
     use patrol_server::witness::{EffectWitness, PublishOutcome};
     use patrol_server::EngineCore;
+    use patrol_server::NoopHooks;
     use std::sync::Arc;
 
     let dir = TestDir::new("witness-exec-mismatch");
@@ -3291,7 +3291,7 @@ fn witness_execution_id_mismatch_recovery_is_uncertain_without_selection() {
 
 #[test]
 fn live_settlement_propagates_uncertain_reason_from_origin() {
-    use patrol_server::hooks::NoopHooks;
+    use patrol_server::NoopHooks;
     use patrol_server::{EngineCore, ProcessOutcome};
     use std::sync::Arc;
 
@@ -3345,9 +3345,9 @@ fn live_settlement_propagates_uncertain_reason_from_origin() {
 
 #[test]
 fn failed_settlement_with_stopped_card_closes_execution_and_outbox_only() {
-    use patrol_server::hooks::NoopHooks;
     use patrol_server::witness::{EffectWitness, PublishOutcome};
     use patrol_server::EngineCore;
+    use patrol_server::NoopHooks;
     use std::sync::Arc;
 
     let dir = TestDir::new("failed-stopped-card");
@@ -3779,4 +3779,104 @@ fn error_code_label(error: &patrol_server::ServerError) -> &'static str {
         patrol_server::ServerError::AdminKey => "admin_key",
         patrol_server::ServerError::Auth => "auth",
     }
+}
+
+#[test]
+fn recovery_settlement_publishes_card_event_to_event_hub() {
+    use patrol_server::events::{CardEvent, EventHub};
+    use patrol_server::EngineCore;
+    use patrol_server::NoopHooks;
+    use patrol_store::{
+        ActorContext, ActorKind as StoreActorKind, AuditRecord, CardKind, CardState, NewCard,
+        NewExecution, NewOutbox, Origin, Stage,
+    };
+    let dir = TestDir::new("recovery-event-hub");
+    let state = dir.state();
+    seed_admin(&state);
+    let now = 1_700_000_000_000i64;
+    let store = Arc::new(Store::open(StoreConfig::new(&state), now).unwrap());
+    let events = Arc::new(EventHub::new());
+    let mut receiver = events.subscribe();
+    let uid = std::fs::symlink_metadata(&state).unwrap().uid();
+    let engine = EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 5_000)
+        .unwrap()
+        .with_events(Arc::clone(&events));
+    let card_id = "card_recovery_event".to_string();
+    let dispatch_key = format!("{card_id}:spec:a0:fake");
+    let execution_id = "exec_recovery_event".to_string();
+    let outbox_id = "out_recovery_event".to_string();
+    let dispatch_key_seed = dispatch_key.clone();
+    let card_id_seed = card_id.clone();
+    let execution_id_seed = execution_id.clone();
+    let outbox_id_seed = outbox_id.clone();
+    store
+        .write(
+            ActorContext::new("system", StoreActorKind::System, Origin::System),
+            now,
+            move |txn| {
+                let mut card = NewCard::new(card_id_seed.clone(), "repo", "RECOV", CardKind::Card);
+                card.title = "T".to_string();
+                card.state = CardState::Running;
+                card.stage = Some(Stage::Spec);
+                card.attempt = Some(0);
+                card.version = 0;
+                card.payload = "{}".to_string();
+                txn.create_card(
+                    &AuditRecord::new("aud-rec-card", "card.seed", "card", "ok"),
+                    card,
+                )?;
+                txn.create_execution(
+                    &AuditRecord::new("aud-rec-exec", "engine.seed", "execution", "ok"),
+                    NewExecution {
+                        id: execution_id_seed.clone(),
+                        card_id: card_id_seed.clone(),
+                        stage: Stage::Spec,
+                        slot: "fake".to_string(),
+                        harness: "fake".to_string(),
+                        model: "fake".to_string(),
+                        attempt: 0,
+                        infra_retry: 0,
+                        result_status: None,
+                        candidate_sha: None,
+                        state: ExecState::Running,
+                        dispatch_key: dispatch_key_seed.clone(),
+                    },
+                )?;
+                txn.enqueue_outbox(
+                    &AuditRecord::new("aud-rec-out", "engine.seed", "outbox", "ok"),
+                    NewOutbox {
+                        id: outbox_id_seed.clone(),
+                        dispatch_key: dispatch_key_seed.clone(),
+                        effect_type: "fake".to_string(),
+                        payload: "{}".to_string(),
+                    },
+                )?;
+                txn.claim_outbox(
+                    &AuditRecord::new("aud-rec-claim", "engine.claim", "outbox", "ok"),
+                    &outbox_id_seed,
+                    "oldinst:1",
+                    5_000,
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let result = patrol_engine::result_for(&dispatch_key, patrol_engine::FakeOutcome::Failed);
+    engine
+        .witness()
+        .publish(
+            &dispatch_key,
+            &execution_id,
+            &result,
+            engine.hooks().as_ref(),
+        )
+        .unwrap();
+    let report = engine.recover_on_boot(now + 10).unwrap();
+    assert!(report.settled >= 1, "{report:?}");
+    let event = receiver.try_recv().expect("recovery settlement event");
+    assert_eq!(event, CardEvent::new(card_id.clone(), 1));
+    let view = store.read_view().unwrap();
+    let card = view.card_by_id(&card_id).unwrap().unwrap();
+    assert_eq!(card.state, CardState::Blocked);
+    assert_eq!(card.version, 1);
 }

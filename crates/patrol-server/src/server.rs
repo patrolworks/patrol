@@ -207,6 +207,7 @@ pub(crate) struct AppState {
     pub worker: Arc<WorkerControl>,
     pub events: Arc<EventHub>,
     pub sse_semaphore: Arc<Semaphore>,
+    pub sse_users: Arc<sse::SseUserLimits>,
 }
 
 #[derive(Default)]
@@ -221,7 +222,7 @@ pub(crate) struct WorkerControl {
 }
 
 impl WorkerControl {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(WorkerState::default()),
             condvar: Condvar::new(),
@@ -402,6 +403,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         worker: Arc::clone(&worker_control),
         events,
         sse_semaphore: Arc::new(Semaphore::new(sse::MAX_CONCURRENT_SSE_CONNECTIONS)),
+        sse_users: Arc::new(sse::SseUserLimits::new()),
     });
     let connection_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -508,13 +510,16 @@ async fn serve_connection(
     let service_shutdown = shutdown.clone();
     let sse_active = Arc::new(AtomicBool::new(false));
     let service_sse_active = Arc::clone(&sse_active);
+    let (sse_ended_tx, mut sse_ended_rx) = watch::channel(false);
+    let service_sse_ended = sse_ended_tx.clone();
     let service = service_fn(move |request: Request<Incoming>| {
         let state = service_state.clone();
         let shutdown = service_shutdown.clone();
         let sse_active = Arc::clone(&service_sse_active);
+        let sse_ended = service_sse_ended.clone();
         async move {
             Ok::<_, std::convert::Infallible>(
-                handle_http(state, request, shutdown, sse_active).await,
+                handle_http(state, request, shutdown, sse_active, sse_ended).await,
             )
         }
     });
@@ -556,6 +561,23 @@ async fn serve_connection(
                     return;
                 }
             }
+            _ = async {
+                loop {
+                    if *sse_ended_rx.borrow() {
+                        break;
+                    }
+                    if sse_ended_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                // The SSE stream ended (queue full/Lagged/logout/revocation/expiry/shutdown).
+                // Give hyper a short bounded window to flush/close; if the client stopped
+                // reading and the socket write is blocked, drop the connection/body here so the
+                // connection slot and held SSE slot are released promptly.
+                let _ = tokio::time::timeout(sse::SSE_FLUSH_TIMEOUT, conn.as_mut()).await;
+                return;
+            }
             _ = &mut connection_deadline => {
                 // Slow/stalled client (including a peer that stops reading the response): drop.
                 return;
@@ -570,6 +592,7 @@ pub(crate) async fn handle_http(
     request: Request<Incoming>,
     shutdown: watch::Receiver<bool>,
     sse_active: Arc<AtomicBool>,
+    sse_ended: watch::Sender<bool>,
 ) -> Response<sse::HttpResponseBody> {
     // Reject oversized header blocks/quantities before touching routing/auth.
     let header_count = request.headers().len();
@@ -616,7 +639,7 @@ pub(crate) async fn handle_http(
         body: body_bytes.to_vec(),
     };
     if wire.method == "GET" && wire.path == "/api/events" {
-        return sse::handle_sse(state, wire, shutdown, sse_active).await;
+        return sse::handle_sse(state, wire, shutdown, sse_active, sse_ended).await;
     }
     // Admission semaphore before spawn_blocking for every route that can touch the store/auth
     // service (all except stateless health). Permits equal the server's `max_readers`; the store

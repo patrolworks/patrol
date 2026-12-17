@@ -401,6 +401,39 @@ fn admin_cli_full_lifecycle_black_box_with_daemon_lock_and_secret_hygiene() {
         assert_ne!(new_token, admin_pat);
         assert!(!created_token.to_string().contains(&admin_pat));
         assert!(!created_token.to_string().contains(&key_hex));
+        // Retrying the same request_id after a lost first response replays stored metadata with
+        // token:null; the CLI must not silently succeed: it fails with the token_id to revoke
+        // and never prints a token/secret.
+        let (retry_status, retry_out, retry_err) = run_bin(&[
+            "admin",
+            "token",
+            "create",
+            "--url",
+            &url,
+            "--token-file",
+            pat_file.to_str().unwrap(),
+            "--admin-key-file",
+            key_file.to_str().unwrap(),
+            "--user-id",
+            &user_id,
+            "--label",
+            "cli-issued",
+            "--request-id",
+            "cli-admin-token-create",
+        ]);
+        assert!(
+            !retry_status.success(),
+            "replayed token create must not succeed silently"
+        );
+        assert!(retry_err.contains(&new_token_id), "{retry_err}");
+        assert!(
+            retry_err.contains("raw token is unavailable") || retry_err.contains("revoke"),
+            "{retry_err}"
+        );
+        for secret in [new_token.as_str(), admin_pat.as_str(), key_hex.as_str()] {
+            assert!(!retry_out.contains(secret));
+            assert!(!retry_err.contains(secret));
+        }
         let new_token_file = dir.path.join("operator2.pat");
         write_0600(&new_token_file, &format!("{new_token}\n"));
 
