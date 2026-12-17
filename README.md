@@ -170,8 +170,10 @@ only by `patrol-cli`.
   a documented `MAX_CONCURRENT_CONNECTIONS = 128` connection semaphore closes excess connections
   immediately (releasing permits as connections end); every request that can touch store/auth is
   admitted before `spawn_blocking` by a job semaphore sized to `max_readers` (StoreConfig default 4)
-  with a bounded queue wait (30 s default) that returns 503 + `Retry-After` instead of ever letting
-  normal operations surface `ReaderLimit`; `GET /api/health` is stateless and not queued;
+  with a bounded queue wait (5 s default) that returns 503 + `Retry-After` (1 s) before the 30 s
+  connection deadline and inside the CLI's 10 s request budget, instead of ever letting normal
+  operations surface `ReaderLimit`; `GET /api/health` is stateless and not queued; validation
+  errors return a generic `validation failed` (no SQLite constraint/trigger text);
   explicit JSON errors map `AuthError::status_code` (401/403/404/409/429/500/503) and only the closed
   409 codes `version_mismatch`/`request_mismatch`/`invalid_transition` are emitted from typed
   pre-checks (no text matching on `StoreError::Conflict`).
@@ -202,7 +204,12 @@ only by `patrol-cli`.
   the R1.5.3 atomic 0600 helper, prints it once and, if publication fails after issuance, revokes it
   through authenticated `POST /api/auth/logout` without printing it. `patrol add/show/board` use
   Bearer HTTP only and never accept `--state-dir`; `add` preserves `request_id` across its single
-  transport retry and displays 409 card state/version. `online.rs` has no storage/SQLite dependency.
+  transport retry, displays 409 card state/version, and includes the generated `request_id=` in
+  error messages so a failed request can be retried explicitly with `--request-id`. Online JSON
+  outputs (`add`/`show`/`board`) escape C0/C1, line separators, bidi and zero-width/invisible
+  characters as JSON `\uXXXX` escapes; `serde_json` enables `arbitrary_precision` so large
+  integers and legitimate floats in card payloads are preserved exactly. `online.rs` has no
+  storage/SQLite dependency.
   `--url` accepts only literal `http://127.0.0.1:<port>` or `http://[::1]:<port>` (no localhost, DNS,
   non-loopback, userinfo, path/query/fragment or invalid port); `ureq =3.6.0` is built with
   `default-features = false` and disables environment proxies and redirects in code (tested with

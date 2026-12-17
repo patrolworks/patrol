@@ -415,6 +415,7 @@ dependencies = [
  "hyper-util",
  "patrol-auth",
  "patrol-store",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

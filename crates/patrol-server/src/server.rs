@@ -40,7 +40,9 @@ pub const MAX_BOARD_LIMIT: usize = 100;
 /// closed immediately without spawning request work; permits are released when connections end.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// Default bounded wait for an admission slot before returning 503 with `Retry-After`.
-pub const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Must stay below both `DEFAULT_CONNECTION_TIMEOUT` (after header/body reads) and the CLI's
+/// 10-second request budget so the 503 + Retry-After response reaches the client.
+pub const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Loopback bind family; non-loopback addresses are unrepresentable by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

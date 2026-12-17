@@ -183,16 +183,36 @@ pub fn parse_http_response(bytes: &[u8]) -> HttpResponse {
 
 pub fn raw_http(addr: SocketAddr, request: &[u8]) -> io::Result<Vec<u8>> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(12)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(request)?;
     stream.flush()?;
     let mut out = Vec::new();
     let mut buffer = [0u8; 4096];
+    let mut expected_total: Option<usize> = None;
     loop {
         match stream.read(&mut buffer) {
             Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buffer[..n]),
+            Ok(n) => {
+                out.extend_from_slice(&buffer[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = out.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&out[..pos]).to_lowercase();
+                        let content_length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok());
+                        if let Some(length) = content_length {
+                            expected_total = Some(pos + 4 + length);
+                        }
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if out.len() >= total {
+                        break;
+                    }
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break,
             Err(error) => return Err(error),
         }

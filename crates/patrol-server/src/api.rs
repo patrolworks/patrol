@@ -156,9 +156,9 @@ fn map_auth_error(error: AuthError) -> ApiResponse {
                 Some(("retry-after", seconds.max(1).to_string())),
             )
         }
-        AuthError::Validation(message) => validation_error_and_code(status, message),
-        AuthError::Store(StoreError::Validation(message)) => {
-            validation_error_and_code(status, message)
+        AuthError::Validation(_) | AuthError::Store(StoreError::Validation(_)) => {
+            // Never leak SQLite constraint/trigger text or internal validation details.
+            error_response(status, "validation", "validation failed")
         }
         AuthError::InvalidCredentials => {
             error_response(status, "invalid_credentials", "invalid credentials")
@@ -177,12 +177,6 @@ fn map_auth_error(error: AuthError) -> ApiResponse {
             _ => error_response(status, "error", "request failed"),
         },
     }
-}
-
-fn validation_error_and_code(status: u16, message: &str) -> ApiResponse {
-    // AuthError::status_code is the source of the HTTP status; validation errors are 400 unless
-    // a future variant maps differently.
-    error_response(status.max(400), "validation", message)
 }
 
 fn authenticate_any(
@@ -1151,6 +1145,43 @@ mod tests {
         let (status, body, _) = mapped(AuthError::Crypto);
         assert_eq!(status, 500);
         assert!(!body.contains("argon2"));
+    }
+
+    #[test]
+    fn validation_and_store_errors_never_leak_sqlite_or_internal_text() {
+        let sql = "CHECK constraint failed: parent_id IS NOT NULL OR instr(key, '.') = 0";
+        for error in [
+            AuthError::Validation(sql.to_string()),
+            AuthError::Store(StoreError::Validation(sql.to_string())),
+        ] {
+            let (status, body, _) = mapped(error);
+            assert_eq!(status, 400);
+            assert!(body.contains("\"validation\""), "{body}");
+            assert!(body.contains("validation failed"), "{body}");
+            for leaked in [
+                "CHECK",
+                "constraint",
+                "instr(",
+                "parent_id",
+                "SQLite",
+                "TRIGGER",
+            ] {
+                assert!(!body.contains(leaked), "leaked {leaked}: {body}");
+            }
+        }
+        for internal in [
+            StoreError::Constraint(sql.to_string()),
+            StoreError::Database(sql.to_string()),
+            StoreError::Corrupt(sql.to_string()),
+        ] {
+            let (status, body, _) = mapped(AuthError::Store(internal));
+            assert_eq!(status, 500);
+            assert!(body.contains("internal error"), "{body}");
+            assert!(!body.contains(sql), "{body}");
+            for leaked in ["CHECK", "constraint", "instr(", "parent_id", "SQLite"] {
+                assert!(!body.contains(leaked), "leaked {leaked}: {body}");
+            }
+        }
     }
 
     #[test]

@@ -934,6 +934,53 @@ fn read_one_http_request(stream: &mut TcpStream) -> Vec<u8> {
     data
 }
 
+fn read_one_http_response(stream: &mut TcpStream) -> Vec<u8> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut expected = None;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                if expected.is_none() {
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&data[..pos]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok());
+                        if let Some(length) = length {
+                            expected = Some(pos + 4 + length);
+                        }
+                    }
+                }
+                if let Some(total) = expected {
+                    if data.len() >= total {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    data
+}
+
+fn has_raw_unsafe_output_char(text: &str) -> bool {
+    text.chars().any(|ch| {
+        let code = ch as u32;
+        (ch.is_control() && ch != '\n')
+            || matches!(
+                code,
+                0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF
+            )
+    })
+}
+
 #[test]
 fn add_transport_failure_retries_once_with_same_request_id_and_replays() {
     run_async(async {
@@ -984,8 +1031,7 @@ fn add_transport_failure_retries_once_with_same_request_id_and_replays() {
                 }
                 upstream.write_all(rewritten.as_bytes()).unwrap();
                 upstream.flush().unwrap();
-                let mut response = Vec::new();
-                let _ = upstream.read_to_end(&mut response);
+                let response = read_one_http_response(&mut upstream);
                 if attempt == 0 {
                     // Response is lost after the daemon committed the request.
                     drop(client);
@@ -1052,6 +1098,389 @@ fn add_transport_failure_retries_once_with_same_request_id_and_replays() {
                 .count(),
             1
         );
+        drop(view);
+        drop(store);
+    });
+}
+
+#[test]
+fn default_timeouts_order_admission_before_connection_and_cli_budget() {
+    use patrol_server::{
+        DEFAULT_ADMISSION_TIMEOUT, DEFAULT_BODY_TIMEOUT, DEFAULT_CONNECTION_TIMEOUT,
+        DEFAULT_HEADER_READ_TIMEOUT,
+    };
+    assert_eq!(DEFAULT_ADMISSION_TIMEOUT, Duration::from_secs(5));
+    assert_eq!(DEFAULT_CONNECTION_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(online::ONLINE_REQUEST_TIMEOUT, Duration::from_secs(10));
+    assert!(
+        DEFAULT_HEADER_READ_TIMEOUT + DEFAULT_BODY_TIMEOUT + DEFAULT_ADMISSION_TIMEOUT
+            < DEFAULT_CONNECTION_TIMEOUT
+    );
+    assert!(
+        DEFAULT_ADMISSION_TIMEOUT < online::ONLINE_REQUEST_TIMEOUT,
+        "server admission timeout must fit in the CLI request budget so 503+Retry-After is readable"
+    );
+}
+
+#[test]
+fn online_outputs_escape_bidi_c1_line_separator_and_zero_width() {
+    run_async(async {
+        let dir = TestDir::new("online-escape");
+        let state = dir.state();
+        bootstrap_state(&dir, &state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let url = server.url();
+        let token_file = dir.path.join("admin.token");
+        let (result, _, _) = run_lib(
+            &[
+                "login",
+                "--url",
+                &url,
+                "--username",
+                "admin",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ],
+            dir.uid(),
+            true,
+            &["admin-password-123"],
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let evil = "\u{202e}\u{009b}\u{2028}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}";
+        let repo = format!("repo{evil}");
+        let title = format!("Title{evil}end");
+        let escaped_needles = [
+            "\\u202e", "\\u009b", "\\u2028", "\\u200e", "\\u200f", "\\u202a", "\\u202b", "\\u202c",
+            "\\u202d", "\\u2066", "\\u2067", "\\u2068", "\\u2069", "\\u200b", "\\u200c", "\\u200d",
+            "\\u2060", "\\ufeff",
+        ];
+        // add output
+        let add = run_binary(
+            &[
+                "add",
+                "--url",
+                &url,
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--repo",
+                &repo,
+                "--key",
+                "ESC",
+                "--title",
+                &title,
+            ],
+            &[],
+        );
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let add_out = String::from_utf8(add.stdout).unwrap();
+        assert!(
+            !has_raw_unsafe_output_char(&add_out),
+            "raw control/bidi in add: {add_out:?}"
+        );
+        let add_json: serde_json::Value = serde_json::from_str(add_out.trim()).unwrap();
+        assert_eq!(add_json["card"]["title"], title.as_str());
+        assert_eq!(add_json["card"]["repo"], repo.as_str());
+        let card_id = add_json["card"]["id"].as_str().unwrap().to_string();
+        // show output
+        let show = run_binary(
+            &[
+                "show",
+                "--url",
+                &url,
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--id",
+                &card_id,
+            ],
+            &[],
+        );
+        assert!(
+            show.status.success(),
+            "{}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        let show_out = String::from_utf8(show.stdout).unwrap();
+        assert!(
+            !has_raw_unsafe_output_char(&show_out),
+            "raw control/bidi in show: {show_out:?}"
+        );
+        let show_json: serde_json::Value = serde_json::from_str(show_out.trim()).unwrap();
+        assert_eq!(show_json["card"]["title"], title.as_str());
+        assert_eq!(show_json["card"]["repo"], repo.as_str());
+        // board output
+        let board = run_binary(
+            &[
+                "board",
+                "--url",
+                &url,
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--repo",
+                &repo,
+            ],
+            &[],
+        );
+        assert!(
+            board.status.success(),
+            "{}",
+            String::from_utf8_lossy(&board.stderr)
+        );
+        let board_out = String::from_utf8(board.stdout).unwrap();
+        assert!(
+            !has_raw_unsafe_output_char(&board_out),
+            "raw control/bidi in board: {board_out:?}"
+        );
+        let board_json: serde_json::Value = serde_json::from_str(board_out.trim()).unwrap();
+        assert_eq!(board_json["cards"][0]["repo"], repo.as_str());
+        assert_eq!(board_json["cards"][0]["key"], "ESC");
+        for out in [&add_out, &show_out, &board_out] {
+            for needle in escaped_needles {
+                assert!(
+                    out.contains(needle),
+                    "missing visible escape {needle} in {out:?}"
+                );
+            }
+        }
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn online_cli_add_payload_preserves_large_integers_negative_and_floats() {
+    run_async(async {
+        let dir = TestDir::new("online-big-payload");
+        let state = dir.state();
+        bootstrap_state(&dir, &state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let token_file = dir.path.join("admin.token");
+        let (result, _, _) = run_lib(
+            &[
+                "login",
+                "--url",
+                &server.url(),
+                "--username",
+                "admin",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ],
+            dir.uid(),
+            true,
+            &["admin-password-123"],
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let payload = r#"{"big":123456789012345678901234567890,"neg":-123456789012345678901234567890,"float":1.5}"#;
+        let output = run_binary(
+            &[
+                "add",
+                "--url",
+                &server.url(),
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--repo",
+                "big-cli",
+                "--key",
+                "BIG",
+                "--title",
+                "Big CLI",
+                "--payload",
+                payload,
+            ],
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim()).unwrap();
+        let card_id = json["card"]["id"].as_str().unwrap().to_string();
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+        let view = store.read_view().unwrap();
+        let card = view.card_by_id(&card_id).unwrap().unwrap();
+        assert_eq!(
+            card.payload,
+            r#"{"big":123456789012345678901234567890,"float":1.5,"neg":-123456789012345678901234567890}"#,
+            "CLI/server must preserve arbitrary precision integers exactly"
+        );
+        assert!(!card.payload.contains("e+"));
+        drop(view);
+        drop(store);
+    });
+}
+
+#[test]
+fn add_error_shows_generated_request_id_and_retry_replays_same_card() {
+    run_async(async {
+        let dir = TestDir::new("online-request-id");
+        let state = dir.state();
+        bootstrap_state(&dir, &state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let daemon_addr = server.local_addr();
+        let token_file = dir.path.join("admin.token");
+        let (result, _, _) = run_lib(
+            &[
+                "login",
+                "--url",
+                &server.url(),
+                "--username",
+                "admin",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ],
+            dir.uid(),
+            true,
+            &["admin-password-123"],
+        );
+        assert!(result.is_ok(), "{result:?}");
+
+        // Proxy loses BOTH responses after the daemon handled them: attempt 1 creates the card,
+        // attempt 2 is an idempotent replay, then the CLI returns an error showing the generated
+        // request_id so the caller can retry with --request-id.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let proxy_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut client, _) = listener.accept().expect("accept client");
+                let request = read_one_http_request(&mut client);
+                let _ = seen_tx.send(request.clone());
+                let mut upstream = TcpStream::connect_timeout(&daemon_addr, Duration::from_secs(2))
+                    .expect("connect upstream");
+                let text = String::from_utf8_lossy(&request).to_string();
+                let mut rewritten = String::new();
+                for line in text.split_inclusive("\r\n") {
+                    if line.to_ascii_lowercase().starts_with("host:") {
+                        rewritten.push_str(&format!("Host: 127.0.0.1:{}\r\n", daemon_addr.port()));
+                    } else {
+                        rewritten.push_str(line);
+                    }
+                }
+                upstream.write_all(rewritten.as_bytes()).unwrap();
+                upstream.flush().unwrap();
+                let _response = read_one_http_response(&mut upstream);
+                // Drop client without forwarding the response (lost both responses).
+                drop(client);
+            }
+        });
+        let args_common = [
+            "--url",
+            &format!("http://{proxy_addr}"),
+            "--token-file",
+            token_file.to_str().unwrap(),
+            "--repo",
+            "manual-retry",
+            "--key",
+            "K",
+            "--title",
+            "Manual Retry",
+        ];
+        let output = run_binary(
+            &[
+                "add",
+                args_common[0],
+                args_common[1],
+                args_common[2],
+                args_common[3],
+                args_common[4],
+                args_common[5],
+                args_common[6],
+                args_common[7],
+                args_common[8],
+                args_common[9],
+            ],
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            output.stdout.is_empty(),
+            "no success JSON on transport failure"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(stderr.contains("request_id="), "{stderr}");
+        assert!(!stderr.contains("patrol_pat_"), "{stderr}");
+        let generated = stderr
+            .split("request_id=")
+            .nth(1)
+            .and_then(|rest| {
+                rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .next()
+            })
+            .filter(|id| !id.is_empty())
+            .expect("request_id in error")
+            .to_string();
+        assert!(generated.starts_with("cli_"), "{generated}");
+        proxy_thread.join().unwrap();
+        let first = String::from_utf8_lossy(&seen_rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            .to_string();
+        let second =
+            String::from_utf8_lossy(&seen_rx.recv_timeout(Duration::from_secs(2)).unwrap())
+                .to_string();
+        assert!(
+            first.contains(&format!("\"request_id\":\"{generated}\"")),
+            "{first}"
+        );
+        assert!(
+            second.contains(&format!("\"request_id\":\"{generated}\"")),
+            "{second}"
+        );
+        assert_eq!(
+            first, second,
+            "both attempts carry the same generated request_id"
+        );
+
+        // Manual retry with the displayed id against the real daemon replays the same stored card.
+        let retry = run_binary(
+            &[
+                "add",
+                "--url",
+                &server.url(),
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--repo",
+                "manual-retry",
+                "--key",
+                "K",
+                "--title",
+                "Manual Retry",
+                "--request-id",
+                &generated,
+            ],
+            &[],
+        );
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        let retry_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8(retry.stdout).unwrap().trim()).unwrap();
+        let card_id = retry_json["card"]["id"].as_str().unwrap().to_string();
+        server.shutdown().await;
+
+        let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+        let view = store.read_view().unwrap();
+        let cards = view.cards_by_repo("manual-retry").unwrap();
+        assert_eq!(cards.len(), 1, "manual retry must replay, never duplicate");
+        assert_eq!(cards[0].id, card_id);
+        let audits = view.audit_entries().unwrap();
+        assert_eq!(
+            audits
+                .iter()
+                .filter(|entry| entry.action == "card.add" && entry.result == "ok")
+                .count(),
+            1
+        );
+        let request = view
+            .request_by_actor_request("admin", &generated)
+            .unwrap()
+            .expect("stored request row for generated id");
+        assert_eq!(request.action, "card.add");
         drop(view);
         drop(store);
     });

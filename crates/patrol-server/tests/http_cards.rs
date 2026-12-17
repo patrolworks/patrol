@@ -200,6 +200,32 @@ fn card_add_replay_canonical_mismatch_dto_authz_and_audit() {
             );
             assert_eq!(response.json()["error"]["code"], "validation", "{label}");
         }
+        // Nit r3.1: SQLite constraint/trigger text never leaks in 400 validation bodies.
+        let nested_without_parent = post_card(
+            addr,
+            &admin_pat,
+            r#"{"request_id":"bad-dot","repo":"repo","key":"X.1","title":"T"}"#,
+        );
+        assert_eq!(
+            nested_without_parent.status,
+            400,
+            "{}",
+            nested_without_parent.body_text()
+        );
+        assert_eq!(nested_without_parent.json()["error"]["code"], "validation");
+        let body = nested_without_parent.body_text();
+        for leaked in [
+            "CHECK",
+            "constraint",
+            "instr(",
+            "parent_id",
+            "SQLite",
+            "sqlite",
+            "TRIGGER",
+            "UNIQUE",
+        ] {
+            assert!(!body.contains(leaked), "leaked {leaked:?} in {body}");
+        }
         // Missing parent card -> 404.
         let missing_parent = post_card(
             addr,
@@ -536,5 +562,41 @@ fn show_board_dtos_access_limits_and_no_payload() {
         assert_eq!(none.json()["cards"].as_array().unwrap().len(), 0);
 
         server.shutdown().await;
+    });
+}
+
+#[test]
+fn payload_preserves_large_integers_negative_and_legitimate_floats() {
+    run_async(async {
+        let dir = TestDir::new("cards-big-payload");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let admin_pat = pat_for(addr, "admin", "admin-password-123");
+        let body = r#"{"request_id":"big-int","repo":"repo","key":"BIG","title":"Big","payload":{"big":123456789012345678901234567890,"neg":-123456789012345678901234567890,"float":1.5,"small":0.0001}}"#;
+        let response = post_card(addr, &admin_pat, body);
+        assert_eq!(response.status, 200, "{}", response.body_text());
+        let card_id = response.json()["card"]["id"].as_str().unwrap().to_string();
+        // Replay with reordered payload keys must be the same canonical intent.
+        let replay = post_card(
+            addr,
+            &admin_pat,
+            r#"{"request_id":"big-int","repo":"repo","key":"BIG","title":"Big","payload":{"small":0.0001,"float":1.5,"neg":-123456789012345678901234567890,"big":123456789012345678901234567890}}"#,
+        );
+        assert_eq!(replay.status, 200, "{}", replay.body_text());
+        assert_eq!(replay.body_text(), response.body_text());
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        let card = view.card_by_id(&card_id).unwrap().unwrap();
+        assert_eq!(
+            card.payload,
+            r#"{"big":123456789012345678901234567890,"float":1.5,"neg":-123456789012345678901234567890,"small":0.0001}"#,
+            "large integers and floats must be preserved exactly, never rounded/scientific"
+        );
+        assert!(!card.payload.contains("e+"));
+        drop(view);
+        drop(store);
     });
 }

@@ -3,11 +3,16 @@ mod support;
 use std::io::Read;
 use std::net::TcpStream;
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use patrol_server::{start, ServerConfig, MAX_CONCURRENT_CONNECTIONS};
+use patrol_server::{
+    start, ServerConfig, DEFAULT_ADMISSION_TIMEOUT, DEFAULT_BODY_TIMEOUT,
+    DEFAULT_CONNECTION_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, MAX_CONCURRENT_CONNECTIONS,
+};
 use patrol_store::{Store, StoreConfig};
 use support::*;
+
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn run_async<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_multi_thread()
@@ -50,6 +55,7 @@ fn add_card(addr: std::net::SocketAddr, pat: &str, body: &str) -> HttpResponse {
 #[test]
 fn concurrent_board_reads_and_identical_adds_never_503() {
     run_async(async {
+        let _guard = TEST_LOCK.lock().await;
         let dir = TestDir::new("stress-burst");
         let state = dir.state();
         seed_admin(&state);
@@ -168,6 +174,7 @@ fn concurrent_board_reads_and_identical_adds_never_503() {
 #[test]
 fn web_login_under_24_readers_zero_401_and_no_orphan_sessions() {
     run_async(async {
+        let _guard = TEST_LOCK.lock().await;
         let dir = TestDir::new("stress-login");
         let state = dir.state();
         seed_admin(&state);
@@ -267,6 +274,7 @@ fn web_login_under_24_readers_zero_401_and_no_orphan_sessions() {
 #[test]
 fn admission_queue_timeout_returns_503_retry_after_without_orphan_session() {
     run_async(async {
+        let _guard = TEST_LOCK.lock().await;
         let dir = TestDir::new("stress-timeout");
         let state = dir.state();
         seed_admin(&state);
@@ -361,6 +369,7 @@ fn admission_queue_timeout_returns_503_retry_after_without_orphan_session() {
 fn connection_limit_rejects_excess_and_recovers_after_permits_release() {
     assert_eq!(MAX_CONCURRENT_CONNECTIONS, 128);
     run_async(async {
+        let _guard = TEST_LOCK.lock().await;
         let dir = TestDir::new("stress-connections");
         let state = dir.state();
         seed_admin(&state);
@@ -416,6 +425,134 @@ fn connection_limit_rejects_excess_and_recovers_after_permits_release() {
             }
         };
         assert_eq!(recovered.body_text(), r#"{"status":"ok"}"#);
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn default_timeout_relationships_leave_room_for_connection_and_cli() {
+    assert_eq!(DEFAULT_HEADER_READ_TIMEOUT, Duration::from_secs(2));
+    assert_eq!(DEFAULT_BODY_TIMEOUT, Duration::from_secs(5));
+    assert_eq!(DEFAULT_ADMISSION_TIMEOUT, Duration::from_secs(5));
+    assert_eq!(DEFAULT_CONNECTION_TIMEOUT, Duration::from_secs(30));
+    assert!(
+        DEFAULT_HEADER_READ_TIMEOUT + DEFAULT_BODY_TIMEOUT + DEFAULT_ADMISSION_TIMEOUT
+            < DEFAULT_CONNECTION_TIMEOUT,
+        "header+body+admission must finish before the connection deadline"
+    );
+    // The CLI request budget is 10 s (asserted in online_cli against ONLINE_REQUEST_TIMEOUT).
+    assert!(DEFAULT_ADMISSION_TIMEOUT < Duration::from_secs(10));
+}
+
+#[test]
+fn admission_timeout_under_defaults_returns_503_retry_after_before_connection_deadline() {
+    run_async(async {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = TestDir::new("stress-default-timeout");
+        let state = dir.state();
+        seed_admin(&state);
+        let config = ServerConfig::new(&state, 0);
+        // Use the production defaults (no 1ms override): 4 permits, 5s admission timeout,
+        // 30s connection deadline.
+        assert_eq!(config.max_readers, 4);
+        assert_eq!(config.admission_timeout, DEFAULT_ADMISSION_TIMEOUT);
+        assert_eq!(config.connection_timeout, DEFAULT_CONNECTION_TIMEOUT);
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let pat = pat_for(addr, "admin", "admin-password-123");
+
+        // Reviewer reproduction: external SQLite writer holds BEGIN IMMEDIATE so store.write
+        // blocks up to its 2s busy timeout while holding admission permits. With defaults, queue
+        // waiters exceed the 5s admission timeout and must receive 503 + Retry-After before the
+        // connection deadline.
+        let external = rusqlite::Connection::open(state.join("patrol.db")).unwrap();
+        external.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let barrier = Arc::new(Barrier::new(20));
+        let start = Instant::now();
+        let (sender, receiver) = std::sync::mpsc::channel::<(u16, String, Option<String>)>();
+        let mut saw_admission_timeout = false;
+        let mut responses: Vec<(u16, String, Option<String>)> = Vec::new();
+        std::thread::scope(|scope| {
+            for _ in 0..20 {
+                let barrier = barrier.clone();
+                let pat = pat.clone();
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let response = get_board(addr, &pat);
+                    let retry_after = response.header("retry-after").map(str::to_string);
+                    let _ = sender.send((response.status, response.body_text(), retry_after));
+                });
+            }
+            drop(sender);
+            // Wait until at least one admission-timeout response arrives (default 5s wait), then
+            // release the external writer lock so the admitted jobs can finish promptly.
+            let deadline = Instant::now() + Duration::from_secs(9);
+            while !saw_admission_timeout {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match receiver.recv_timeout(remaining) {
+                    Ok(item) => {
+                        if item.2.as_deref() == Some("1") {
+                            saw_admission_timeout = true;
+                        }
+                        responses.push(item);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = external.execute_batch("ROLLBACK");
+            drop(external);
+            while let Ok(item) = receiver.recv_timeout(Duration::from_secs(9)) {
+                responses.push(item);
+            }
+        });
+        let elapsed = start.elapsed();
+
+        assert!(
+            saw_admission_timeout,
+            "no admission timeout 503+Retry-After arrived"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(4),
+            "default 5s timeout fired too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < DEFAULT_CONNECTION_TIMEOUT,
+            "responses must arrive before the connection deadline, elapsed {elapsed:?}"
+        );
+        assert_eq!(responses.len(), 20, "all requests must receive a response");
+        let mut retry_after_count = 0usize;
+        for (status, body, retry_after) in &responses {
+            assert!(
+                *status == 503 || *status == 200,
+                "unexpected status {status}: {body}"
+            );
+            if retry_after.as_deref() == Some("1") {
+                retry_after_count += 1;
+                assert!(body.contains("unavailable"), "{body}");
+                assert!(body.contains("admission queue timed out"), "{body}");
+            }
+        }
+        assert!(
+            retry_after_count >= 1,
+            "expected at least one admission timeout 503 with Retry-After: 1"
+        );
+
+        // Permits/jobs recover after the external lock is released.
+        let mut recovered = false;
+        for _ in 0..500 {
+            if let Ok(response) = std::panic::catch_unwind(|| get_board(addr, &pat)) {
+                if response.status == 200 {
+                    recovered = true;
+                    break;
+                }
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            recovered,
+            "server did not recover after queue timeout/writer unlock"
+        );
         server.shutdown().await;
     });
 }

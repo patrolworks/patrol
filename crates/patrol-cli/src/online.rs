@@ -13,6 +13,9 @@ use crate::{CliContext, CliError};
 
 /// Maximum response body accepted from the loopback daemon (1 MiB).
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Client request budget; must remain larger than the server admission timeout so an admission
+/// timeout 503 + Retry-After is actually readable by the CLI instead of a client-side timeout.
+pub const ONLINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Parsed strict loopback target: only `http://127.0.0.1:<port>` or `http://[::1]:<port>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +113,7 @@ fn build_agent() -> ureq::Agent {
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_global(Some(ONLINE_REQUEST_TIMEOUT))
         .timeout_connect(Some(Duration::from_secs(3)))
         .build();
     ureq::Agent::new_with_config(config)
@@ -209,6 +212,41 @@ fn zeroize_string(text: String) {
     let mut bytes = text.into_bytes();
     bytes.fill(0);
     let _ = bytes;
+}
+
+/// Escape control/C1, line-separator, bidi and zero-width/invisible characters as JSON
+/// `\uXXXX` escapes in online JSON outputs, preserving valid JSON while never printing raw
+/// dangerous characters (extends the R1.5.3 token-list escaping rule to all online outputs).
+fn sanitize_json_output(text: &str) -> String {
+    let unsafe_char = |ch: char| {
+        let code = ch as u32;
+        ch.is_control()
+            || matches!(
+                code,
+                0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF
+            )
+    };
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if unsafe_char(ch) {
+            let code = ch as u32;
+            if code <= 0xFFFF {
+                out.push_str(&format!("\\u{code:04x}"));
+            } else {
+                let mut buffer = [0u16; 2];
+                for unit in ch.encode_utf16(&mut buffer) {
+                    out.push_str(&format!("\\u{:04x}", *unit));
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn write_json_line(out: &mut dyn std::io::Write, body: &str) -> Result<(), CliError> {
+    write_line(out, &sanitize_json_output(body))
 }
 
 fn bearer_headers(target: &OnlineTarget, raw_token: &str) -> Vec<(&'static str, String)> {
@@ -440,7 +478,7 @@ pub fn add(
         None => Value::Object(serde_json::Map::new()),
     };
     let mut fields = serde_json::Map::new();
-    fields.insert("request_id".to_string(), Value::String(request_id));
+    fields.insert("request_id".to_string(), Value::String(request_id.clone()));
     fields.insert("repo".to_string(), Value::String(repo.to_string()));
     fields.insert("key".to_string(), Value::String(key.to_string()));
     fields.insert("title".to_string(), Value::String(title.to_string()));
@@ -470,8 +508,18 @@ pub fn add(
         true,
     );
     zeroize_string(raw_token);
-    let body = result?;
-    write_line(ctx.out, &body)?;
+    let body = match result {
+        Ok(body) => body,
+        Err(error) => {
+            let message = match error {
+                CliError::Failed(message) | CliError::Usage(message) => message,
+            };
+            return Err(CliError::Failed(format!(
+                "{message} (request_id={request_id})"
+            )));
+        }
+    };
+    write_json_line(ctx.out, &body)?;
     flush_out(ctx.out)
 }
 
@@ -490,7 +538,7 @@ pub fn show(
     let result = send_bearer(&agent, "GET", target, &path, &raw_token, None, false);
     zeroize_string(raw_token);
     let body = result?;
-    write_line(ctx.out, &body)?;
+    write_json_line(ctx.out, &body)?;
     flush_out(ctx.out)
 }
 
@@ -513,7 +561,7 @@ pub fn board(
     let result = send_bearer(&agent, "GET", target, &path, &raw_token, None, false);
     zeroize_string(raw_token);
     let body = result?;
-    write_line(ctx.out, &body)?;
+    write_json_line(ctx.out, &body)?;
     flush_out(ctx.out)
 }
 
