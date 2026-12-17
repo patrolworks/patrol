@@ -17,8 +17,26 @@ pub const ADMIN_KEY_BYTES: usize = 32;
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
 const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64")
+))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64"
+    ))
+))]
+compile_error!("unsupported Linux architecture for O_NOFOLLOW");
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("unsupported target OS for admin.key");
 
 pub(crate) fn admin_key_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ADMIN_KEY_FILENAME)
@@ -131,7 +149,9 @@ impl AdminKey {
             bytes.zeroize();
         }
         result?;
-        Ok(Self { bytes })
+        let key = Self { bytes };
+        bytes.zeroize();
+        Ok(key)
     }
 
     fn validate_published(path: &Path, dir_uid: u32) -> Result<(), AuthError> {
@@ -193,7 +213,9 @@ impl AdminKey {
                 "admin key length invalid".to_string(),
             ));
         }
-        Ok(Self { bytes })
+        let key = Self { bytes };
+        bytes.zeroize();
+        Ok(key)
     }
 }
 

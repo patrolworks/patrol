@@ -5,20 +5,41 @@ use subtle::ConstantTimeEq;
 
 use crate::error::AuthError;
 
+/// A canonical loopback Host authority that has passed [`ValidatedHost::parse`]. Fields are
+/// private so services requiring a Host for CSRF binding cannot receive an arbitrary string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedHost(String);
+
+impl ValidatedHost {
+    /// Parse exactly `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`.
+    pub fn parse(value: &str, port: u16) -> Result<Self, AuthError> {
+        let candidate_ipv4 = format!("127.0.0.1:{port}");
+        let candidate_localhost = format!("localhost:{port}");
+        let candidate_ipv6 = format!("[::1]:{port}");
+        if value == candidate_ipv4 || value == candidate_localhost || value == candidate_ipv6 {
+            Ok(Self(value.to_string()))
+        } else {
+            Err(AuthError::Forbidden)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ValidatedHost {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Validate the Host header values: exactly one canonical loopback authority at the daemon port.
 pub fn validate_host(values: &[&str], port: u16) -> Result<String, AuthError> {
     if values.len() != 1 {
         return Err(AuthError::Forbidden);
     }
-    let value = values[0];
-    let candidate_ipv4 = format!("127.0.0.1:{port}");
-    let candidate_localhost = format!("localhost:{port}");
-    let candidate_ipv6 = format!("[::1]:{port}");
-    if value == candidate_ipv4 || value == candidate_localhost || value == candidate_ipv6 {
-        Ok(value.to_string())
-    } else {
-        Err(AuthError::Forbidden)
-    }
+    ValidatedHost::parse(values[0], port).map(|host| host.as_str().to_string())
 }
 
 fn expected_origin(host: &str) -> String {
@@ -116,10 +137,10 @@ pub fn validate_sse_headers(
 
 /// Derive the per-session CSRF token: lowercase hex of
 /// SHA-256("patrol-csrf-v1\0" || host || "\0" || raw_session_token), 32 bytes.
-pub fn csrf_token(host: &str, raw_session_token: &str) -> String {
+pub fn csrf_token(host: &ValidatedHost, raw_session_token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"patrol-csrf-v1\0");
-    hasher.update(host.as_bytes());
+    hasher.update(host.as_str().as_bytes());
     hasher.update(b"\0");
     hasher.update(raw_session_token.as_bytes());
     hex::encode(hasher.finalize())
@@ -127,7 +148,7 @@ pub fn csrf_token(host: &str, raw_session_token: &str) -> String {
 
 /// Constant-time CSRF verification; exactly one non-empty header value is required.
 pub fn verify_csrf(
-    host: &str,
+    host: &ValidatedHost,
     raw_session_token: &str,
     presented_values: &[&str],
 ) -> Result<(), AuthError> {

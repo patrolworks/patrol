@@ -12,25 +12,24 @@ use zeroize::Zeroizing;
 
 use crate::admin_key::AdminKey;
 use crate::error::AuthError;
-use crate::headers::verify_csrf;
+use crate::headers::{verify_csrf, ValidatedHost};
 use crate::password::{validate_password, Argon2Config, PasswordHasher};
 use crate::policy::{
     authorize, authorize_parts, Action, ActorKind, AdminProof, CredentialKind, Principal,
 };
 use crate::secret::SecretString;
-use crate::throttle::{Throttle, ThrottleScope};
+use crate::throttle::{Throttle, ThrottleScope, GLOBAL_WINDOW_MS};
 use crate::token::{
     generate_pat_token, generate_session_token, hash_token, is_valid_pat, new_opaque_id,
-    random_hex_bytes, session_cookie_header, session_idle_expired, MAX_SESSIONS_PER_USER,
-    PAT_DEFAULT_TTL_MS, SESSION_TTL_MS,
+    session_cookie_header, session_idle_expired, MAX_SESSIONS_PER_USER, PAT_DEFAULT_TTL_MS,
+    PAT_MAX_TTL_MS, SESSION_TTL_MS,
 };
 
 /// Request security context for web/CLI operations. Web mutations require canonical `host` and the
 /// CSRF header values bound to that host + raw session token.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestContext<'a> {
-    pub origin: Origin,
-    pub host: Option<&'a str>,
+    pub host: Option<&'a ValidatedHost>,
     pub csrf_values: &'a [&'a str],
 }
 
@@ -75,7 +74,7 @@ impl WebLogin {
         &self.cookie_header
     }
 
-    pub fn csrf_token(&self, host: &str) -> String {
+    pub fn csrf_token(&self, host: &ValidatedHost) -> String {
         crate::headers::csrf_token(host, self.raw_token.expose())
     }
 }
@@ -170,6 +169,7 @@ pub struct AuthService {
     throttle: Throttle,
     admin_key: AdminKey,
     dummy_phc: String,
+    admin_cli_audit_window: std::sync::Mutex<Option<i64>>,
 }
 
 impl AuthService {
@@ -187,6 +187,7 @@ impl AuthService {
             throttle: Throttle::new(),
             admin_key,
             dummy_phc,
+            admin_cli_audit_window: std::sync::Mutex::new(None),
         })
     }
 
@@ -203,17 +204,55 @@ impl AuthService {
         Ok(audit)
     }
 
-    fn principal_actor(principal: &Principal, origin: Origin, repo: &str) -> ActorContext {
+    fn principal_origin(principal: &Principal) -> Origin {
+        match principal.credential_kind() {
+            CredentialKind::WebSession => Origin::Web,
+            CredentialKind::CliToken | CredentialKind::AdminCli => Origin::Cli,
+            CredentialKind::System => Origin::System,
+        }
+    }
+
+    fn principal_actor(principal: &Principal, repo: &str) -> ActorContext {
         let kind = match principal.actor_kind() {
             ActorKind::Human => StoreActorKind::Human,
             ActorKind::System => StoreActorKind::System,
         };
+        let origin = Self::principal_origin(principal);
         let mut actor = ActorContext::new(principal.actor_id().to_string(), kind, origin);
         actor.session_or_token_id = principal.credential_id().map(str::to_string);
         if !repo.is_empty() {
             actor.repo = Some(repo.to_string());
         }
         actor
+    }
+
+    fn note_admin_cli_failure_audit(
+        &self,
+        store: &Store,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        let mut window = self
+            .admin_cli_audit_window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(start) = *window {
+            if now < start.saturating_add(GLOBAL_WINDOW_MS) {
+                return Ok(());
+            }
+        }
+        *window = Some(now);
+        drop(window);
+        let actor = ActorContext::new("anonymous", StoreActorKind::System, Origin::Cli);
+        let audit = Self::audit_record(
+            "auth.admin_cli",
+            "login",
+            None,
+            "denied",
+            Some(reason.to_string()),
+        )?;
+        store.record_denial(actor, now, &audit)?;
+        Ok(())
     }
 
     fn record_operation_denial(
@@ -224,7 +263,7 @@ impl AuthService {
         now: i64,
         reason: &str,
     ) -> Result<(), AuthError> {
-        let actor = Self::principal_actor(principal, request.context.origin, request.repo);
+        let actor = Self::principal_actor(principal, request.repo);
         let audit = Self::audit_record(
             request.audit_action,
             request.target_type,
@@ -303,7 +342,7 @@ impl AuthService {
         F: FnOnce(&mut WriteTxn<'_>, &AuditRecord) -> Result<T, StoreError> + Send + 'static,
     {
         self.check_operation_preconditions(store, principal, request, now)?;
-        let actor = Self::principal_actor(principal, request.context.origin, request.repo);
+        let actor = Self::principal_actor(principal, request.repo);
         let success_audit = {
             let mut audit = AuditRecord::new(
                 new_opaque_id("aud")?,
@@ -486,10 +525,19 @@ impl AuthService {
         now: i64,
     ) -> Result<Principal, AuthError> {
         if !self.admin_key.verify_candidate(admin_key_candidate) {
+            self.note_admin_cli_failure_audit(store, "invalid_admin_key", now)?;
             return Err(AuthError::Forbidden);
         }
-        let (token, user) = self.lookup_active_pat(store, raw_pat, now)?;
+        let (token, user) = match self.lookup_active_pat(store, raw_pat, now) {
+            Ok(found) => found,
+            Err(AuthError::InvalidCredentials) => {
+                self.note_admin_cli_failure_audit(store, "invalid_admin_pat", now)?;
+                return Err(AuthError::Forbidden);
+            }
+            Err(error) => return Err(error),
+        };
         if user.role != UserRole::Admin {
+            self.note_admin_cli_failure_audit(store, "invalid_admin_pat", now)?;
             return Err(AuthError::Forbidden);
         }
         self.maybe_touch_token(store, &token, &user.id, Origin::Cli, now)?;
@@ -505,8 +553,10 @@ impl AuthService {
         ))
     }
 
-    /// Phase 1 of login: throttle check (before Argon2), generic dummy verify, password verify and
-    /// conditional new PHC computation. No credential is created and no writer transaction runs.
+    /// Phase 1 of login: throttle reservation (before Argon2), generic dummy verify, password
+    /// verify and conditional new PHC computation. No credential is created and no writer
+    /// transaction runs. The reservation is confirmed on invalid credentials and released on
+    /// success or when dropped (internal error/panic).
     pub fn verify_login(
         &self,
         store: &Store,
@@ -516,22 +566,20 @@ impl AuthService {
         now: i64,
     ) -> Result<VerifiedLogin, AuthError> {
         let account_key = username.to_ascii_lowercase();
-        if let Err(block) = self.throttle.check(&account_key, now) {
-            if self
-                .throttle
-                .note_throttle_audit(&account_key, now, block.scope)
-            {
-                let reason = match block.scope {
-                    ThrottleScope::Account => "throttled_account",
-                    ThrottleScope::Global => "throttled_global",
-                    ThrottleScope::Capacity => "throttled_capacity",
-                };
-                self.record_login_denial(store, origin, reason, now)?;
+        let permit = match self.throttle.reserve(&account_key, now) {
+            Ok(permit) => permit,
+            Err(block) => {
+                if self
+                    .throttle
+                    .note_throttle_audit(&account_key, now, block.scope)
+                {
+                    self.record_login_denial(store, origin, throttle_reason(block.scope), now)?;
+                }
+                return Err(AuthError::Throttled {
+                    retry_after_ms: block.retry_after_ms,
+                });
             }
-            return Err(AuthError::Throttled {
-                retry_after_ms: block.retry_after_ms,
-            });
-        }
+        };
         let user_opt = store
             .read_view()
             .map_err(AuthError::Store)?
@@ -553,11 +601,7 @@ impl AuthService {
             }
         };
         if !verified || active_user.is_none() {
-            if let Err(block) = self.throttle.record_failure(&account_key, now) {
-                return Err(AuthError::Throttled {
-                    retry_after_ms: block.retry_after_ms,
-                });
-            }
+            permit.confirm_failure();
             self.record_login_denial(store, origin, "invalid_credentials", now)?;
             return Err(AuthError::InvalidCredentials);
         }
@@ -569,6 +613,7 @@ impl AuthService {
         } else {
             None
         };
+        permit.release();
         Ok(VerifiedLogin {
             origin,
             account_key,
@@ -579,8 +624,162 @@ impl AuthService {
         })
     }
 
+    /// Emit one session/token in a writer transaction that requires an active user whose current
+    /// PHC is exactly `expected_phc`; optionally rehashes conditionally in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_login_credential(
+        &self,
+        store: &Store,
+        origin: Origin,
+        user_id: &str,
+        expected_phc: &str,
+        rehash_phc: Option<&str>,
+        target: LoginTarget,
+        previous_session_hash: Option<&str>,
+        credential_id: &str,
+        token_hash: &str,
+        expiry: i64,
+        now: i64,
+    ) -> Result<LoginIssuedInternal, StoreError> {
+        let user_id = user_id.to_string();
+        let expected_phc = expected_phc.to_string();
+        let rehash_phc = rehash_phc.map(str::to_string);
+        let credential_id_closure = credential_id.to_string();
+        let token_hash = token_hash.to_string();
+        let previous_hash = previous_session_hash.map(str::to_string);
+        let mut actor = ActorContext::new(user_id.clone(), StoreActorKind::Human, origin);
+        actor.session_or_token_id = Some(credential_id_closure.clone());
+        store.write(actor, now, move |txn| {
+            let Some(current_user) = txn.user_by_id(&user_id)? else {
+                return Err(StoreError::Conflict("login_phc_mismatch".to_string()));
+            };
+            if current_user.disabled_at.is_some()
+                || current_user.password_hash() != expected_phc.as_str()
+            {
+                return Err(StoreError::Conflict("login_phc_mismatch".to_string()));
+            }
+            if let Some(new_phc) = rehash_phc {
+                let audit = audit_record_inner(
+                    "auth.login.rehash",
+                    "user",
+                    Some(user_id.clone()),
+                    "ok",
+                    None,
+                )?;
+                match txn.rehash_password_hash(&audit, &user_id, &expected_phc, &new_phc) {
+                    Ok(_) => {}
+                    Err(StoreError::Conflict(_)) | Err(StoreError::Denied(_)) => {
+                        return Err(StoreError::Conflict("login_phc_mismatch".to_string()));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            match target {
+                LoginTarget::Web { .. } => {
+                    if let Some(previous_hash) = previous_hash.as_deref() {
+                        if let Some(previous) = txn.session_by_hash(previous_hash)? {
+                            if previous.user_id == user_id && previous.revoked_at.is_none() {
+                                let rotate_audit = audit_record_inner(
+                                    "session.rotate.revoke",
+                                    "session",
+                                    Some(previous.id.clone()),
+                                    "ok",
+                                    None,
+                                )?;
+                                txn.revoke_session(&rotate_audit, &previous.id)?;
+                            }
+                        }
+                    }
+                    let sessions = txn.sessions_for_user(&user_id)?;
+                    let non_revoked: Vec<Session> = sessions
+                        .into_iter()
+                        .filter(|session| session.revoked_at.is_none())
+                        .collect();
+                    let excess = non_revoked
+                        .len()
+                        .saturating_sub(MAX_SESSIONS_PER_USER.saturating_sub(1));
+                    for old_session in non_revoked.iter().take(excess) {
+                        let revoke_audit = audit_record_inner(
+                            "session.revoke",
+                            "session",
+                            Some(old_session.id.clone()),
+                            "ok",
+                            None,
+                        )?;
+                        txn.revoke_session(&revoke_audit, &old_session.id)?;
+                    }
+                    let audit = audit_record_inner(
+                        "auth.login.web",
+                        "session",
+                        Some(credential_id_closure.clone()),
+                        "ok",
+                        None,
+                    )?;
+                    let session = txn.create_session(
+                        &audit,
+                        NewSession {
+                            id: credential_id_closure,
+                            session_hash: token_hash,
+                            user_id,
+                            expires_at: expiry,
+                        },
+                    )?;
+                    Ok(LoginIssuedInternal::Web(session))
+                }
+                LoginTarget::Cli => {
+                    let audit = audit_record_inner(
+                        "auth.login.cli",
+                        "token",
+                        Some(credential_id_closure.clone()),
+                        "ok",
+                        None,
+                    )?;
+                    let token = txn.create_token(
+                        &audit,
+                        NewToken {
+                            id: credential_id_closure,
+                            token_hash,
+                            user_id,
+                            label: "cli-login".to_string(),
+                            expires_at: Some(expiry),
+                        },
+                    )?;
+                    Ok(LoginIssuedInternal::Cli(token))
+                }
+            }
+        })
+    }
+
+    fn build_login_issued(
+        &self,
+        account_key: &str,
+        issued: LoginIssuedInternal,
+        raw_token: SecretString,
+        port_opt: Option<u16>,
+    ) -> Result<LoginIssued, AuthError> {
+        match issued {
+            LoginIssuedInternal::Web(session) => {
+                self.throttle.record_success(account_key);
+                let port = port_opt.ok_or(AuthError::Crypto)?;
+                let cookie_header = session_cookie_header(port, raw_token.expose(), false)?;
+                Ok(LoginIssued::Web(WebLogin {
+                    session,
+                    raw_token,
+                    cookie_header,
+                }))
+            }
+            LoginIssuedInternal::Cli(token) => {
+                self.throttle.record_success(account_key);
+                Ok(LoginIssued::Cli(PatIssuance { token, raw_token }))
+            }
+        }
+    }
+
     /// Phase 2 of login: opens the writer transaction, requires active user + exact verified PHC,
     /// optionally rehashes, rotates/limits sessions or issues PAT, all in that same transaction.
+    /// On divergence it rereads the user and verifies the password once more; if that second
+    /// verification passes (for example a concurrent conditional rehash changed only the PHC), it
+    /// attempts emission exactly once against the reread PHC. A second divergence is generic.
     fn complete_login_internal(
         &self,
         store: &Store,
@@ -589,6 +788,28 @@ impl AuthService {
         previous_session_hash: Option<String>,
         now: i64,
     ) -> Result<LoginIssued, AuthError> {
+        self.complete_login_internal_with_hook(
+            store,
+            verified,
+            target,
+            previous_session_hash,
+            now,
+            |_, _| Ok(()),
+        )
+    }
+
+    fn complete_login_internal_with_hook<F>(
+        &self,
+        store: &Store,
+        verified: VerifiedLogin,
+        target: LoginTarget,
+        previous_session_hash: Option<String>,
+        now: i64,
+        after_reread_verify: F,
+    ) -> Result<LoginIssued, AuthError>
+    where
+        F: FnOnce(&Store, &str) -> Result<(), AuthError>,
+    {
         let VerifiedLogin {
             origin,
             account_key,
@@ -617,146 +838,80 @@ impl AuthService {
                 (id, raw, hash, expiry, None)
             }
         };
-        let mut actor = ActorContext::new(user_id.clone(), StoreActorKind::Human, origin);
-        actor.session_or_token_id = Some(credential_id.clone());
-        let user_id_closure = user_id.clone();
-        let credential_id_closure = credential_id.clone();
-        let verified_phc_closure = verified_phc.clone();
-        let write_result = store.write(actor, now, move |txn| {
-            let Some(current_user) = txn.user_by_id(&user_id_closure)? else {
-                return Err(StoreError::Conflict("login_phc_mismatch".to_string()));
-            };
-            if current_user.disabled_at.is_some()
-                || current_user.password_hash() != verified_phc_closure.as_str()
-            {
-                return Err(StoreError::Conflict("login_phc_mismatch".to_string()));
+        let mut raw_token = Some(raw_token);
+        match self.emit_login_credential(
+            store,
+            origin,
+            &user_id,
+            &verified_phc,
+            new_phc.as_deref(),
+            target,
+            previous_session_hash.as_deref(),
+            &credential_id,
+            &token_hash,
+            expiry,
+            now,
+        ) {
+            Ok(issued) => {
+                let raw = raw_token.take().ok_or(AuthError::Crypto)?;
+                return self.build_login_issued(&account_key, issued, raw, port_opt);
             }
-            if let Some(new_phc) = new_phc {
-                let audit = audit_record_inner(
-                    "auth.login.rehash",
-                    "user",
-                    Some(user_id_closure.clone()),
-                    "ok",
-                    None,
-                )?;
-                match txn.rehash_password_hash(
-                    &audit,
-                    &user_id_closure,
-                    &verified_phc_closure,
-                    &new_phc,
-                ) {
-                    Ok(_) => {}
-                    Err(StoreError::Conflict(_)) | Err(StoreError::Denied(_)) => {
-                        return Err(StoreError::Conflict("login_phc_mismatch".to_string()));
-                    }
-                    Err(error) => return Err(error),
+            Err(StoreError::Conflict(message)) if message == "login_phc_mismatch" => {}
+            Err(StoreError::Denied(_)) => {
+                self.record_login_denial(store, origin, "login_conflict", now)?;
+                return Err(AuthError::InvalidCredentials);
+            }
+            Err(error) => return Err(AuthError::Store(error)),
+        }
+        // Divergence: reread the user and verify the supplied password exactly once against the
+        // current PHC. Divergence never counts as a throttle failure.
+        let current = store
+            .read_view()
+            .map_err(AuthError::Store)?
+            .user_by_id(&user_id)
+            .map_err(AuthError::Store)?;
+        let reread_phc = match current {
+            Some(current_user) if current_user.disabled_at.is_none() => {
+                let phc = current_user.password_hash().to_string();
+                if self.hasher.verify(password.as_str(), &phc)? {
+                    Some(phc)
+                } else {
+                    None
                 }
             }
-            if let Some(port) = port_opt {
-                if let Some(previous_hash) = previous_session_hash {
-                    if let Some(previous) = txn.session_by_hash(&previous_hash)? {
-                        if previous.user_id == user_id_closure && previous.revoked_at.is_none() {
-                            let rotate_audit = audit_record_inner(
-                                "session.rotate.revoke",
-                                "session",
-                                Some(previous.id.clone()),
-                                "ok",
-                                None,
-                            )?;
-                            txn.revoke_session(&rotate_audit, &previous.id)?;
-                        }
-                    }
-                }
-                let sessions = txn.sessions_for_user(&user_id_closure)?;
-                let non_revoked: Vec<Session> = sessions
-                    .into_iter()
-                    .filter(|session| session.revoked_at.is_none())
-                    .collect();
-                let excess = non_revoked
-                    .len()
-                    .saturating_sub(MAX_SESSIONS_PER_USER.saturating_sub(1));
-                for old_session in non_revoked.iter().take(excess) {
-                    let revoke_audit = audit_record_inner(
-                        "session.revoke",
-                        "session",
-                        Some(old_session.id.clone()),
-                        "ok",
-                        None,
-                    )?;
-                    txn.revoke_session(&revoke_audit, &old_session.id)?;
-                }
-                let _ = port;
-                let audit = audit_record_inner(
-                    "auth.login.web",
-                    "session",
-                    Some(credential_id_closure.clone()),
-                    "ok",
-                    None,
-                )?;
-                let session = txn.create_session(
-                    &audit,
-                    NewSession {
-                        id: credential_id_closure,
-                        session_hash: token_hash,
-                        user_id: user_id_closure,
-                        expires_at: expiry,
-                    },
-                )?;
-                Ok(LoginIssuedInternal::Web(session))
-            } else {
-                let audit = audit_record_inner(
-                    "auth.login.cli",
-                    "token",
-                    Some(credential_id_closure.clone()),
-                    "ok",
-                    None,
-                )?;
-                let token = txn.create_token(
-                    &audit,
-                    NewToken {
-                        id: credential_id_closure,
-                        token_hash,
-                        user_id: user_id_closure,
-                        label: "cli-login".to_string(),
-                        expires_at: Some(expiry),
-                    },
-                )?;
-                Ok(LoginIssuedInternal::Cli(token))
+            _ => {
+                let _ = self.hasher.verify(password.as_str(), &self.dummy_phc)?;
+                None
             }
-        });
-        match write_result {
-            Ok(LoginIssuedInternal::Web(session)) => {
-                self.throttle.record_success(&account_key);
-                let port = port_opt.ok_or(AuthError::Crypto)?;
-                let cookie_header = session_cookie_header(port, raw_token.expose(), false)?;
-                Ok(LoginIssued::Web(WebLogin {
-                    session,
-                    raw_token,
-                    cookie_header,
-                }))
-            }
-            Ok(LoginIssuedInternal::Cli(token)) => {
-                self.throttle.record_success(&account_key);
-                Ok(LoginIssued::Cli(PatIssuance { token, raw_token }))
+        };
+        let Some(reread_phc) = reread_phc else {
+            self.record_login_denial(store, origin, "login_conflict", now)?;
+            return Err(AuthError::InvalidCredentials);
+        };
+        after_reread_verify(store, &reread_phc)?;
+        let retry_new_phc = if self.hasher.needs_rehash(&reread_phc) {
+            Some(self.hasher.hash(password.as_str())?)
+        } else {
+            None
+        };
+        match self.emit_login_credential(
+            store,
+            origin,
+            &user_id,
+            &reread_phc,
+            retry_new_phc.as_deref(),
+            target,
+            previous_session_hash.as_deref(),
+            &credential_id,
+            &token_hash,
+            expiry,
+            now,
+        ) {
+            Ok(issued) => {
+                let raw = raw_token.take().ok_or(AuthError::Crypto)?;
+                self.build_login_issued(&account_key, issued, raw, port_opt)
             }
             Err(StoreError::Conflict(message)) if message == "login_phc_mismatch" => {
-                // Divergence: reread user and verify the password once more. Always generic; never
-                // counts as a throttle failure and never emits a credential/success audit.
-                let current = store
-                    .read_view()
-                    .map_err(AuthError::Store)?
-                    .user_by_id(&user_id)
-                    .map_err(AuthError::Store)?;
-                match current {
-                    Some(current_user) if current_user.disabled_at.is_none() => {
-                        let _ = self
-                            .hasher
-                            .verify(password.as_str(), current_user.password_hash())?;
-                    }
-                    _ => {
-                        let _ = self.hasher.verify(password.as_str(), &self.dummy_phc)?;
-                    }
-                }
                 self.record_login_denial(store, origin, "login_conflict", now)?;
                 Err(AuthError::InvalidCredentials)
             }
@@ -908,6 +1063,8 @@ impl AuthService {
 
     /// Verify the current password and new-password policy outside the writer. No hash is written
     /// yet; the returned opaque value must be completed by [`AuthService::complete_password_change`].
+    /// Current-password verification uses the same throttle in a separate key namespace from
+    /// login (so a stolen session cannot lock the owner's login) and audits failures aggregated.
     pub fn verify_password_change(
         &self,
         store: &Store,
@@ -917,7 +1074,6 @@ impl AuthService {
         context: RequestContext<'_>,
         now: i64,
     ) -> Result<VerifiedPasswordChange, AuthError> {
-        validate_password(new_password)?;
         let user_id = principal.actor_id().to_string();
         let request_target = user_id.clone();
         let request = OperationRequest {
@@ -931,6 +1087,28 @@ impl AuthService {
             reason: None,
         };
         self.check_operation_preconditions(store, principal, &request, now)?;
+        validate_password(new_password)?;
+        let throttle_key = own_password_throttle_key(&user_id);
+        let permit = match self.throttle.reserve(&throttle_key, now) {
+            Ok(permit) => permit,
+            Err(block) => {
+                if self
+                    .throttle
+                    .note_throttle_audit(&throttle_key, now, block.scope)
+                {
+                    self.record_operation_denial(
+                        store,
+                        principal,
+                        &request,
+                        now,
+                        throttle_reason(block.scope),
+                    )?;
+                }
+                return Err(AuthError::Throttled {
+                    retry_after_ms: block.retry_after_ms,
+                });
+            }
+        };
         let current_user = store
             .read_view()
             .map_err(AuthError::Store)?
@@ -939,31 +1117,24 @@ impl AuthService {
         let verified_phc = match current_user {
             Some(user) if user.disabled_at.is_none() => {
                 let phc = user.password_hash().to_string();
-                if !self.hasher.verify(current_password, &phc)? {
-                    self.record_operation_denial(
-                        store,
-                        principal,
-                        &request,
-                        now,
-                        "invalid_credentials",
-                    )?;
-                    return Err(AuthError::InvalidCredentials);
+                if self.hasher.verify(current_password, &phc)? {
+                    Some(phc)
+                } else {
+                    None
                 }
-                phc
             }
             _ => {
                 let _ = self.hasher.verify(current_password, &self.dummy_phc)?;
-                self.record_operation_denial(
-                    store,
-                    principal,
-                    &request,
-                    now,
-                    "invalid_credentials",
-                )?;
-                return Err(AuthError::InvalidCredentials);
+                None
             }
         };
+        let Some(verified_phc) = verified_phc else {
+            permit.confirm_failure();
+            self.record_operation_denial(store, principal, &request, now, "invalid_credentials")?;
+            return Err(AuthError::InvalidCredentials);
+        };
         let new_phc = self.hasher.hash(new_password)?;
+        permit.release();
         Ok(VerifiedPasswordChange {
             user_id,
             verified_phc,
@@ -971,7 +1142,8 @@ impl AuthService {
         })
     }
 
-    /// Complete an own-password change in one authorized transaction: requires active user and
+    /// Complete an own-password change in one authorized transaction: only the verified owner
+    /// (`verified.user_id == principal.actor_id()`) may complete it; requires active user and
     /// current PHC strictly equal to the verified PHC, then sets the new hash and revokes all
     /// sessions/tokens atomically.
     pub fn complete_password_change(
@@ -987,6 +1159,8 @@ impl AuthService {
             verified_phc,
             new_phc,
         } = verified;
+        let actor_id = principal.actor_id().to_string();
+        let actor_for_effect = actor_id.clone();
         let request_target = user_id.clone();
         let request = OperationRequest {
             action: Action::ChangeOwnPassword,
@@ -999,6 +1173,9 @@ impl AuthService {
             reason: None,
         };
         let result = self.execute_operation(store, principal, &request, now, move |txn, audit| {
+            if user_id != actor_for_effect {
+                return Err(StoreError::Denied("forbidden".to_string()));
+            }
             let Some(current_user) = txn.user_by_id(&user_id)? else {
                 return Err(StoreError::Conflict("password hash mismatch".to_string()));
             };
@@ -1009,7 +1186,11 @@ impl AuthService {
             Ok(())
         });
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.throttle
+                    .record_success(&own_password_throttle_key(&actor_id));
+                Ok(())
+            }
             Err(AuthError::Store(StoreError::Conflict(message)))
                 if message == "password hash mismatch" =>
             {
@@ -1143,6 +1324,9 @@ impl AuthService {
     ) -> Result<PatIssuance, AuthError> {
         let user_id = new_pat.user_id.to_string();
         let label = new_pat.label.to_string();
+        let max_expiry = now
+            .checked_add(PAT_MAX_TTL_MS)
+            .ok_or_else(|| AuthError::Validation("timestamp overflow".to_string()))?;
         let expiry = match new_pat.expires_at {
             Some(expires_at) => {
                 if expires_at <= now {
@@ -1150,11 +1334,14 @@ impl AuthService {
                         "expires_at must be in the future".to_string(),
                     ));
                 }
+                if expires_at > max_expiry {
+                    return Err(AuthError::Validation(
+                        "expires_at exceeds maximum PAT lifetime".to_string(),
+                    ));
+                }
                 expires_at
             }
-            None => now
-                .checked_add(PAT_DEFAULT_TTL_MS)
-                .ok_or_else(|| AuthError::Validation("timestamp overflow".to_string()))?,
+            None => max_expiry,
         };
         let raw_token = generate_pat_token()?;
         let token_hash = hash_token(raw_token.expose());
@@ -1266,6 +1453,7 @@ impl AuthService {
     }
 }
 
+#[derive(Clone, Copy)]
 enum LoginTarget {
     Web { port: u16 },
     Cli,
@@ -1279,6 +1467,18 @@ enum LoginIssuedInternal {
 enum LoginIssued {
     Web(WebLogin),
     Cli(PatIssuance),
+}
+
+fn throttle_reason(scope: ThrottleScope) -> &'static str {
+    match scope {
+        ThrottleScope::Account => "throttled_account",
+        ThrottleScope::Global => "throttled_global",
+        ThrottleScope::Capacity => "throttled_capacity",
+    }
+}
+
+fn own_password_throttle_key(user_id: &str) -> String {
+    format!("own-password:{user_id}")
 }
 
 fn audit_record_inner(
@@ -1399,8 +1599,245 @@ fn revalidate_in_txn(
     }
 }
 
-// Keep `random_hex_bytes` reachable for future auth helpers without widening the public API.
-#[allow(dead_code)]
-fn _random_hex_marker() -> Result<String, AuthError> {
-    random_hex_bytes(1)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patrol_store::{NewFirstAdmin, NewUser, StoreConfig};
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestEnv {
+        root: PathBuf,
+        now: i64,
+        store: Store,
+        service: AuthService,
+        hasher: PasswordHasher,
+    }
+
+    impl TestEnv {
+        fn new() -> Self {
+            let now = 1_700_000_000_000_i64;
+            let root = std::env::temp_dir().join(format!(
+                "patrol-auth-service-test-{}-{}",
+                std::process::id(),
+                DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            DirBuilder::new().mode(0o700).create(&root).expect("root");
+            let state = root.join("state");
+            DirBuilder::new().mode(0o700).create(&state).expect("state");
+            let store = Store::open(StoreConfig::new(&state), now).expect("store");
+            let admin_key = AdminKey::generate_in_state_dir(&state).expect("admin key");
+            let config = Argon2Config::new(8, 1, 1).expect("config");
+            let hasher = PasswordHasher::new(config);
+            let service = AuthService::with_config(admin_key, config).expect("service");
+            let first_phc = hasher.hash("admin-password-123").expect("admin phc");
+            let first_audit = AuditRecord::new(
+                "aud-service-first-admin",
+                "bootstrap.first_admin",
+                "user",
+                "ok",
+            );
+            let system = ActorContext::new("system", StoreActorKind::System, Origin::System);
+            store
+                .write(system, now, move |txn| {
+                    txn.create_first_admin(
+                        &first_audit,
+                        NewFirstAdmin {
+                            id: "u-admin".to_string(),
+                            username: "admin".to_string(),
+                            password_hash: first_phc,
+                        },
+                    )
+                })
+                .expect("first admin");
+            Self {
+                root,
+                now,
+                store,
+                service,
+                hasher,
+            }
+        }
+
+        fn create_user(
+            &self,
+            id: &str,
+            username: &str,
+            phc: &str,
+            role: UserRole,
+            disabled_at: Option<i64>,
+        ) {
+            let audit = AuditRecord::new(
+                format!("aud-service-user-{id}"),
+                "user.create",
+                "user",
+                "ok",
+            );
+            let admin_actor = ActorContext::new("u-admin", StoreActorKind::Human, Origin::Cli);
+            let id = id.to_string();
+            let username = username.to_string();
+            let phc = phc.to_string();
+            self.store
+                .write(admin_actor, self.now, move |txn| {
+                    txn.create_user(
+                        &audit,
+                        NewUser {
+                            id,
+                            username,
+                            password_hash: phc,
+                            role,
+                            disabled_at,
+                        },
+                    )
+                })
+                .expect("user");
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn login_second_divergence_is_generic_without_credential_or_success_audit() {
+        let env = TestEnv::new();
+        let phc_a = env.hasher.hash("second-diverge-password").expect("phc a");
+        let phc_b = env.hasher.hash("second-diverge-password").expect("phc b");
+        let phc_c = env.hasher.hash("second-diverge-password").expect("phc c");
+        env.create_user("u-diverge", "diverge", &phc_a, UserRole::Operator, None);
+        let verified = env
+            .service
+            .verify_login(
+                &env.store,
+                "diverge",
+                "second-diverge-password",
+                Origin::Web,
+                env.now,
+            )
+            .expect("verify");
+        // Change the PHC once before completion to force the reread-verify path.
+        let rehash_audit = AuditRecord::new("aud-service-rehash-1", "user.rehash", "user", "ok");
+        let admin_actor = ActorContext::new("u-admin", StoreActorKind::Human, Origin::Cli);
+        let expected = phc_a.clone();
+        let replacement = phc_b.clone();
+        env.store
+            .write(admin_actor, env.now + 1, move |txn| {
+                txn.rehash_password_hash(&rehash_audit, "u-diverge", &expected, &replacement)
+            })
+            .expect("first rehash");
+        // The hook fires after the reread password verification passes and before the retry
+        // emission, changing the PHC again to force a second divergence.
+        let hook = |store_ref: &Store, current_phc: &str| -> Result<(), AuthError> {
+            assert_eq!(current_phc, phc_b);
+            let audit = AuditRecord::new("aud-service-rehash-2", "user.rehash", "user", "ok");
+            let actor = ActorContext::new("u-admin", StoreActorKind::Human, Origin::Cli);
+            let expected = current_phc.to_string();
+            let replacement = phc_c.clone();
+            store_ref
+                .write(actor, env.now + 2, move |txn| {
+                    txn.rehash_password_hash(&audit, "u-diverge", &expected, &replacement)
+                })
+                .map_err(AuthError::Store)?;
+            Ok(())
+        };
+        let result = env.service.complete_login_internal_with_hook(
+            &env.store,
+            verified,
+            LoginTarget::Web { port: 8080 },
+            None,
+            env.now + 3,
+            hook,
+        );
+        assert!(matches!(result, Err(AuthError::InvalidCredentials)));
+        let view = env.store.read_view().expect("view");
+        assert!(view
+            .sessions_for_user("u-diverge")
+            .expect("sessions")
+            .is_empty());
+        assert_eq!(
+            view.user_by_id("u-diverge")
+                .expect("user")
+                .expect("present")
+                .password_hash(),
+            phc_c
+        );
+        let entries = view.audit_entries().expect("audit");
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.reason.as_deref() == Some("login_conflict"))
+                .count(),
+            1
+        );
+        assert!(!entries
+            .iter()
+            .any(|entry| { entry.action == "auth.login.web" && entry.result == "ok" }));
+        assert!(!entries
+            .iter()
+            .any(|entry| entry.action == "auth.login.rehash"));
+    }
+
+    #[test]
+    fn dummy_verify_runs_once_for_missing_and_disabled_users_without_timing() {
+        let env = TestEnv::new();
+        let active_phc = env.hasher.hash("active-password-123").expect("active phc");
+        env.create_user("u-active", "active", &active_phc, UserRole::Operator, None);
+        let disabled_phc = env
+            .hasher
+            .hash("disabled-password-123")
+            .expect("disabled phc");
+        env.create_user(
+            "u-disabled",
+            "disabled",
+            &disabled_phc,
+            UserRole::Operator,
+            Some(env.now),
+        );
+        for (username, password) in [
+            ("missing-user", "whatever-password-123"),
+            ("disabled", "disabled-password-123"),
+            ("active", "wrong-active-password-123"),
+        ] {
+            crate::password::reset_verify_calls();
+            let result =
+                env.service
+                    .verify_login(&env.store, username, password, Origin::Web, env.now);
+            assert!(matches!(result, Err(AuthError::InvalidCredentials)));
+            assert_eq!(
+                crate::password::verify_call_count(),
+                1,
+                "username {username} must run exactly one Argon2 verification (dummy when absent/disabled)"
+            );
+        }
+        crate::password::reset_verify_calls();
+        let success = env
+            .service
+            .verify_login(
+                &env.store,
+                "active",
+                "active-password-123",
+                Origin::Web,
+                env.now,
+            )
+            .expect("active login verify");
+        assert_eq!(crate::password::verify_call_count(), 1);
+        assert!(success.new_phc.is_none());
+        // Password length policy is checked before Argon2: 11-byte input does not call verify.
+        crate::password::reset_verify_calls();
+        let too_short = env.service.verify_login(
+            &env.store,
+            "missing-short",
+            "12345678901",
+            Origin::Web,
+            env.now,
+        );
+        assert!(matches!(too_short, Err(AuthError::InvalidCredentials)));
+        assert_eq!(crate::password::verify_call_count(), 0);
+    }
 }

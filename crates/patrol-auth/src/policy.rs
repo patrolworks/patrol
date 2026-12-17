@@ -5,6 +5,7 @@ use std::fmt;
 use patrol_store::UserRole;
 
 use crate::error::AuthError;
+use crate::headers::ValidatedHost;
 use crate::secret::SecretString;
 
 /// Actor kind accepted by the authentication core (`service`/`harness` are not authorized).
@@ -132,6 +133,13 @@ impl fmt::Debug for Principal {
 }
 
 impl Principal {
+    /// Construct the internal system principal for trusted in-process bootstrap/recovery/reconcile
+    /// callers.
+    ///
+    /// # Security
+    /// Never derive this from an HTTP request, header, body, cookie, PAT, CSRF value or any other
+    /// untrusted input; request authentication paths never return a system principal. System
+    /// principals can only authorize `Bootstrap` and `RecoverAdmin`.
     pub fn system() -> Self {
         Self {
             actor_id: "system".to_string(),
@@ -194,8 +202,9 @@ impl Principal {
         self.admin_proof.is_some()
     }
 
-    /// CSRF token bound to this web session's raw token and host. None for non-web principals.
-    pub fn csrf_token_for_host(&self, host: &str) -> Option<String> {
+    /// CSRF token bound to this web session's raw token and a validated canonical host. None
+    /// for non-web principals.
+    pub fn csrf_token_for_host(&self, host: &ValidatedHost) -> Option<String> {
         self.raw_session_token
             .as_ref()
             .map(|secret| crate::headers::csrf_token(host, secret.expose()))

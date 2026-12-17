@@ -111,9 +111,13 @@ CSPRNG/subtle/zeroize crates. `authorize(&Principal, Action, repo)` is pure and 
 per-session CSRF token derived from the canonical Host and raw session token; `AdminProof` is only issued by the
 server-side verifier that checks the ephemeral `admin.key` (32 CSPRNG bytes, 0600 in the state directory) and an
 active admin PAT. Web cookies are host-only `patrol_session_<port>` with absolute 12h/idle 60min expiry; PATs are
-`patrol_pat_` plus 64 lowercase hex with mandatory expiry (default 90 days). Login throttling is in-memory and bounded
-(5 failures/15min per account, 60/min global, at most 2 concurrent Argon2id hashes); login writes credentials only
-after revalidating the verified PHC in the writer transaction and denied actions are audited in a separate commit.
+`patrol_pat_` plus 64 lowercase hex with mandatory expiry (default and maximum 90 days). Login and own-password
+throttling is in-memory and bounded with pre-Argon2 reservations (5 failures/15min per account, 60/min global, at most
+2 concurrent Argon2id hashes); own-password verification uses a separate throttle key from login. Login writes
+credentials only after revalidating the verified PHC in the writer transaction, rereads and verifies once on
+divergence, and denied actions are audited in a separate commit with origin derived from the credential kind.
+Known R1.6 contract debt: `StoreError::ReaderLimit` from concurrent readers propagates as `AuthError::Store` (503);
+the HTTP layer must retry/translate it.
 
 ### Store restore hardening debt
 

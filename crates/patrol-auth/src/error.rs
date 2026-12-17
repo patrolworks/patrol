@@ -24,7 +24,52 @@ impl AuthError {
             AuthError::Throttled { .. } => 429,
             AuthError::Forbidden => 403,
             AuthError::Validation(_) => 400,
-            AuthError::Crypto | AuthError::Store(_) => 500,
+            AuthError::Crypto => 500,
+            AuthError::Store(error) => match error {
+                StoreError::NotFound(_) => 404,
+                StoreError::Validation(_) => 400,
+                StoreError::Conflict(_)
+                | StoreError::BackupDestinationExists
+                | StoreError::RestoreDestinationNotEmpty
+                | StoreError::StaleClaim => 409,
+                StoreError::Denied(_) => 403,
+                StoreError::Locked
+                | StoreError::Busy
+                | StoreError::BackupBusy
+                | StoreError::ReaderLimit { .. }
+                | StoreError::WriterClosed => 503,
+                StoreError::StateDirSymlink
+                | StoreError::StateDirNotDirectory
+                | StoreError::StateDirPermissions { .. }
+                | StoreError::StateDirOwner { .. }
+                | StoreError::ExpectedUidMismatch { .. }
+                | StoreError::ManagedFileSymlink
+                | StoreError::ManagedFileNotFile
+                | StoreError::ManagedFilePermissions { .. }
+                | StoreError::ManagedFileOwner { .. }
+                | StoreError::ManagedFileHardlink { .. }
+                | StoreError::ManagedFileChanged
+                | StoreError::SidecarWithoutDatabase
+                | StoreError::InvalidConfig(_)
+                | StoreError::MigrationChecksumMismatch { .. }
+                | StoreError::MigrationFuture { .. }
+                | StoreError::MigrationGap { .. }
+                | StoreError::MigrationHistoryMissing
+                | StoreError::MigrationHistoryCorrupt(_)
+                | StoreError::MigrationFailed { .. }
+                | StoreError::MigrationForeignKeyViolation { .. }
+                | StoreError::BackupFailed(_)
+                | StoreError::RestoreInvalidBackup(_)
+                | StoreError::RestoreFailed(_)
+                | StoreError::IntegrityCheckFailed(_)
+                | StoreError::WriterPanic
+                | StoreError::WriterTransactionOpen
+                | StoreError::TransactionFailed
+                | StoreError::Constraint(_)
+                | StoreError::Corrupt(_)
+                | StoreError::Database(_)
+                | StoreError::Io(_) => 500,
+            },
         }
     }
 }

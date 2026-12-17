@@ -9,8 +9,8 @@ use std::thread;
 
 use patrol_auth::{
     authorize, Action, AdminKey, Argon2Config, AuthError, AuthService, CredentialKind, NewPat,
-    OperationRequest, PasswordHasher, RequestContext, UserRole, ADMIN_KEY_FILENAME,
-    PAT_DEFAULT_TTL_MS, SESSION_IDLE_TIMEOUT_MS, SESSION_TTL_MS,
+    OperationRequest, PasswordHasher, RequestContext, UserRole, ValidatedHost, ADMIN_KEY_FILENAME,
+    PAT_DEFAULT_TTL_MS, PAT_MAX_TTL_MS, SESSION_IDLE_TIMEOUT_MS, SESSION_TTL_MS,
 };
 use patrol_store::{
     ActorContext, ActorKind as StoreActorKind, AuditRecord, CardKind, NewApproval, NewCard,
@@ -22,6 +22,11 @@ const NOW: i64 = 1_700_000_000_000;
 const PORT: u16 = 8080;
 const HOST: &str = "localhost:8080";
 const EMPTY_CSRF: &[&str] = &[];
+
+fn validated_host() -> &'static ValidatedHost {
+    static VALIDATED: std::sync::OnceLock<ValidatedHost> = std::sync::OnceLock::new();
+    VALIDATED.get_or_init(|| ValidatedHost::parse(HOST, PORT).expect("validated test host"))
+}
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 static AUDIT_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -68,12 +73,15 @@ struct AuthEnv {
 
 impl AuthEnv {
     fn new() -> Self {
+        Self::new_with_config(Argon2Config::new(8, 1, 1).expect("test argon config"))
+    }
+
+    fn new_with_config(config: Argon2Config) -> Self {
         let dir = TestDir::new();
         let state = dir.path.join("state");
         let store = Arc::new(Store::open(StoreConfig::new(&state), NOW).expect("open store"));
         let admin_key = AdminKey::generate_in_state_dir(&state).expect("admin key");
         let key_bytes = fs::read(state.join(ADMIN_KEY_FILENAME)).expect("read admin key");
-        let config = Argon2Config::new(8, 1, 1).expect("test argon config");
         let hasher = PasswordHasher::new(config);
         let service = Arc::new(AuthService::with_config(admin_key, config).expect("auth service"));
         let admin_id = "u-admin".to_string();
@@ -171,15 +179,13 @@ fn unique_audit(action: &str) -> AuditRecord {
 
 fn web_context<'a>(csrf: &'a [&'a str]) -> RequestContext<'a> {
     RequestContext {
-        origin: Origin::Web,
-        host: Some(HOST),
+        host: Some(validated_host()),
         csrf_values: csrf,
     }
 }
 
 fn cli_context<'a>(csrf: &'a [&'a str]) -> RequestContext<'a> {
     RequestContext {
-        origin: Origin::Cli,
         host: None,
         csrf_values: csrf,
     }
@@ -231,8 +237,8 @@ fn web_and_cli_login_issue_hash_only_sessions_and_pat_with_audit() {
     assert!(!debug_login.contains(raw));
     assert!(debug_login.contains("redacted"));
     // CSRF derives from host + raw session token and rotates with session.
-    let csrf = login.csrf_token(HOST);
-    assert_eq!(csrf, patrol_auth::csrf_token(HOST, raw));
+    let csrf = login.csrf_token(validated_host());
+    assert_eq!(csrf, patrol_auth::csrf_token(validated_host(), raw));
     let login_again = env
         .service
         .login_web(&env.store, "admin", &env.admin_password, 8081, NOW + 1)
@@ -242,7 +248,10 @@ fn web_and_cli_login_issue_hash_only_sessions_and_pat_with_audit() {
     assert!(login_again
         .cookie_header()
         .starts_with("patrol_session_8081="));
-    assert_ne!(login_again.csrf_token("localhost:8081"), csrf);
+    assert_ne!(
+        login_again.csrf_token(&ValidatedHost::parse("localhost:8081", 8081).unwrap()),
+        csrf
+    );
 
     // CLI login issues a PAT with mandatory 90-day expiry and hash-only storage.
     let pat = env
@@ -484,7 +493,7 @@ fn session_validation_ttl_idle_touch_logout_rotation_and_max_ten_sessions() {
         .login_web(&env.store, "admin", &env.admin_password, PORT, NOW)
         .expect("login");
     let raw = login.raw_token().expose().to_string();
-    let host = HOST;
+    let host = validated_host();
     // Authenticate: web principal has no AdminProof; role admin still allowed operator actions.
     let principal = env
         .service
@@ -621,7 +630,7 @@ fn session_validation_ttl_idle_touch_logout_rotation_and_max_ten_sessions() {
             .logout(&env.store, &logout_principal, web_context(&empty), NOW + 2),
         Err(AuthError::Forbidden)
     ));
-    let csrf = logout_login.csrf_token(HOST);
+    let csrf = logout_login.csrf_token(validated_host());
     let csrf_values = [csrf.as_str()];
     env.service
         .logout(
@@ -777,25 +786,26 @@ fn csrf_protects_web_mutations_and_revalidation_denies_revoked_credentials() {
         .service
         .login_web(&env.store, "admin", &env.admin_password, PORT, NOW + 1)
         .expect("other login");
-    let csrf = login.csrf_token(HOST);
-    let other_csrf = other_login.csrf_token(HOST);
-    let cross_host_csrf = patrol_auth::csrf_token("127.0.0.1:8080", login.raw_token().expose());
-    let attempts: Vec<(Option<&str>, Vec<&str>, &str)> = vec![
-        (Some(HOST), vec![], "missing"),
-        (Some(HOST), vec![""], "empty"),
-        (Some(HOST), vec!["deadbeef"], "malformed"),
-        (Some(HOST), vec![other_csrf.as_str()], "other session"),
-        (Some(HOST), vec![cross_host_csrf.as_str()], "other host"),
+    let csrf = login.csrf_token(validated_host());
+    let other_csrf = other_login.csrf_token(validated_host());
+    let other_host = ValidatedHost::parse("127.0.0.1:8080", PORT).unwrap();
+    let cross_host_csrf = patrol_auth::csrf_token(&other_host, login.raw_token().expose());
+    let host = validated_host();
+    let attempts: Vec<(Option<&ValidatedHost>, Vec<&str>, &str)> = vec![
+        (Some(host), vec![], "missing"),
+        (Some(host), vec![""], "empty"),
+        (Some(host), vec!["deadbeef"], "malformed"),
+        (Some(host), vec![other_csrf.as_str()], "other session"),
+        (Some(host), vec![cross_host_csrf.as_str()], "other host"),
         (None, vec![csrf.as_str()], "missing host"),
-        (Some(HOST), vec![csrf.as_str(), csrf.as_str()], "duplicate"),
-        (Some("127.0.0.1:8080"), vec![csrf.as_str()], "host mismatch"),
+        (Some(host), vec![csrf.as_str(), csrf.as_str()], "duplicate"),
+        (Some(&other_host), vec![csrf.as_str()], "host mismatch"),
     ];
     let effect_calls = Arc::new(AtomicUsize::new(0));
     for (index, (host, values, label)) in attempts.iter().enumerate() {
         let request = OperationRequest {
             action: Action::Command,
             context: RequestContext {
-                origin: Origin::Web,
                 host: *host,
                 csrf_values: values,
             },
@@ -889,7 +899,6 @@ fn csrf_protects_web_mutations_and_revalidation_denies_revoked_credentials() {
     // Read/list own tokens on web do not require CSRF (no mutation).
     let empty = no_csrf();
     let list_ctx = RequestContext {
-        origin: Origin::Web,
         host: None,
         csrf_values: &empty,
     };
@@ -937,7 +946,6 @@ fn csrf_protects_web_mutations_and_revalidation_denies_revoked_credentials() {
         let request = OperationRequest {
             action: Action::Command,
             context: RequestContext {
-                origin: Origin::Cli,
                 host: None,
                 csrf_values: &empty,
             },
@@ -1018,7 +1026,7 @@ fn admin_proof_requires_key_and_admin_pat_and_rotation_invalidates_proof() {
     assert!(authorize(&web_principal, Action::Approve, "repo").is_ok());
     assert!(authorize(&web_principal, Action::AdminUsers, "repo").is_err());
     assert!(authorize(&web_principal, Action::AdminTokens, "repo").is_err());
-    let web_csrf = web_login.csrf_token(HOST);
+    let web_csrf = web_login.csrf_token(validated_host());
     let web_csrf_values = [web_csrf.as_str()];
     let web_calls = Arc::new(AtomicUsize::new(0));
     let admin_id_for_token = env.admin_id.clone();
@@ -1154,7 +1162,7 @@ fn admin_proof_requires_key_and_admin_pat_and_rotation_invalidates_proof() {
             "{allowed:?}"
         );
     }
-    assert!(admin_cli.csrf_token_for_host(HOST).is_none());
+    assert!(admin_cli.csrf_token_for_host(validated_host()).is_none());
     assert!(authorize(&admin_cli, Action::Bootstrap, "repo").is_err());
     assert!(authorize(&admin_cli, Action::RecoverAdmin, "repo").is_err());
     for own in [
@@ -1565,7 +1573,6 @@ fn pat_create_list_revoke_ownership_expiry_disabled_and_secret_redaction() {
         .authenticate_session(&env.store, web_op.raw_token().expose(), NOW + 4)
         .expect("op web principal");
     let list_ctx = RequestContext {
-        origin: Origin::Web,
         host: None,
         csrf_values: EMPTY_CSRF,
     };
@@ -1771,7 +1778,7 @@ fn change_own_password_requires_current_password_csrf_and_revokes_old_credential
         .service
         .authenticate_session(&env.store, &raw_web, NOW + 1)
         .expect("cp principal");
-    let csrf = login.csrf_token(HOST);
+    let csrf = login.csrf_token(validated_host());
     let csrf_values = [csrf.as_str()];
     let old_pat = env
         .service
@@ -1930,7 +1937,7 @@ fn change_own_password_requires_current_password_csrf_and_revokes_old_credential
         .service
         .authenticate_session(&env.store, divergent_login.raw_token().expose(), NOW + 15)
         .expect("divergent principal");
-    let divergent_csrf = divergent_login.csrf_token(HOST);
+    let divergent_csrf = divergent_login.csrf_token(validated_host());
     let divergent_csrf_values = [divergent_csrf.as_str()];
     let verified_change = env
         .service
@@ -2235,8 +2242,9 @@ fn password_reset_race_before_and_after_emission_and_rehash_pending_rules() {
         fresh_phc
     );
 
-    // (c) two concurrent correct logins with a pending rehash: exactly one wins, the second
-    // fails with the correct password (old verified PHC no longer matches).
+    // (c) two concurrent correct logins with a pending rehash: the first swaps the PHC; the
+    // second rereads the user, verifies the password once more against the reread PHC and, since
+    // it passes, emits its credential against that reread PHC.
     env.create_user_with_phc("u-race2", "race2", &old_phc, UserRole::Operator, None);
     let first_verified = env
         .service
@@ -2278,7 +2286,7 @@ fn password_reset_race_before_and_after_emission_and_rehash_pending_rules() {
             Err(other) => panic!("unexpected login race error: {other:?}"),
         }
     }
-    assert_eq!((winners, failures), (1, 1));
+    assert_eq!((winners, failures), (2, 0));
     let view = env.store.read_view().unwrap();
     let race2_sessions: Vec<_> = view
         .sessions_for_user("u-race2")
@@ -2286,7 +2294,7 @@ fn password_reset_race_before_and_after_emission_and_rehash_pending_rules() {
         .into_iter()
         .filter(|session| session.revoked_at.is_none())
         .collect();
-    assert_eq!(race2_sessions.len(), 1);
+    assert_eq!(race2_sessions.len(), 2);
     let race2_phc = view
         .user_by_id("u-race2")
         .unwrap()
@@ -2306,7 +2314,7 @@ fn password_reset_race_before_and_after_emission_and_rehash_pending_rules() {
                     && entry.actor_id == "u-race2"
             })
             .count(),
-        1
+        2
     );
     assert_eq!(
         entries
@@ -2319,7 +2327,7 @@ fn password_reset_race_before_and_after_emission_and_rehash_pending_rules() {
             .count(),
         1
     );
-    // Second login failure was divergence, not a throttle failure: 4 wrong tries + success works.
+    // Divergence did not count as a throttle failure: 4 wrong tries + success works.
     for index in 0..4 {
         let at = NOW + 2100 + index;
         assert!(matches!(
@@ -2393,7 +2401,7 @@ fn operator_approve_records_self_approval_and_viewer_is_denied_with_audit() {
         .service
         .authenticate_session(&env.store, login.raw_token().expose(), NOW + 1)
         .expect("operator principal");
-    let csrf = login.csrf_token(HOST);
+    let csrf = login.csrf_token(validated_host());
     let csrf_values = [csrf.as_str()];
     let request = OperationRequest {
         action: Action::Approve,
@@ -2465,7 +2473,7 @@ fn operator_approve_records_self_approval_and_viewer_is_denied_with_audit() {
     }
     assert!(authorize(&viewer, Action::Bootstrap, "repo").is_err());
     assert!(authorize(&viewer, Action::RecoverAdmin, "repo").is_err());
-    let viewer_csrf = viewer_login.csrf_token(HOST);
+    let viewer_csrf = viewer_login.csrf_token(validated_host());
     let viewer_csrf_values = [viewer_csrf.as_str()];
     let viewer_request = OperationRequest {
         action: Action::Approve,
@@ -2577,8 +2585,8 @@ fn extreme_timestamps_malformed_inputs_and_secret_redaction_never_panic() {
             .authenticate_session(&env.store, min_login.raw_token().expose(), i64::MAX),
         Err(AuthError::InvalidCredentials)
     ));
-    // Explicit expiry at i64::MAX accepted only if in the future; at now == expiry invalid.
-    // Issue an admin PAT that expires exactly at i64::MAX so it stays valid at the extreme.
+    // Explicit expiry at i64::MAX is accepted only at the maximum PAT lifetime boundary (90d);
+    // at now == expiry the PAT is invalid. Issue an admin PAT expiring exactly at i64::MAX.
     let admin_login_time = i64::MAX - PAT_DEFAULT_TTL_MS;
     let admin_near_max = env
         .service
@@ -2591,7 +2599,7 @@ fn extreme_timestamps_malformed_inputs_and_secret_redaction_never_panic() {
             &env.store,
             &env.key_bytes,
             &raw_admin_near_max,
-            admin_login_time + 1,
+            admin_login_time,
         )
         .expect("admin cli near max");
     let max_pat = env
@@ -2605,9 +2613,10 @@ fn extreme_timestamps_malformed_inputs_and_secret_redaction_never_panic() {
                 expires_at: Some(i64::MAX),
             },
             cli_context(EMPTY_CSRF),
-            i64::MAX - 1,
+            admin_login_time,
         )
         .expect("max expiry pat");
+    assert_eq!(max_pat.token().expires_at, Some(i64::MAX));
     let raw_max = max_pat.raw_token().expose().to_string();
     assert!(env
         .service
@@ -2617,6 +2626,46 @@ fn extreme_timestamps_malformed_inputs_and_secret_redaction_never_panic() {
         env.service.authenticate_pat(&env.store, &raw_max, i64::MAX),
         Err(AuthError::InvalidCredentials)
     ));
+    // Lifetime boundary at NOW: exact max accepted, one millisecond over rejected.
+    let boundary_pat = env
+        .service
+        .create_pat(
+            &env.store,
+            &admin_cli,
+            &NewPat {
+                user_id: "u-ext",
+                label: "max-boundary",
+                expires_at: Some(NOW + PAT_MAX_TTL_MS),
+            },
+            cli_context(EMPTY_CSRF),
+            NOW,
+        )
+        .expect("max lifetime boundary");
+    assert_eq!(boundary_pat.token().expires_at, Some(NOW + PAT_MAX_TTL_MS));
+    let too_long_pat = env.service.create_pat(
+        &env.store,
+        &admin_cli,
+        &NewPat {
+            user_id: "u-ext",
+            label: "too-long",
+            expires_at: Some(NOW + PAT_MAX_TTL_MS + 1),
+        },
+        cli_context(EMPTY_CSRF),
+        NOW,
+    );
+    assert!(matches!(too_long_pat, Err(AuthError::Validation(_))));
+    let past_pat = env.service.create_pat(
+        &env.store,
+        &admin_cli,
+        &NewPat {
+            user_id: "u-ext",
+            label: "past",
+            expires_at: Some(NOW),
+        },
+        cli_context(EMPTY_CSRF),
+        NOW,
+    );
+    assert!(matches!(past_pat, Err(AuthError::Validation(_))));
     let overflow_pat = env.service.create_pat(
         &env.store,
         &admin_cli,
@@ -2659,7 +2708,7 @@ fn extreme_timestamps_malformed_inputs_and_secret_redaction_never_panic() {
             i64::MIN + 100,
         )
         .expect("verify for debug");
-    let csrf = min_login.csrf_token(HOST);
+    let csrf = min_login.csrf_token(validated_host());
     let admin_key_hex = hex::encode(&env.key_bytes);
     let error_strings = [
         AuthError::InvalidCredentials,
@@ -2807,7 +2856,7 @@ fn admin_disable_revokes_sessions_tokens_and_audits_actor() {
     assert!(matches!(
         env.service
             .authenticate_admin_cli(&env.store, &env.key_bytes, &raw_admin2, NOW + 8),
-        Err(AuthError::InvalidCredentials)
+        Err(AuthError::Forbidden)
     ));
     let _ = &env.dir;
 }
@@ -2991,5 +3040,1260 @@ fn login_completion_rejects_password_reset_without_pending_rehash() {
         reset_phc
     );
     drop(view);
+    let _ = &env.dir;
+}
+
+fn login_retrying_reader_limit(
+    service: &AuthService,
+    store: &Store,
+    username: &str,
+    password: &str,
+    port: u16,
+    now: i64,
+) -> Result<patrol_auth::WebLogin, AuthError> {
+    loop {
+        match service.login_web(store, username, password, port, now) {
+            Err(AuthError::Store(StoreError::ReaderLimit { .. })) => continue,
+            other => return other,
+        }
+    }
+}
+
+#[test]
+fn parallel_login_attempts_reserve_account_limit_before_argon2() {
+    // Real default Argon2 parameters: the reservation must stop 40 parallel attempts at 5 before
+    // they can queue in Argon2 (at most 5 password verifications, one aggregated throttle audit).
+    let env = AuthEnv::new_with_config(Argon2Config::default());
+    env.create_user(
+        "u-par-account",
+        "parallelacct",
+        "parallel-correct-password-123",
+        UserRole::Operator,
+    );
+    let t0 = NOW + 50_000;
+    let threads = 40;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let service = Arc::clone(&env.service);
+        let store = Arc::clone(&env.store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            login_retrying_reader_limit(
+                &service,
+                &store,
+                "parallelacct",
+                "wrong-parallel-password-123",
+                PORT,
+                t0,
+            )
+        }));
+    }
+    let mut invalid = 0usize;
+    let mut throttled = 0usize;
+    for handle in handles {
+        match handle.join().expect("join parallel account login") {
+            Err(AuthError::InvalidCredentials) => invalid += 1,
+            Err(AuthError::Throttled { .. }) => throttled += 1,
+            other => panic!("unexpected parallel account result: {other:?}"),
+        }
+    }
+    assert_eq!(invalid, 5, "only five password verifications allowed");
+    assert_eq!(throttled, threads - 5);
+    let entries = audit_entries(&env);
+    let invalid_audits = entries
+        .iter()
+        .filter(|entry| {
+            entry.action == "auth.login"
+                && entry.result == "denied"
+                && entry.reason.as_deref() == Some("invalid_credentials")
+        })
+        .count();
+    let throttled_audits = entries
+        .iter()
+        .filter(|entry| {
+            entry.action == "auth.login"
+                && entry.result == "denied"
+                && entry.reason.as_deref() == Some("throttled_account")
+        })
+        .count();
+    assert_eq!(invalid_audits, 5);
+    assert_eq!(throttled_audits, 1);
+    let view = env.store.read_view().unwrap();
+    assert!(view.sessions_for_user("u-par-account").unwrap().is_empty());
+    drop(view);
+    let _ = &env.dir;
+}
+
+#[test]
+fn parallel_login_attempts_reserve_global_limit_and_aggregate_global_audit() {
+    let env = AuthEnv::new();
+    let t0 = NOW + 60_000;
+    let threads = 80;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for index in 0..threads {
+        let service = Arc::clone(&env.service);
+        let store = Arc::clone(&env.store);
+        let barrier = Arc::clone(&barrier);
+        let username = format!("parallel-global-{index}");
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            login_retrying_reader_limit(
+                &service,
+                &store,
+                &username,
+                "wrong-global-parallel-123",
+                PORT,
+                t0,
+            )
+        }));
+    }
+    let mut invalid = 0usize;
+    let mut throttled = 0usize;
+    for handle in handles {
+        match handle.join().expect("join parallel global login") {
+            Err(AuthError::InvalidCredentials) => invalid += 1,
+            Err(AuthError::Throttled { .. }) => throttled += 1,
+            other => panic!("unexpected parallel global result: {other:?}"),
+        }
+    }
+    assert_eq!(invalid, 60, "only sixty password verifications allowed");
+    assert_eq!(throttled, threads - 60);
+    let entries = audit_entries(&env);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.action == "auth.login"
+                    && entry.result == "denied"
+                    && entry.reason.as_deref() == Some("invalid_credentials")
+            })
+            .count(),
+        60
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.action == "auth.login"
+                    && entry.result == "denied"
+                    && entry.reason.as_deref() == Some("throttled_global")
+            })
+            .count(),
+        1
+    );
+    let _ = &env.dir;
+}
+
+#[test]
+fn global_block_does_not_track_invented_accounts_and_releases_legit_login() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-legit",
+        "legituser",
+        "legit-password-123",
+        UserRole::Operator,
+    );
+    let t0 = NOW + 70_000;
+    for index in 0..60 {
+        assert!(matches!(
+            env.service.login_web(
+                &env.store,
+                &format!("global-fill-{index}"),
+                "wrong-fill-password-123",
+                PORT,
+                t0,
+            ),
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    let audits_before = audit_entries(&env).len();
+    let invented_t = t0 + 1000;
+    for index in 0..4100 {
+        let result = env.service.login_web(
+            &env.store,
+            &format!("invented-name-{index}"),
+            "wrong-invented-password-123",
+            PORT,
+            invented_t,
+        );
+        assert!(
+            matches!(result, Err(AuthError::Throttled { .. })),
+            "invented name {index}"
+        );
+    }
+    let entries_after = audit_entries(&env);
+    assert_eq!(
+        entries_after.len(),
+        audits_before + 1,
+        "global block audits once per global window, not once per invented account"
+    );
+    assert_eq!(
+        entries_after
+            .iter()
+            .filter(|entry| entry.reason.as_deref() == Some("throttled_global"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries_after
+            .iter()
+            .filter(|entry| entry.reason.as_deref() == Some("throttled_capacity"))
+            .count(),
+        0
+    );
+    // After the global 60s window resets, a legitimate account logs in (the map was not filled by
+    // the invented names and no zero-failure entry triggers a capacity lockout).
+    assert!(env
+        .service
+        .login_web(
+            &env.store,
+            "legituser",
+            "legit-password-123",
+            PORT,
+            t0 + 61_000,
+        )
+        .is_ok());
+    assert!(env
+        .service
+        .login_web(
+            &env.store,
+            "legituser",
+            "legit-password-123",
+            PORT,
+            t0 + 300_000,
+        )
+        .is_ok());
+    assert!(env
+        .service
+        .login_web(
+            &env.store,
+            "legituser",
+            "legit-password-123",
+            PORT,
+            t0 + 899_000,
+        )
+        .is_ok());
+    let _ = &env.dir;
+}
+
+#[test]
+fn change_own_password_oracle_is_throttled_separately_from_login() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-victim",
+        "victim",
+        "victim-password-123",
+        UserRole::Operator,
+    );
+    env.create_user(
+        "u-bystander",
+        "bystander",
+        "bystander-password-123",
+        UserRole::Operator,
+    );
+    let login = env
+        .service
+        .login_web(&env.store, "victim", "victim-password-123", PORT, NOW)
+        .expect("victim web login");
+    let principal = env
+        .service
+        .authenticate_session(&env.store, login.raw_token().expose(), NOW + 1)
+        .expect("victim principal");
+    let csrf = login.csrf_token(validated_host());
+    let csrf_values = [csrf.as_str()];
+    let original_hash = env
+        .store
+        .read_view()
+        .unwrap()
+        .user_by_id("u-victim")
+        .unwrap()
+        .unwrap()
+        .password_hash()
+        .to_string();
+    let t0 = NOW + 1000;
+    let mut invalid = 0usize;
+    let mut throttled = 0usize;
+    for index in 0..200 {
+        let guess = format!("wrong-current-password-{index:03}");
+        match env.service.change_own_password(
+            &env.store,
+            &principal,
+            &guess,
+            "new-victim-password-123",
+            web_context(&csrf_values),
+            t0 + index,
+        ) {
+            Err(AuthError::InvalidCredentials) => invalid += 1,
+            Err(AuthError::Throttled { .. }) => throttled += 1,
+            other => panic!("unexpected oracle attempt result: {other:?}"),
+        }
+    }
+    assert_eq!(invalid, 5, "only five current-password checks allowed");
+    assert_eq!(throttled, 195);
+    // The 201st correct current password is still blocked and does not change anything.
+    assert!(matches!(
+        env.service.change_own_password(
+            &env.store,
+            &principal,
+            "victim-password-123",
+            "attacker-chosen-password-123",
+            web_context(&csrf_values),
+            t0 + 300,
+        ),
+        Err(AuthError::Throttled { .. })
+    ));
+    let entries = audit_entries(&env);
+    let change_failures: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.action == "auth.change_password" && entry.result == "denied")
+        .collect();
+    assert!(
+        change_failures.len() <= 6,
+        "oracle attempts must be aggregated, got {} audit rows",
+        change_failures.len()
+    );
+    assert_eq!(
+        change_failures
+            .iter()
+            .filter(|entry| entry.reason.as_deref() == Some("invalid_credentials"))
+            .count(),
+        5
+    );
+    assert_eq!(
+        change_failures
+            .iter()
+            .filter(|entry| entry.reason.as_deref() == Some("throttled_account"))
+            .count(),
+        1
+    );
+    let view = env.store.read_view().unwrap();
+    assert_eq!(
+        view.user_by_id("u-victim")
+            .unwrap()
+            .unwrap()
+            .password_hash(),
+        original_hash
+    );
+    assert_eq!(
+        view.session_by_id(login.session().id.as_str())
+            .unwrap()
+            .unwrap()
+            .revoked_at,
+        None
+    );
+    drop(view);
+    // A stolen web session hitting the own-password throttle does not lock the owner's login.
+    assert!(env
+        .service
+        .login_web(&env.store, "victim", "victim-password-123", PORT, t0 + 400,)
+        .is_ok());
+    // Another user's own-password change is unaffected (separate throttle key).
+    let bystander_login = env
+        .service
+        .login_web(
+            &env.store,
+            "bystander",
+            "bystander-password-123",
+            PORT,
+            t0 + 500,
+        )
+        .expect("bystander login");
+    let bystander = env
+        .service
+        .authenticate_session(&env.store, bystander_login.raw_token().expose(), t0 + 501)
+        .expect("bystander principal");
+    let bystander_csrf = bystander_login.csrf_token(validated_host());
+    let bystander_csrf_values = [bystander_csrf.as_str()];
+    env.service
+        .change_own_password(
+            &env.store,
+            &bystander,
+            "bystander-password-123",
+            "bystander-new-password-123",
+            web_context(&bystander_csrf_values),
+            t0 + 502,
+        )
+        .expect("bystander own change");
+    // Victim's own-password throttle remains blocked until the 15 minute window expires.
+    assert!(matches!(
+        env.service.change_own_password(
+            &env.store,
+            &principal,
+            "victim-password-123",
+            "new-victim-password-123",
+            web_context(&csrf_values),
+            t0 + 600,
+        ),
+        Err(AuthError::Throttled { .. })
+    ));
+    env.service
+        .change_own_password(
+            &env.store,
+            &principal,
+            "victim-password-123",
+            "new-victim-password-123",
+            web_context(&csrf_values),
+            t0 + 15 * 60 * 1000,
+        )
+        .expect("own-password throttle window expires");
+    assert!(env
+        .store
+        .read_view()
+        .unwrap()
+        .user_by_id("u-victim")
+        .unwrap()
+        .unwrap()
+        .password_hash()
+        .starts_with("$argon2id$"));
+    assert!(env
+        .service
+        .login_web(
+            &env.store,
+            "victim",
+            "new-victim-password-123",
+            PORT,
+            t0 + 15 * 60 * 1000 + 1,
+        )
+        .is_ok());
+    let _ = &env.dir;
+}
+
+#[test]
+fn complete_password_change_rejects_other_users_verified_object() {
+    let env = AuthEnv::new();
+    env.create_user("u-bob", "bob", "bob-password-123", UserRole::Operator);
+    env.create_user("u-eve", "eve", "eve-password-123", UserRole::Operator);
+    let bob_login = env
+        .service
+        .login_web(&env.store, "bob", "bob-password-123", PORT, NOW)
+        .expect("bob login");
+    let bob = env
+        .service
+        .authenticate_session(&env.store, bob_login.raw_token().expose(), NOW + 1)
+        .expect("bob principal");
+    let eve_login = env
+        .service
+        .login_web(&env.store, "eve", "eve-password-123", PORT, NOW)
+        .expect("eve login");
+    let eve = env
+        .service
+        .authenticate_session(&env.store, eve_login.raw_token().expose(), NOW + 1)
+        .expect("eve principal");
+    let bob_hash = env
+        .store
+        .read_view()
+        .unwrap()
+        .user_by_id("u-bob")
+        .unwrap()
+        .unwrap()
+        .password_hash()
+        .to_string();
+    let eve_hash = env
+        .store
+        .read_view()
+        .unwrap()
+        .user_by_id("u-eve")
+        .unwrap()
+        .unwrap()
+        .password_hash()
+        .to_string();
+    let bob_csrf = bob_login.csrf_token(validated_host());
+    let bob_csrf_values = [bob_csrf.as_str()];
+    let eve_csrf = eve_login.csrf_token(validated_host());
+    let eve_csrf_values = [eve_csrf.as_str()];
+    let bob_verified = env
+        .service
+        .verify_password_change(
+            &env.store,
+            &bob,
+            "bob-password-123",
+            "bob-new-password-123",
+            web_context(&bob_csrf_values),
+            NOW + 2,
+        )
+        .expect("bob verifies change");
+    // Eve cannot complete Bob's verified object under Eve's authority.
+    let stolen = env.service.complete_password_change(
+        &env.store,
+        &eve,
+        bob_verified,
+        web_context(&eve_csrf_values),
+        NOW + 3,
+    );
+    assert!(matches!(stolen, Err(AuthError::Forbidden)));
+    let view = env.store.read_view().unwrap();
+    assert_eq!(
+        view.user_by_id("u-bob").unwrap().unwrap().password_hash(),
+        bob_hash
+    );
+    assert_eq!(
+        view.user_by_id("u-eve").unwrap().unwrap().password_hash(),
+        eve_hash
+    );
+    assert_eq!(
+        view.session_by_id(bob_login.session().id.as_str())
+            .unwrap()
+            .unwrap()
+            .revoked_at,
+        None
+    );
+    drop(view);
+    let entries = audit_entries(&env);
+    let denial = entries
+        .iter()
+        .find(|entry| {
+            entry.action == "auth.change_password"
+                && entry.result == "denied"
+                && entry.reason.as_deref() == Some("forbidden")
+        })
+        .expect("owner mismatch denial audit");
+    assert_eq!(denial.actor_id, "u-eve");
+    assert_eq!(denial.target_id.as_deref(), Some("u-bob"));
+    assert!(!entries
+        .iter()
+        .any(|entry| { entry.action == "auth.change_password" && entry.result == "ok" }));
+    assert!(env
+        .service
+        .login_web(&env.store, "bob", "bob-password-123", PORT, NOW + 4)
+        .is_ok());
+    // Bob himself can verify and complete normally after the rejected attempt.
+    let bob_verified_again = env
+        .service
+        .verify_password_change(
+            &env.store,
+            &bob,
+            "bob-password-123",
+            "bob-new-password-123",
+            web_context(&bob_csrf_values),
+            NOW + 5,
+        )
+        .expect("bob verifies own change again");
+    env.service
+        .complete_password_change(
+            &env.store,
+            &bob,
+            bob_verified_again,
+            web_context(&bob_csrf_values),
+            NOW + 6,
+        )
+        .expect("bob completes own change");
+    assert!(matches!(
+        env.service
+            .login_web(&env.store, "bob", "bob-password-123", PORT, NOW + 7),
+        Err(AuthError::InvalidCredentials)
+    ));
+    assert!(env
+        .service
+        .login_web(&env.store, "bob", "bob-new-password-123", PORT, NOW + 8)
+        .is_ok());
+    assert!(env
+        .service
+        .authenticate_session(&env.store, bob_login.raw_token().expose(), NOW + 8)
+        .is_err());
+    let _ = &env.dir;
+}
+
+#[test]
+fn concurrent_correct_logins_with_pending_rehash_both_succeed() {
+    let env = AuthEnv::new();
+    let old_config = Argon2Config::new(9, 1, 1).expect("old config");
+    let old_hasher = PasswordHasher::new(old_config);
+    let old_phc = old_hasher
+        .hash("concurrent-rehash-password")
+        .expect("old phc");
+    for round in 0..10 {
+        let id = format!("u-concurrent-{round}");
+        let username = format!("concurrent{round}");
+        let epoch = NOW + round as i64 * 100_000;
+        env.create_user_with_phc(&id, &username, &old_phc, UserRole::Operator, None);
+        let first = env
+            .service
+            .verify_login(
+                &env.store,
+                &username,
+                "concurrent-rehash-password",
+                Origin::Web,
+                epoch,
+            )
+            .expect("verify first");
+        let second = env
+            .service
+            .verify_login(
+                &env.store,
+                &username,
+                "concurrent-rehash-password",
+                Origin::Web,
+                epoch,
+            )
+            .expect("verify second");
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for verified in [first, second] {
+            let service = Arc::clone(&env.service);
+            let store = Arc::clone(&env.store);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                service.complete_login_web(&store, verified, PORT, epoch + 1)
+            }));
+        }
+        let mut successes = 0usize;
+        for handle in handles {
+            match handle.join().expect("join concurrent round") {
+                Ok(_) => successes += 1,
+                Err(other) => panic!("round {round} unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(successes, 2, "round {round} both correct logins succeed");
+        let view = env.store.read_view().unwrap();
+        let active_sessions = view
+            .sessions_for_user(&id)
+            .unwrap()
+            .into_iter()
+            .filter(|session| session.revoked_at.is_none())
+            .count();
+        assert_eq!(active_sessions, 2);
+        let phc = view
+            .user_by_id(&id)
+            .unwrap()
+            .unwrap()
+            .password_hash()
+            .to_string();
+        assert!(phc.starts_with("$argon2id$v=19$m=8,t=1,p=1$"));
+        assert!(env
+            .hasher
+            .verify("concurrent-rehash-password", &phc)
+            .unwrap());
+        drop(view);
+        let entries = audit_entries(&env);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry.action == "auth.login.web" && entry.result == "ok" && entry.actor_id == id
+                })
+                .count(),
+            2
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry.action == "auth.login.rehash"
+                        && entry.result == "ok"
+                        && entry.actor_id == id
+                })
+                .count(),
+            1
+        );
+    }
+    let _ = &env.dir;
+}
+
+#[test]
+fn login_divergence_rereads_verifies_and_rehashes_reread_phc() {
+    let env = AuthEnv::new();
+    let old_hasher = PasswordHasher::new(Argon2Config::new(9, 1, 1).expect("old config"));
+    let old_phc_a = old_hasher.hash("reread-password-123").expect("phc a");
+    let old_phc_b = old_hasher.hash("reread-password-123").expect("phc b");
+    assert_ne!(old_phc_a, old_phc_b);
+    env.create_user_with_phc("u-reread", "reread", &old_phc_a, UserRole::Operator, None);
+    let verified = env
+        .service
+        .verify_login(
+            &env.store,
+            "reread",
+            "reread-password-123",
+            Origin::Web,
+            NOW,
+        )
+        .expect("verify against first old PHC");
+    // Concurrent conditional rehash changed only the PHC (same password, still old params).
+    let audit = unique_audit("user.rehash");
+    let admin_actor = env.admin_actor();
+    let expected = old_phc_a.clone();
+    let replacement = old_phc_b.clone();
+    env.store
+        .write(admin_actor, NOW + 1, move |txn| {
+            txn.rehash_password_hash(&audit, "u-reread", &expected, &replacement)
+        })
+        .expect("conditional rehash");
+    let login = env
+        .service
+        .complete_login_web(&env.store, verified, PORT, NOW + 2)
+        .expect("reread verify passes and emits against reread PHC");
+    let view = env.store.read_view().unwrap();
+    let phc = view
+        .user_by_id("u-reread")
+        .unwrap()
+        .unwrap()
+        .password_hash()
+        .to_string();
+    assert!(phc.starts_with("$argon2id$v=19$m=8,t=1,p=1$"));
+    assert!(env.hasher.verify("reread-password-123", &phc).unwrap());
+    drop(view);
+    assert!(env
+        .service
+        .authenticate_session(&env.store, login.raw_token().expose(), NOW + 3)
+        .is_ok());
+    let entries = audit_entries(&env);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| { entry.action == "auth.login.web" && entry.result == "ok" })
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| { entry.action == "auth.login.rehash" && entry.result == "ok" })
+            .count(),
+        1
+    );
+    assert!(!entries
+        .iter()
+        .any(|entry| { entry.reason.as_deref() == Some("login_conflict") }));
+    let _ = &env.dir;
+}
+
+#[test]
+fn password_reset_and_login_emission_race_has_no_active_old_credential() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-reset-race",
+        "resetrace",
+        "resetrace-password-123",
+        UserRole::Operator,
+    );
+    let old_phc = env
+        .store
+        .read_view()
+        .unwrap()
+        .user_by_id("u-reset-race")
+        .unwrap()
+        .unwrap()
+        .password_hash()
+        .to_string();
+    let verified = env
+        .service
+        .verify_login(
+            &env.store,
+            "resetrace",
+            "resetrace-password-123",
+            Origin::Web,
+            NOW,
+        )
+        .expect("verify before race");
+    let new_phc = env
+        .hasher
+        .hash("resetrace-new-password-123")
+        .expect("new phc");
+    let barrier = Arc::new(Barrier::new(2));
+    let login_service = Arc::clone(&env.service);
+    let login_store = Arc::clone(&env.store);
+    let login_barrier = Arc::clone(&barrier);
+    let login_thread = thread::spawn(move || {
+        login_barrier.wait();
+        login_service.complete_login_web(&login_store, verified, PORT, NOW + 2)
+    });
+    let reset_store = Arc::clone(&env.store);
+    let reset_barrier = Arc::clone(&barrier);
+    let admin_actor = env.admin_actor();
+    let reset_thread = thread::spawn(move || {
+        reset_barrier.wait();
+        let audit = unique_audit("user.password");
+        reset_store
+            .write(admin_actor, NOW + 1, move |txn| {
+                txn.set_user_password(&audit, "u-reset-race", &new_phc)
+            })
+            .expect("reset wins");
+    });
+    reset_thread.join().expect("join reset");
+    let login_result = login_thread.join().expect("join login");
+    let view = env.store.read_view().unwrap();
+    let active_sessions = view
+        .sessions_for_user("u-reset-race")
+        .unwrap()
+        .into_iter()
+        .filter(|session| session.revoked_at.is_none())
+        .count();
+    assert_eq!(active_sessions, 0);
+    let final_phc = view
+        .user_by_id("u-reset-race")
+        .unwrap()
+        .unwrap()
+        .password_hash()
+        .to_string();
+    assert_ne!(final_phc, old_phc);
+    assert!(env
+        .hasher
+        .verify("resetrace-new-password-123", &final_phc)
+        .unwrap());
+    match login_result {
+        Ok(login) => {
+            let raw = login.raw_token().expose().to_string();
+            drop(view);
+            assert!(matches!(
+                env.service.authenticate_session(&env.store, &raw, NOW + 3),
+                Err(AuthError::InvalidCredentials)
+            ));
+        }
+        Err(AuthError::InvalidCredentials) => {
+            drop(view);
+        }
+        Err(other) => panic!("unexpected race result: {other:?}"),
+    }
+    assert!(matches!(
+        env.service.login_web(
+            &env.store,
+            "resetrace",
+            "resetrace-password-123",
+            PORT,
+            NOW + 4
+        ),
+        Err(AuthError::InvalidCredentials)
+    ));
+    assert!(env
+        .service
+        .login_web(
+            &env.store,
+            "resetrace",
+            "resetrace-new-password-123",
+            PORT,
+            NOW + 5,
+        )
+        .is_ok());
+    let _ = &env.dir;
+}
+
+#[test]
+fn web_mutation_csrf_table_blocks_before_effect_for_all_mutation_actions() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-csrf-table",
+        "csrftable",
+        "csrftable-password-123",
+        UserRole::Operator,
+    );
+    let login = env
+        .service
+        .login_web(&env.store, "csrftable", "csrftable-password-123", PORT, NOW)
+        .expect("web login");
+    let principal = env
+        .service
+        .authenticate_session(&env.store, login.raw_token().expose(), NOW + 1)
+        .expect("principal");
+    let actions = [
+        Action::Read,
+        Action::Command,
+        Action::Approve,
+        Action::AdminUsers,
+        Action::AdminSessions,
+        Action::AdminTokens,
+        Action::AdminConfig,
+        Action::Bootstrap,
+        Action::RecoverAdmin,
+        Action::Logout,
+        Action::ChangeOwnPassword,
+        Action::ListOwnTokens,
+        Action::RevokeOwnToken,
+        Action::RevokeAllOwnTokens,
+    ];
+    for action in actions {
+        let expected_csrf = !matches!(action, Action::Read | Action::ListOwnTokens);
+        assert_eq!(action.requires_web_csrf(), expected_csrf, "{action:?}");
+        if !expected_csrf {
+            continue;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let request = OperationRequest {
+            action,
+            context: web_context(EMPTY_CSRF),
+            repo: "repo",
+            audit_action: "card.create",
+            target_type: "card",
+            target_id: Some("csrf-table-card"),
+            result: "ok",
+            reason: None,
+        };
+        let result = env.service.execute_operation(
+            &env.store,
+            &principal,
+            &request,
+            NOW + 2,
+            move |txn, audit| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                txn.create_card(
+                    audit,
+                    NewCard::new("csrf-table-card", "repo", "CSRF-TABLE", CardKind::Wave),
+                )?;
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(result, Err(AuthError::Forbidden)),
+            "{action:?} without CSRF must be Forbidden: {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{action:?} effect ran");
+    }
+    let view = env.store.read_view().unwrap();
+    assert!(view.card_by_id("csrf-table-card").unwrap().is_none());
+    drop(view);
+    let _ = &env.dir;
+}
+
+#[test]
+fn change_own_password_checks_csrf_before_current_password() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-csrf-pw",
+        "csrfpw",
+        "csrfpw-password-123",
+        UserRole::Operator,
+    );
+    let login = env
+        .service
+        .login_web(&env.store, "csrfpw", "csrfpw-password-123", PORT, NOW)
+        .expect("web login");
+    let principal = env
+        .service
+        .authenticate_session(&env.store, login.raw_token().expose(), NOW + 1)
+        .expect("principal");
+    let csrf = login.csrf_token(validated_host());
+    let csrf_values = [csrf.as_str()];
+    let t0 = NOW + 100;
+    // Missing CSRF always fails before current-password verification or throttle accounting.
+    for index in 0..7 {
+        let result = env.service.change_own_password(
+            &env.store,
+            &principal,
+            "wrong-current-password-123",
+            "new-csrfpw-password-123",
+            web_context(EMPTY_CSRF),
+            t0 + index,
+        );
+        assert!(matches!(result, Err(AuthError::Forbidden)));
+    }
+    let entries = audit_entries(&env);
+    assert!(!entries.iter().any(|entry| {
+        entry.action == "auth.change_password"
+            && entry.reason.as_deref() == Some("invalid_credentials")
+    }));
+    // CSRF denials consumed none of the 5 own-password failures.
+    for index in 0..5 {
+        let result = env.service.change_own_password(
+            &env.store,
+            &principal,
+            "wrong-current-password-123",
+            "new-csrfpw-password-123",
+            web_context(&csrf_values),
+            t0 + 100 + index,
+        );
+        assert!(
+            matches!(result, Err(AuthError::InvalidCredentials)),
+            "attempt {index}: {result:?}"
+        );
+    }
+    assert!(matches!(
+        env.service.change_own_password(
+            &env.store,
+            &principal,
+            "csrfpw-password-123",
+            "new-csrfpw-password-123",
+            web_context(&csrf_values),
+            t0 + 110,
+        ),
+        Err(AuthError::Throttled { .. })
+    ));
+    let _ = &env.dir;
+}
+
+#[test]
+fn admin_cli_failures_are_audited_aggregated_per_window() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-op-adminfail",
+        "opadminfail",
+        "opadminfail-password-123",
+        UserRole::Operator,
+    );
+    let admin_pat = env
+        .service
+        .login_cli(&env.store, "admin", &env.admin_password, NOW)
+        .expect("admin pat");
+    let raw_admin_pat = admin_pat.raw_token().expose().to_string();
+    let op_pat = env
+        .service
+        .login_cli(&env.store, "opadminfail", "opadminfail-password-123", NOW)
+        .expect("op pat");
+    let raw_op_pat = op_pat.raw_token().expose().to_string();
+    let mut wrong_key = env.key_bytes.clone();
+    wrong_key[0] ^= 0xff;
+    let t0 = NOW + 1000;
+    for index in 0..5 {
+        assert!(matches!(
+            env.service
+                .authenticate_admin_cli(&env.store, &wrong_key, &raw_admin_pat, t0 + index),
+            Err(AuthError::Forbidden)
+        ));
+    }
+    let admin_audits = |env: &AuthEnv| -> Vec<patrol_store::AuditEntry> {
+        audit_entries(env)
+            .into_iter()
+            .filter(|entry| entry.action == "auth.admin_cli" && entry.result == "denied")
+            .collect()
+    };
+    let audits = admin_audits(&env);
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].actor_id, "anonymous");
+    assert_eq!(audits[0].actor_kind, StoreActorKind::System);
+    assert_eq!(audits[0].origin, Origin::Cli);
+    assert_eq!(audits[0].target_type, "login");
+    assert_eq!(audits[0].reason.as_deref(), Some("invalid_admin_key"));
+    // Non-admin PAT with the right key is forbidden and aggregated in the same window.
+    for index in 0..5 {
+        assert!(matches!(
+            env.service.authenticate_admin_cli(
+                &env.store,
+                &env.key_bytes,
+                &raw_op_pat,
+                t0 + 10 + index
+            ),
+            Err(AuthError::Forbidden)
+        ));
+    }
+    assert_eq!(admin_audits(&env).len(), 1);
+    // A new 60s window emits a new audit record for the new failure reason.
+    let next_window = t0 + 60_000;
+    assert!(matches!(
+        env.service
+            .authenticate_admin_cli(&env.store, &env.key_bytes, &raw_op_pat, next_window),
+        Err(AuthError::Forbidden)
+    ));
+    let audits = admin_audits(&env);
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[1].reason.as_deref(), Some("invalid_admin_pat"));
+    assert_eq!(audits[1].origin, Origin::Cli);
+    assert!(env
+        .service
+        .authenticate_admin_cli(&env.store, &env.key_bytes, &raw_admin_pat, next_window + 1)
+        .is_ok());
+    let rendered = format!("{:?}", audit_entries(&env));
+    assert!(!rendered.contains(&raw_admin_pat));
+    assert!(!rendered.contains(&raw_op_pat));
+    assert!(!rendered.contains(&hex::encode(&env.key_bytes)));
+    let _ = &env.dir;
+}
+
+#[test]
+fn audit_origin_is_derived_from_credential_kind() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-origin-web",
+        "originweb",
+        "originweb-password-123",
+        UserRole::Operator,
+    );
+    let login = env
+        .service
+        .login_web(&env.store, "originweb", "originweb-password-123", PORT, NOW)
+        .expect("web login");
+    let principal = env
+        .service
+        .authenticate_session(&env.store, login.raw_token().expose(), NOW + 1)
+        .expect("principal");
+    let csrf = login.csrf_token(validated_host());
+    let csrf_values = [csrf.as_str()];
+    // A web session principal always derives Origin::Web for audit.
+    env.service
+        .logout(&env.store, &principal, web_context(&csrf_values), NOW + 2)
+        .expect("web logout");
+    let web_audit = audit_entries(&env)
+        .into_iter()
+        .find(|entry| entry.action == "auth.logout" && entry.result == "ok")
+        .expect("web logout audit");
+    assert_eq!(web_audit.origin, Origin::Web);
+    assert_eq!(web_audit.target_type, "session");
+
+    env.create_user(
+        "u-origin-cli",
+        "origincli",
+        "origincli-password-123",
+        UserRole::Operator,
+    );
+    let cli_pat = env
+        .service
+        .login_cli(&env.store, "origincli", "origincli-password-123", NOW + 3)
+        .expect("cli pat");
+    let cli_principal = env
+        .service
+        .authenticate_pat(&env.store, cli_pat.raw_token().expose(), NOW + 4)
+        .expect("cli principal");
+    // A PAT principal always derives Origin::Cli for audit even if a web host is present.
+    let cli_context_with_host = RequestContext {
+        host: Some(validated_host()),
+        csrf_values: EMPTY_CSRF,
+    };
+    env.service
+        .logout(&env.store, &cli_principal, cli_context_with_host, NOW + 5)
+        .expect("cli logout");
+    let cli_audit = audit_entries(&env)
+        .into_iter()
+        .find(|entry| {
+            entry.action == "auth.logout"
+                && entry.result == "ok"
+                && entry.actor_id == "u-origin-cli"
+        })
+        .expect("cli logout audit");
+    assert_eq!(cli_audit.origin, Origin::Cli);
+    assert_eq!(cli_audit.target_type, "token");
+    let _ = &env.dir;
+}
+
+#[test]
+fn pat_authentication_updates_last_used_at_for_cli_and_admin_cli() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-touch-pat",
+        "touchpat",
+        "touchpat-password-123",
+        UserRole::Operator,
+    );
+    let t0 = NOW + 5000;
+    let op_pat = env
+        .service
+        .login_cli(&env.store, "touchpat", "touchpat-password-123", t0)
+        .expect("op pat");
+    let raw_op = op_pat.raw_token().expose().to_string();
+    let op_token_id = op_pat.token().id.clone();
+    let admin_pat = env
+        .service
+        .login_cli(&env.store, "admin", &env.admin_password, t0)
+        .expect("admin pat");
+    let raw_admin = admin_pat.raw_token().expose().to_string();
+    let admin_token_id = admin_pat.token().id.clone();
+    let audits_before = audit_entries(&env).len();
+    assert!(env
+        .service
+        .authenticate_pat(&env.store, &raw_op, t0 + 1)
+        .is_ok());
+    let view = env.store.read_view().unwrap();
+    assert_eq!(
+        view.token_by_id(&op_token_id)
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        None
+    );
+    drop(view);
+    assert!(env
+        .service
+        .authenticate_pat(&env.store, &raw_op, t0 + TOUCH_INTERVAL_MS)
+        .is_ok());
+    let view = env.store.read_view().unwrap();
+    assert_eq!(
+        view.token_by_id(&op_token_id)
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        Some(t0 + TOUCH_INTERVAL_MS)
+    );
+    drop(view);
+    assert!(env
+        .service
+        .authenticate_pat(&env.store, &raw_op, t0 + TOUCH_INTERVAL_MS + 1)
+        .is_ok());
+    let view = env.store.read_view().unwrap();
+    assert_eq!(
+        view.token_by_id(&op_token_id)
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        Some(t0 + TOUCH_INTERVAL_MS)
+    );
+    assert_eq!(
+        view.token_by_id(&admin_token_id)
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        None
+    );
+    drop(view);
+    assert!(env
+        .service
+        .authenticate_admin_cli(&env.store, &env.key_bytes, &raw_admin, t0 + 1)
+        .is_ok());
+    let view = env.store.read_view().unwrap();
+    assert_eq!(
+        view.token_by_id(&admin_token_id)
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        None
+    );
+    drop(view);
+    assert!(env
+        .service
+        .authenticate_admin_cli(
+            &env.store,
+            &env.key_bytes,
+            &raw_admin,
+            t0 + TOUCH_INTERVAL_MS
+        )
+        .is_ok());
+    let view = env.store.read_view().unwrap();
+    assert_eq!(
+        view.token_by_id(&admin_token_id)
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        Some(t0 + TOUCH_INTERVAL_MS)
+    );
+    drop(view);
+    // Touch on authenticate does not write audit rows.
+    let non_verify_audits: Vec<_> = audit_entries(&env)
+        .into_iter()
+        .skip(audits_before)
+        .filter(|entry| entry.action != "auth.login.cli")
+        .collect();
+    assert!(non_verify_audits.is_empty());
+    let _ = &env.dir;
+}
+
+#[test]
+fn cli_login_success_clears_account_failures() {
+    let env = AuthEnv::new();
+    env.create_user(
+        "u-cli-clear",
+        "clicear",
+        "clicear-password-123",
+        UserRole::Operator,
+    );
+    let t0 = NOW + 6000;
+    for index in 0..4 {
+        assert!(matches!(
+            env.service
+                .login_cli(&env.store, "clicear", "wrong-clicear-123", t0 + index),
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    env.service
+        .login_cli(&env.store, "clicear", "clicear-password-123", t0 + 5)
+        .expect("correct cli login clears failures");
+    for index in 0..4 {
+        assert!(matches!(
+            env.service
+                .login_cli(&env.store, "clicear", "wrong-clicear-123", t0 + 10 + index),
+            Err(AuthError::InvalidCredentials)
+        ));
+    }
+    env.service
+        .login_cli(&env.store, "clicear", "clicear-password-123", t0 + 20)
+        .expect("another correct cli login after four more failures");
     let _ = &env.dir;
 }

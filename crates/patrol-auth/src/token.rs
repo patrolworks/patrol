@@ -9,7 +9,10 @@ pub const SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
 pub const SESSION_IDLE_TIMEOUT_MS: i64 = 60 * 60 * 1000;
 pub const MAX_SESSIONS_PER_USER: usize = 10;
 pub const PAT_PREFIX: &str = "patrol_pat_";
+/// Default PAT lifetime (90 days) when `NewPat.expires_at` is `None`.
 pub const PAT_DEFAULT_TTL_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+/// Maximum PAT lifetime accepted by `create_pat` (90 days); longer explicit expirations are invalid.
+pub const PAT_MAX_TTL_MS: i64 = PAT_DEFAULT_TTL_MS;
 
 pub fn random_hex_bytes(bytes: usize) -> Result<String, AuthError> {
     let mut buffer = vec![0u8; bytes];

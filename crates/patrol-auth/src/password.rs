@@ -131,6 +131,26 @@ impl Drop for Argon2Permit {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_verify_calls() {
+    VERIFY_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn verify_call_count() -> usize {
+    VERIFY_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+fn record_verify_call() {
+    VERIFY_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+}
+
 fn gate() -> &'static Argon2Gate {
     static GATE: OnceLock<Argon2Gate> = OnceLock::new();
     GATE.get_or_init(Argon2Gate::new)
@@ -206,6 +226,8 @@ impl PasswordHasher {
             return Ok(false);
         }
         let mut secret = Zeroizing::new(password.as_bytes().to_vec());
+        #[cfg(test)]
+        record_verify_call();
         let _permit = gate().acquire();
         let verified = Argon2::default()
             .verify_password(secret.as_slice(), &parsed)
@@ -261,13 +283,62 @@ mod tests {
 
     #[test]
     fn global_argon2_gate_allows_at_most_two_concurrent_permits() {
-        let first = gate().try_acquire().expect("first permit");
-        let second = gate().try_acquire().expect("second permit");
+        let first = gate().acquire();
+        let second = gate().acquire();
         assert!(gate().try_acquire().is_none());
         drop(first);
-        assert!(gate().try_acquire().is_some());
-        drop(second);
         let third = gate().try_acquire().expect("permit after release");
+        drop(second);
+        drop(third);
+    }
+
+    #[test]
+    fn hash_and_verify_both_wait_for_global_argon2_gate() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+        let config = Argon2Config::new(8, 1, 1).expect("config");
+        let hasher = PasswordHasher::new(config);
+        let phc = hasher.hash("gate-test-password-123").expect("phc");
+        let first = gate().acquire();
+        let second = gate().acquire();
+        let (tx, rx) = mpsc::channel();
+        let hash_hasher = hasher.clone();
+        let hash_thread = thread::spawn(move || {
+            let ok = hash_hasher
+                .hash("gate-test-password-456")
+                .map(|value| !value.is_empty())
+                .unwrap_or(false);
+            tx.send(ok).expect("send hash");
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "hash must wait while both Argon2 permits are held"
+        );
+        drop(first);
+        assert!(rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("hash completes after one permit is released"));
+        hash_thread.join().expect("join hash");
+        let third = gate().acquire();
+        let (tx, rx) = mpsc::channel();
+        let verify_hasher = hasher.clone();
+        let verify_phc = phc.clone();
+        let verify_thread = thread::spawn(move || {
+            let ok = verify_hasher
+                .verify("gate-test-password-123", &verify_phc)
+                .unwrap_or(false);
+            tx.send(ok).expect("send verify");
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "verify must wait while both Argon2 permits are held"
+        );
+        drop(second);
+        assert!(rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("verify completes after one permit is released"));
+        verify_thread.join().expect("join verify");
         drop(third);
     }
 

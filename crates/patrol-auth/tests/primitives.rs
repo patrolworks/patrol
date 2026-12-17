@@ -6,6 +6,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use patrol_store::StoreError;
+
 use patrol_auth::{
     authorize, csrf_token, generate_pat_token, generate_session_token, hash_password, hash_token,
     is_valid_pat, is_valid_session_token, reject_preflight, session_cookie_header,
@@ -13,8 +15,9 @@ use patrol_auth::{
     validate_host, validate_login_headers, validate_mutation_headers, validate_origin_optional_sse,
     validate_origin_required, validate_password, validate_sse_headers, verify_csrf,
     verify_password, Action, ActorKind, AdminKey, Argon2Config, AuthError, PasswordHasher,
-    Principal, Throttle, ThrottleScope, ACCOUNT_WINDOW_MS, ADMIN_KEY_BYTES, ADMIN_KEY_FILENAME,
-    GLOBAL_WINDOW_MS, PAT_DEFAULT_TTL_MS, PAT_PREFIX, SESSION_IDLE_TIMEOUT_MS, SESSION_TTL_MS,
+    Principal, Throttle, ThrottleScope, ValidatedHost, ACCOUNT_WINDOW_MS, ADMIN_KEY_BYTES,
+    ADMIN_KEY_FILENAME, GLOBAL_WINDOW_MS, PAT_DEFAULT_TTL_MS, PAT_PREFIX, SESSION_IDLE_TIMEOUT_MS,
+    SESSION_TTL_MS,
 };
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -256,25 +259,28 @@ fn host_origin_content_type_sse_and_no_cors_preflight() {
 #[test]
 fn csrf_formula_is_bound_to_host_and_session_and_verified_constant_time() {
     use sha2::{Digest, Sha256};
-    let host = "localhost:8080";
+    let host_value = "localhost:8080";
+    let host = ValidatedHost::parse(host_value, 8080).expect("validated host");
+    let other_host = ValidatedHost::parse("127.0.0.1:8080", 8080).expect("other host");
+    let port_host = ValidatedHost::parse("localhost:8081", 8081).expect("other port host");
     let raw_session = "0123456789abcdef".repeat(4);
     let mut manual = Sha256::new();
     manual.update(b"patrol-csrf-v1\0");
-    manual.update(host.as_bytes());
+    manual.update(host_value.as_bytes());
     manual.update(b"\0");
     manual.update(raw_session.as_bytes());
     let expected = hex::encode(manual.finalize());
-    let token = csrf_token(host, &raw_session);
+    let token = csrf_token(&host, &raw_session);
     assert_eq!(token, expected);
     assert_eq!(token.len(), 64);
-    assert!(verify_csrf(host, &raw_session, &[token.as_str()]).is_ok());
+    assert!(verify_csrf(&host, &raw_session, &[token.as_str()]).is_ok());
     // Rotates with session and host.
     let other_raw = "abcdef0123456789".repeat(4);
-    assert_ne!(token, csrf_token(host, &other_raw));
-    assert_ne!(token, csrf_token("127.0.0.1:8080", &raw_session));
+    assert_ne!(token, csrf_token(&host, &other_raw));
+    assert_ne!(token, csrf_token(&other_host, &raw_session));
     // Absent/empty/wrong/other session/other host/duplicate/non-hex rejected.
-    let other_csrf = csrf_token(host, &other_raw);
-    let other_host_csrf = csrf_token("localhost:8081", &raw_session);
+    let other_csrf = csrf_token(&host, &other_raw);
+    let other_host_csrf = csrf_token(&port_host, &raw_session);
     let non_hex = "z".repeat(64);
     let wrong_digest = format!("{}00", "0123456789abcdef".repeat(4));
     let wrong_digest = &wrong_digest[..64];
@@ -290,11 +296,14 @@ fn csrf_formula_is_bound_to_host_and_session_and_verified_constant_time() {
     ];
     for values in &values_list {
         assert!(
-            verify_csrf(host, &raw_session, values).is_err(),
+            verify_csrf(&host, &raw_session, values).is_err(),
             "CSRF accepted: {values:?}"
         );
     }
-    assert!(verify_csrf("localhost:8080", &other_raw, &[token.as_str()]).is_err());
+    assert!(verify_csrf(&host, &other_raw, &[token.as_str()]).is_err());
+    // CSRF host cannot be an arbitrary unvalidated string.
+    assert!(ValidatedHost::parse("evil.example", 8080).is_err());
+    assert!(ValidatedHost::parse("localhost:8081", 8080).is_err());
 }
 #[test]
 fn session_cookie_name_port_attributes_and_injection_rejection() {
@@ -441,36 +450,43 @@ fn admin_key_file_is_0600_single_link_32_bytes_and_rotation_invalidates_old_key(
 
 #[test]
 fn throttle_account_global_capacity_clock_back_and_audit_aggregation() {
+    fn fail_attempt(throttle: &Throttle, key: &str, now: i64) {
+        throttle
+            .reserve(key, now)
+            .expect("reserve")
+            .confirm_failure();
+    }
     let t0 = 5_000_000_i64;
     let throttle = Throttle::new();
     for _ in 0..5 {
-        throttle.check("alice", t0).unwrap();
-        throttle.record_failure("alice", t0).unwrap();
+        fail_attempt(&throttle, "alice", t0);
     }
-    let block = throttle.check("alice", t0 + 1).expect_err("blocked");
+    let block = throttle.reserve("alice", t0 + 1).expect_err("blocked");
     assert_eq!(block.scope, ThrottleScope::Account);
     assert_eq!(block.retry_after_ms, ACCOUNT_WINDOW_MS - 1);
     assert!(throttle.note_throttle_audit("alice", t0 + 1, ThrottleScope::Account));
     // Same block/window does not emit audit again and does not renew deadline.
     assert!(!throttle.note_throttle_audit("alice", t0 + 2, ThrottleScope::Account));
     let later = throttle
-        .check("alice", t0 + 14 * 60 * 1000)
+        .reserve("alice", t0 + 14 * 60 * 1000)
         .expect_err("still blocked");
     assert_eq!(later.retry_after_ms, 60 * 1000);
     // Other account not blocked by alice.
-    throttle.check("bob", t0 + 1).unwrap();
+    throttle.reserve("bob", t0 + 1).expect("bob").release();
     // Window expiry releases.
-    throttle.check("alice", t0 + ACCOUNT_WINDOW_MS).unwrap();
+    throttle
+        .reserve("alice", t0 + ACCOUNT_WINDOW_MS)
+        .expect("expired")
+        .release();
     throttle.record_success("alice");
     // Clock back does not unblock early.
     let t1 = 9_000_000_i64;
     let throttle2 = Throttle::new();
     for _ in 0..5 {
-        throttle2.check("carol", t1).unwrap();
-        throttle2.record_failure("carol", t1).unwrap();
+        fail_attempt(&throttle2, "carol", t1);
     }
     let back = throttle2
-        .check("carol", t1 - 500_000)
+        .reserve("carol", t1 - 500_000)
         .expect_err("monotonic");
     assert_eq!(back.scope, ThrottleScope::Account);
     assert_eq!(back.retry_after_ms, ACCOUNT_WINDOW_MS);
@@ -478,29 +494,37 @@ fn throttle_account_global_capacity_clock_back_and_audit_aggregation() {
     let t2 = 12_000_000_i64;
     let throttle3 = Throttle::new();
     for index in 0..60 {
-        let key = format!("g-{index}");
-        throttle3.check(&key, t2).unwrap();
-        throttle3.record_failure(&key, t2).unwrap();
+        fail_attempt(&throttle3, &format!("g-{index}"), t2);
     }
     let global = throttle3
-        .check("g-new", t2 + 1000)
+        .reserve("g-new", t2 + 1000)
         .expect_err("global block");
     assert_eq!(global.scope, ThrottleScope::Global);
     assert_eq!(global.retry_after_ms, GLOBAL_WINDOW_MS - 1000);
-    assert!(throttle3.check("g-new", t2 + GLOBAL_WINDOW_MS).is_ok());
-    // Capacity 4096: reject new key without evicting existing active block.
+    assert!(throttle3.note_throttle_audit("g-new", t2 + 1000, ThrottleScope::Global));
+    assert!(!throttle3.note_throttle_audit("g-other", t2 + 1001, ThrottleScope::Global));
+    throttle3
+        .reserve("g-new", t2 + GLOBAL_WINDOW_MS)
+        .expect("global reset")
+        .release();
+    // Full map: idle (zero-failure) entries are discarded for a new key; an active block is kept.
     let t3 = 15_000_000_i64;
     let throttle4 = Throttle::new();
     for _ in 0..5 {
-        throttle4.check("blocked", t3).unwrap();
-        throttle4.record_failure("blocked", t3).unwrap();
+        fail_attempt(&throttle4, "blocked", t3);
     }
     for index in 0..(patrol_auth::MAX_TRACKED_ACCOUNTS - 1) {
-        throttle4.check(&format!("fill-{index}"), t3).unwrap();
+        let key = format!("idle-{index}");
+        throttle4.reserve(&key, t3).expect("fill").release();
     }
-    let capacity = throttle4.check("brand-new", t3).expect_err("capacity");
-    assert_eq!(capacity.scope, ThrottleScope::Capacity);
-    assert!(throttle4.check("blocked", t3).expect_err("still").scope == ThrottleScope::Account);
+    throttle4
+        .reserve("brand-new", t3)
+        .expect("idle entries discarded")
+        .release();
+    assert_eq!(
+        throttle4.reserve("blocked", t3).expect_err("still").scope,
+        ThrottleScope::Account
+    );
 }
 
 #[test]
@@ -531,4 +555,62 @@ fn policy_system_principal_and_public_error_status_codes() {
         AuthError::Throttled { retry_after_ms: 1 }.status_code(),
         429
     );
+    assert_eq!(AuthError::Validation("bad".to_string()).status_code(), 400);
+    assert_eq!(AuthError::Crypto.status_code(), 500);
+    // Store errors map to precise HTTP statuses instead of a blanket 500.
+    assert_eq!(
+        AuthError::Store(StoreError::NotFound("user".to_string())).status_code(),
+        404
+    );
+    assert_eq!(
+        AuthError::Store(StoreError::Validation("same role".to_string())).status_code(),
+        400
+    );
+    assert_eq!(
+        AuthError::Store(StoreError::Conflict("exists".to_string())).status_code(),
+        409
+    );
+    assert_eq!(
+        AuthError::Store(StoreError::Denied("forbidden".to_string())).status_code(),
+        403
+    );
+    for unavailable in [
+        StoreError::Locked,
+        StoreError::Busy,
+        StoreError::BackupBusy,
+        StoreError::ReaderLimit { max: 4 },
+        StoreError::WriterClosed,
+    ] {
+        assert_eq!(AuthError::Store(unavailable).status_code(), 503);
+    }
+    for internal in [
+        StoreError::TransactionFailed,
+        StoreError::WriterPanic,
+        StoreError::Database("internal".to_string()),
+        StoreError::Corrupt("internal".to_string()),
+        StoreError::Io(std::io::Error::other("io")),
+    ] {
+        assert_eq!(AuthError::Store(internal).status_code(), 500);
+    }
+    // Complete table of CSRF requirements for web sessions over every closed Action variant.
+    let all_actions = [
+        Action::Read,
+        Action::Command,
+        Action::Approve,
+        Action::AdminUsers,
+        Action::AdminSessions,
+        Action::AdminTokens,
+        Action::AdminConfig,
+        Action::Bootstrap,
+        Action::RecoverAdmin,
+        Action::Logout,
+        Action::ChangeOwnPassword,
+        Action::ListOwnTokens,
+        Action::RevokeOwnToken,
+        Action::RevokeAllOwnTokens,
+    ];
+    for action in all_actions {
+        let expected = !matches!(action, Action::Read | Action::ListOwnTokens);
+        assert_eq!(action.requires_web_csrf(), expected, "{action:?}");
+    }
 }

@@ -16,7 +16,7 @@ pub use error::AuthError;
 pub use headers::{
     csrf_token, reject_preflight, validate_content_type_json, validate_host,
     validate_login_headers, validate_mutation_headers, validate_origin_optional_sse,
-    validate_origin_required, validate_sse_headers, verify_csrf,
+    validate_origin_required, validate_sse_headers, verify_csrf, ValidatedHost,
 };
 pub use password::{
     hash_password, validate_password, verify_password, Argon2Config, PasswordHasher,
@@ -31,11 +31,12 @@ pub use service::{
     VerifiedPasswordChange, WebLogin,
 };
 pub use throttle::{
-    Throttle, ThrottleBlock, ThrottleScope, ACCOUNT_MAX_FAILURES, ACCOUNT_WINDOW_MS,
-    GLOBAL_MAX_FAILURES, GLOBAL_WINDOW_MS, MAX_TRACKED_ACCOUNTS,
+    Throttle, ThrottleBlock, ThrottlePermit, ThrottleScope, ACCOUNT_MAX_FAILURES,
+    ACCOUNT_WINDOW_MS, GLOBAL_MAX_FAILURES, GLOBAL_WINDOW_MS, MAX_TRACKED_ACCOUNTS,
 };
 pub use token::{
     generate_pat_token, generate_session_token, hash_token, is_valid_pat, is_valid_session_token,
     session_cookie_header, session_cookie_name, session_idle_expired, token_expiry_expired,
-    MAX_SESSIONS_PER_USER, PAT_DEFAULT_TTL_MS, PAT_PREFIX, SESSION_IDLE_TIMEOUT_MS, SESSION_TTL_MS,
+    MAX_SESSIONS_PER_USER, PAT_DEFAULT_TTL_MS, PAT_MAX_TTL_MS, PAT_PREFIX, SESSION_IDLE_TIMEOUT_MS,
+    SESSION_TTL_MS,
 };
