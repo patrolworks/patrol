@@ -860,6 +860,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
             observed_active,
             "cycle {cycle}: did not observe a worker-claimed execution before SIGKILL"
         );
+        let admin_key_hex_log = daemon.admin_key_hex();
         let status = daemon.terminate_kill();
         assert!(!status.success(), "SIGKILL child must not exit cleanly");
         #[cfg(unix)]
@@ -867,6 +868,14 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
             status.code().is_none(),
             "expected signal termination: {status:?}"
         );
+        let kill_log = daemon.log();
+        assert!(
+            !kill_log.is_empty() && kill_log.contains("patrol-server listening on"),
+            "SIGKILL cycle {cycle}: captured server log is empty/missing real output"
+        );
+        assert!(!kill_log.contains(&op1));
+        assert!(!kill_log.contains(OPERATOR_PASSWORD));
+        assert!(!kill_log.contains(&admin_key_hex_log));
         let inflight_result = inflight.join().unwrap();
         match inflight_result {
             Ok(bytes) => {
@@ -926,6 +935,13 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         drop(sse);
         let clean_status = recovered_daemon.terminate_graceful();
         assert!(clean_status.success());
+        let recovered_log = recovered_daemon.log();
+        assert!(
+            !recovered_log.is_empty() && recovered_log.contains("patrol-server listening on"),
+            "recovered daemon log must contain real server output"
+        );
+        assert!(!recovered_log.contains(&recovered_op1));
+        assert!(!recovered_log.contains(OPERATOR_PASSWORD));
 
         let store = Store::open(PatrolStoreConfig::new(&state), now_ms()).unwrap();
         let view = store.read_view().unwrap();
@@ -1113,6 +1129,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
+#[must_use]
 fn scan_bytes(
     label: &str,
     bytes: &[u8],
@@ -1378,6 +1395,56 @@ fn canary_scanner_positive_control_fixture() {
     assert!(
         !scan_bytes("positive.stdout", &output.stdout, &canaries, false, None).is_empty(),
         "scanner missed planted stdout canary"
+    );
+    // Real Daemon log path positive: captured log is non-empty with real server output both
+    // live and after termination, and the shared streaming log capture path finds a planted
+    // canary on stdout+stderr (not just a hand-written file).
+    let daemon_dir = TestDir::new("positive-daemon-log");
+    let daemon_state = daemon_dir.state();
+    seed_users(&daemon_state);
+    let mut positive_daemon = Daemon::start(&daemon_state);
+    let live_log = positive_daemon.log();
+    assert!(
+        live_log.contains("patrol-server listening on"),
+        "live daemon log must stream real server output, got {live_log:?}"
+    );
+    let status = positive_daemon.terminate_graceful();
+    assert!(status.success());
+    let finished_log = positive_daemon.log();
+    assert!(
+        finished_log.contains("patrol-server listening on"),
+        "finished daemon log must retain real server output, got {finished_log:?}"
+    );
+    let mut log_probe = Command::new("sh");
+    log_probe.args([
+        "-c",
+        &format!("printf '%s\\n' '{canary_text}'; printf '%s\\n' '{canary_text}' >&2"),
+    ]);
+    let (probe_status, captured_log) = capture_command_log(log_probe);
+    assert!(probe_status.success());
+    assert!(
+        !scan_bytes(
+            "positive.daemon-log-path",
+            captured_log.as_bytes(),
+            &canaries,
+            false,
+            None
+        )
+        .is_empty(),
+        "shared daemon log capture path must detect planted stdout/stderr canary"
+    );
+    // Real argv surface positive: planted canary in argv text is detected by the same scanner.
+    let planted_argv = format!("patrol add --token-file {canary_text}");
+    assert!(
+        !scan_bytes(
+            "positive.argv",
+            planted_argv.as_bytes(),
+            &canaries,
+            false,
+            None
+        )
+        .is_empty(),
+        "argv scanner must detect planted canary"
     );
     // Variant coverage: base64/percent/sha256/hmac representations are all detectable.
     for label in [
@@ -1720,30 +1787,49 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         "--request-id".to_string(),
         "canary-cli-add".to_string(),
     ];
-    let add_arg_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
     argvs.push(add_args.clone());
-    let cli_add = run_cli_bin(&add_arg_refs);
+    let capture_argv_file = dir.path.join("captured-cli-argv.txt");
+    let wrapper = dir.path.join("capture-cli-argv.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec '{}' \"$@\"\n",
+            capture_argv_file.display(),
+            patrol_bin()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let cli_add = Command::new(&wrapper)
+        .args(&add_args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run captured CLI wrapper");
     assert!(
         cli_add.status.success(),
         "{}",
         String::from_utf8_lossy(&cli_add.stderr)
     );
     scan_cli_output("cli_add", &cli_add, &canaries);
+    let captured_cli_argv = fs::read(&capture_argv_file).unwrap();
+    assert!(
+        String::from_utf8_lossy(&captured_cli_argv).lines().next() == Some("add"),
+        "real CLI argv capture missing first arg"
+    );
+    assert_bytes_clean("real_cli_argv", &captured_cli_argv, &canaries, false);
 
     // Live process argv (ps) and server log surfaces.
     let ps_out = Command::new("ps")
         .args(["-p", &daemon.pid().to_string(), "-o", "command="])
         .output()
         .expect("ps");
-    scan_bytes("daemon_argv", &ps_out.stdout, &canaries, false, None);
+    assert_bytes_clean("daemon_argv", &ps_out.stdout, &canaries, false);
+    assert!(
+        String::from_utf8_lossy(&ps_out.stdout).contains("patrol-server"),
+        "ps must expose the real daemon argv for scanning"
+    );
     for argv in &argvs {
-        scan_bytes(
-            "cli_argv",
-            argv.join(" ").as_bytes(),
-            &canaries,
-            false,
-            None,
-        );
+        assert_text_clean("cli_argv_constructed", &argv.join(" "), &canaries);
     }
 
     // Live DB/WAL/SHM and fake-effects raw surfaces while daemon is alive.
@@ -1790,10 +1876,14 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         None,
     );
 
-    let server_log = daemon.log();
-    assert_text_clean("server.log", &server_log, &canaries);
     let status = daemon.terminate_graceful();
     assert!(status.success());
+    let server_log = daemon.log();
+    assert!(
+        !server_log.is_empty() && server_log.contains("patrol-server listening on"),
+        "captured server log must include real daemon output, got {server_log:?}"
+    );
+    assert_text_clean("server.log", &server_log, &canaries);
 
     // Admin key file exception: raw 32 bytes allowed only there; no encoded/hash variants.
     let key_meta = fs::symlink_metadata(state.join("admin.key")).unwrap();
