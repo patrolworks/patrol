@@ -361,6 +361,8 @@ pub(crate) fn audit_from_row(row: &Row<'_>) -> rusqlite::Result<AuditEntry> {
     })
 }
 
+// Each typed read method below runs a short BEGIN DEFERRED/COMMIT/ROLLBACK transaction
+// individually; it is not a multi-call snapshot across method invocations.
 impl Reader<'_> {
     fn with_read<T>(
         &self,

@@ -213,8 +213,8 @@ impl Drop for Store {
     }
 }
 
-/// Opaque read-only reader connection. No raw `Connection` or `Transaction` is exposed; typed
-/// read views arrive in R1.4.2.
+/// Opaque read-only reader connection. No raw `Connection` or `Transaction` is exposed; each
+/// typed `ReadView` method opens and closes its own short read transaction.
 pub struct Reader<'a> {
     conn: Connection,
     active: &'a AtomicUsize,
@@ -230,7 +230,8 @@ impl Reader<'_> {
     }
 }
 
-/// Typed read-only snapshot view (alias of the opaque `Reader`).
+/// Typed read-only view (alias of the opaque `Reader`). Each read method runs its own short
+/// `BEGIN DEFERRED` transaction; this is not a multi-call snapshot across separate method calls.
 pub type ReadView<'a> = Reader<'a>;
 
 impl Drop for Reader<'_> {

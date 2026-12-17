@@ -298,6 +298,11 @@ impl ActorContext {
         validate_non_empty("actor_kind", self.actor_kind.as_str())?;
         if let Some(value) = &self.session_or_token_id {
             validate_non_empty("session_or_token_id", value)?;
+            if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(crate::StoreError::Validation(
+                    "session_or_token_id must be an opaque id, not a 64-char hex hash".to_string(),
+                ));
+            }
         }
         if let Some(value) = &self.request_id {
             validate_non_empty("request_id", value)?;
@@ -502,6 +507,13 @@ pub struct NewOutbox {
     pub payload: String,
 }
 
+/// Explicit resolution of an `uncertain` outbox entry after reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboxResolution {
+    Done { result: String },
+    Retry,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ArtifactMeta {
     pub id: String,
@@ -590,12 +602,9 @@ pub struct Selection {
 pub struct NewSelection {
     pub id: String,
     pub card_id: String,
-    pub initiator_id: String,
     pub revision: String,
     pub revision_sha256: String,
     pub digest: String,
-    pub approver_id: Option<String>,
-    pub self_approved: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -617,12 +626,9 @@ pub struct NewApproval {
     pub id: String,
     pub selection_id: String,
     pub card_id: String,
-    pub initiator_id: String,
-    pub approver_id: String,
     pub revision: String,
     pub revision_sha256: String,
     pub digest: String,
-    pub self_approved: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -768,6 +774,15 @@ pub struct NewExecution {
     pub candidate_sha: Option<String>,
     pub state: ExecState,
     pub dispatch_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionUpdate {
+    pub id: String,
+    pub expected_state: ExecState,
+    pub state: ExecState,
+    pub result_status: Option<String>,
+    pub candidate_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

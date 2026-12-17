@@ -13,11 +13,11 @@ use crate::error::map_sqlite;
 use crate::security::{DB_FILENAME, LOCK_FILENAME, WAL_FILENAME};
 use crate::{
     restore_backup, sha256_hex, ActorContext, ActorKind, Artifact, ArtifactMeta, AuditRecord, Card,
-    CardKind, CardState, CardUpdate, ExecState, Execution, NewApproval, NewArtifact, NewCard,
-    NewExecution, NewOutbox, NewProblem, NewQuota, NewQuotaClosure, NewQuotaHold, NewReceipt,
-    NewScore, NewSelection, NewSession, NewToken, NewUser, Origin, OutboxEntry, OutboxStatus,
-    RequestInput, Session, Stage, Store, StoreConfig, StoreError, Token, User, UserRole,
-    MAX_ARTIFACT_BYTES,
+    CardKind, CardState, CardUpdate, ExecState, Execution, ExecutionUpdate, NewApproval,
+    NewArtifact, NewCard, NewExecution, NewOutbox, NewProblem, NewQuota, NewQuotaClosure,
+    NewQuotaHold, NewReceipt, NewScore, NewSelection, NewSession, NewToken, NewUser, Origin,
+    OutboxEntry, OutboxResolution, OutboxStatus, RequestInput, Session, Stage, Store, StoreConfig,
+    StoreError, Token, User, UserRole, WriteTxn, MAX_ARTIFACT_BYTES,
 };
 use rusqlite::params;
 
@@ -446,29 +446,33 @@ fn requests_replay_conflict_origin_and_atomicity() {
         id: "req-1".to_string(),
         request_id: "rq-1".to_string(),
         card_id: Some("req-card".to_string()),
-        action: "set-payload".to_string(),
+        action: "approve".to_string(),
         expected_version: Some(1),
-        payload: "payload-one".to_string(),
+        payload: r#"{"decision":"yes"}"#.to_string(),
     };
     let actor_clone = actor.clone();
     let audit1 = make_audit("audit-req-1", "request.apply", "request", "ok");
     let input_first = input.clone();
     let first = store
         .write(actor_clone, NOW, move |txn| {
-            txn.execute_request(&audit1, input_first)
+            txn.execute_request(&audit1, input_first, "approved", None, |_| Ok(()))
         })
         .expect("first request");
     assert!(!first.replayed);
-    assert_eq!(first.request.payload_sha256, sha256_hex(b"payload-one"));
-    assert_eq!(first.request.result.as_deref(), Some("version=2"));
+    assert_eq!(
+        first.request.payload_sha256,
+        sha256_hex(br#"{"decision":"yes"}"#)
+    );
+    assert_eq!(first.request.result.as_deref(), Some("approved"));
     assert_eq!(first.request.status, "done");
     assert_eq!(first.request.origin, Origin::Cli);
     assert_eq!(first.request.completed_at, Some(NOW));
     let view = store.read_view().unwrap();
-    assert_eq!(view.card_by_id("req-card").unwrap().unwrap().version, 2);
+    let card = view.card_by_id("req-card").unwrap().unwrap();
+    assert_eq!(card.version, 2);
     assert_eq!(
-        view.card_by_id("req-card").unwrap().unwrap().payload,
-        "payload-one"
+        card.payload, "{}",
+        "request must not overwrite card payload with command payload"
     );
     assert_eq!(
         view.audit_entries().unwrap().len(),
@@ -477,17 +481,30 @@ fn requests_replay_conflict_origin_and_atomicity() {
     );
     drop(view);
 
-    // Replay: same actor/request_id/intent returns the stored record without applying effects/audit.
+    // Replay: same actor/request_id/intent returns the persisted result and does not run the
+    // effect closure, CAS, audit or rewrite the stored result.
+    let effect_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut replay_input = input.clone();
     replay_input.id = "req-replay-id".to_string();
     let actor_clone = actor.clone();
     let replay_audit = make_audit("audit-req-replay", "request.apply", "request", "ok");
+    let effect_calls_for_replay = Arc::clone(&effect_calls);
     let replay = store
         .write(actor_clone, LATER, move |txn| {
-            txn.execute_request(&replay_audit, replay_input)
+            txn.execute_request(
+                &replay_audit,
+                replay_input,
+                "different-result",
+                None,
+                move |_| {
+                    effect_calls_for_replay.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
         })
         .expect("replay");
     assert!(replay.replayed);
+    assert_eq!(effect_calls.load(Ordering::SeqCst), 0);
     assert_eq!(replay.request.id, "req-1");
     assert_eq!(replay.request.result, first.request.result);
     assert_eq!(count_rows(&store, "requests"), 1);
@@ -531,7 +548,9 @@ fn requests_replay_conflict_origin_and_atomicity() {
             "ok",
         );
         let result = store.write(actor_clone, LATER, move |txn| {
-            txn.execute_request(&conflict_audit, conflicting)
+            txn.execute_request(&conflict_audit, conflicting, "must-not-store", None, |_| {
+                Ok(())
+            })
         });
         assert!(
             matches!(result, Err(StoreError::Conflict(_))),
@@ -558,12 +577,12 @@ fn requests_replay_conflict_origin_and_atomicity() {
         id: "req-stale".to_string(),
         request_id: "rq-stale".to_string(),
         card_id: Some("req-card".to_string()),
-        action: "set-payload".to_string(),
+        action: "approve".to_string(),
         expected_version: Some(1),
         payload: "stale".to_string(),
     };
     let result = store.write(actor_clone, LATER, move |txn| {
-        txn.execute_request(&stale_audit, stale)
+        txn.execute_request(&stale_audit, stale, "stale-result", None, |_| Ok(()))
     });
     assert!(matches!(result, Err(StoreError::Conflict(_))));
     assert_eq!(count_rows(&store, "requests"), 1);
@@ -576,16 +595,17 @@ fn requests_replay_conflict_origin_and_atomicity() {
         id: "req-missing".to_string(),
         request_id: "rq-missing".to_string(),
         card_id: Some("missing".to_string()),
-        action: "set-payload".to_string(),
+        action: "approve".to_string(),
         expected_version: Some(1),
         payload: "x".to_string(),
     };
     let result = store.write(actor_clone, LATER, move |txn| {
-        txn.execute_request(&missing_audit, missing)
+        txn.execute_request(&missing_audit, missing, "missing-result", None, |_| Ok(()))
     });
     assert!(matches!(result, Err(StoreError::NotFound(_))));
 
-    // request+card+outbox+audit atomic success and rollback on duplicate outbox key.
+    // Fresh request + effect outbox + audits in one transaction; replay skips effect closure and
+    // must not conflict on the already used dispatch_key.
     let actor_clone = actor.clone();
     let combo_audit1 = make_audit("audit-combo-request", "request.apply", "request", "ok");
     let combo_audit2 = make_audit("audit-combo-outbox", "outbox.enqueue", "outbox", "ok");
@@ -593,7 +613,7 @@ fn requests_replay_conflict_origin_and_atomicity() {
         id: "req-combo".to_string(),
         request_id: "rq-combo".to_string(),
         card_id: Some("req-card".to_string()),
-        action: "set-payload".to_string(),
+        action: "approve".to_string(),
         expected_version: Some(2),
         payload: "payload-two".to_string(),
     };
@@ -603,22 +623,82 @@ fn requests_replay_conflict_origin_and_atomicity() {
         effect_type: "notify".to_string(),
         payload: "{}".to_string(),
     };
-    store
+    let combo = store
         .write(actor_clone, LATER, move |txn| {
-            txn.execute_request(&combo_audit1, combo_input)?;
-            txn.enqueue_outbox(&combo_audit2, combo_outbox)?;
-            Ok(())
+            txn.execute_request(
+                &combo_audit1,
+                combo_input,
+                "combo-result",
+                None,
+                move |txn| {
+                    txn.enqueue_outbox(&combo_audit2, combo_outbox)?;
+                    Ok(())
+                },
+            )
         })
         .expect("atomic combo");
+    assert!(!combo.replayed);
+    assert_eq!(combo.request.result.as_deref(), Some("combo-result"));
     let view = store.read_view().unwrap();
     assert_eq!(view.card_by_id("req-card").unwrap().unwrap().version, 3);
-    assert!(view.request_by_id("req-combo").unwrap().is_some());
-    assert!(view.outbox_by_id("ob-combo").unwrap().is_some());
+    assert_eq!(
+        view.request_by_id("req-combo")
+            .unwrap()
+            .unwrap()
+            .result
+            .as_deref(),
+        Some("combo-result")
+    );
+    assert_eq!(
+        view.outbox_by_id("ob-combo").unwrap().unwrap().status,
+        OutboxStatus::Pending
+    );
     drop(view);
     assert_eq!(count_rows(&store, "requests"), 2);
     assert_eq!(count_rows(&store, "outbox"), 1);
     let audits_before = count_rows(&store, "audit_log");
+    assert_eq!(audits_before, 5);
 
+    // Replay of the combo request: effect closure not called, so enqueue_outbox does not rerun
+    // and no dispatch_key Conflict occurs.
+    let actor_clone = actor.clone();
+    let replay_combo_audit = make_audit("audit-combo-replay", "request.apply", "request", "ok");
+    let replay_combo_input = RequestInput {
+        id: "req-combo-replay".to_string(),
+        request_id: "rq-combo".to_string(),
+        card_id: Some("req-card".to_string()),
+        action: "approve".to_string(),
+        expected_version: Some(2),
+        payload: "payload-two".to_string(),
+    };
+    let replay_combo = store
+        .write(actor_clone, LATER, move |txn| {
+            txn.execute_request(
+                &replay_combo_audit,
+                replay_combo_input,
+                "ignored-replay-result",
+                None,
+                |txn| {
+                    txn.enqueue_outbox(
+                        &make_audit("audit-should-not-run", "outbox.enqueue", "outbox", "ok"),
+                        NewOutbox {
+                            id: "ob-should-not-run".to_string(),
+                            dispatch_key: "dk-combo".to_string(),
+                            effect_type: "notify".to_string(),
+                            payload: "{}".to_string(),
+                        },
+                    )?;
+                    Ok(())
+                },
+            )
+        })
+        .expect("replay combo");
+    assert!(replay_combo.replayed);
+    assert_eq!(replay_combo.request.result.as_deref(), Some("combo-result"));
+    assert_eq!(count_rows(&store, "outbox"), 1);
+    assert_eq!(count_rows(&store, "audit_log"), audits_before);
+
+    // Fresh request whose effect fails rolls back card CAS, request and request audit.
     let actor_clone = actor.clone();
     let rollback_audit1 = make_audit(
         "audit-combo-rollback-request",
@@ -636,7 +716,7 @@ fn requests_replay_conflict_origin_and_atomicity() {
         id: "req-combo-rollback".to_string(),
         request_id: "rq-combo-rollback".to_string(),
         card_id: Some("req-card".to_string()),
-        action: "set-payload".to_string(),
+        action: "approve".to_string(),
         expected_version: Some(3),
         payload: "payload-three".to_string(),
     };
@@ -647,9 +727,16 @@ fn requests_replay_conflict_origin_and_atomicity() {
         payload: "{}".to_string(),
     };
     let result = store.write(actor_clone, LATER, move |txn| {
-        txn.execute_request(&rollback_audit1, rollback_input)?;
-        txn.enqueue_outbox(&rollback_audit2, duplicate_outbox)?;
-        Ok(())
+        txn.execute_request(
+            &rollback_audit1,
+            rollback_input,
+            "rollback-result",
+            None,
+            move |txn| {
+                txn.enqueue_outbox(&rollback_audit2, duplicate_outbox)?;
+                Ok(())
+            },
+        )
     });
     assert!(matches!(result, Err(StoreError::Conflict(_))));
     let view = store.read_view().unwrap();
@@ -660,8 +747,267 @@ fn requests_replay_conflict_origin_and_atomicity() {
     assert_eq!(count_rows(&store, "requests"), 2);
     assert_eq!(count_rows(&store, "outbox"), 1);
     assert_eq!(count_rows(&store, "audit_log"), audits_before);
+
+    // Effect closure returning an error also rolls back the fresh request/card/audit.
+    let actor_clone = actor.clone();
+    let effect_err_audit = make_audit("audit-effect-err", "request.apply", "request", "ok");
+    let effect_err_input = RequestInput {
+        id: "req-effect-err".to_string(),
+        request_id: "rq-effect-err".to_string(),
+        card_id: Some("req-card".to_string()),
+        action: "approve".to_string(),
+        expected_version: Some(3),
+        payload: "payload-four".to_string(),
+    };
+    let result = store.write(actor_clone, LATER, move |txn| {
+        txn.execute_request(
+            &effect_err_audit,
+            effect_err_input,
+            "effect-error",
+            None,
+            |_| Err(StoreError::Validation("effect failed".to_string())),
+        )
+    });
+    assert!(matches!(result, Err(StoreError::Validation(_))));
+    let view = store.read_view().unwrap();
+    assert_eq!(view.card_by_id("req-card").unwrap().unwrap().version, 3);
+    assert!(view.request_by_id("req-effect-err").unwrap().is_none());
+    drop(view);
+    assert_eq!(count_rows(&store, "requests"), 2);
+    assert_eq!(count_rows(&store, "audit_log"), audits_before);
 }
 
+#[test]
+fn request_explicit_card_update_changes_content_while_default_preserves_payload() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    let mut initial = NewCard::new("approve-card", "repo", "AC", CardKind::Wave);
+    initial.payload = r#"{"spec":"important card content"}"#.to_string();
+    let audit = unique_audit("card.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_card(&audit, initial)
+        })
+        .expect("create approve card");
+
+    // Request without explicit change: only CAS/version increments; card content stays intact.
+    let input = RequestInput {
+        id: "req-approve-1".to_string(),
+        request_id: "rq-approve-1".to_string(),
+        card_id: Some("approve-card".to_string()),
+        action: "approve".to_string(),
+        expected_version: Some(1),
+        payload: r#"{"decision":"yes"}"#.to_string(),
+    };
+    let audit = unique_audit("request.apply");
+    let actor_clone = actor.clone();
+    let outcome = store
+        .write(actor_clone, LATER, move |txn| {
+            txn.execute_request(&audit, input, "approved", None, |_| Ok(()))
+        })
+        .expect("approve request");
+    assert_eq!(outcome.request.result.as_deref(), Some("approved"));
+    let view = store.read_view().unwrap();
+    let card = view.card_by_id("approve-card").unwrap().unwrap();
+    assert_eq!(card.version, 2);
+    assert_eq!(card.payload, r#"{"spec":"important card content"}"#);
+    drop(view);
+
+    // Explicit CardUpdate changes content and links version/result/audit.
+    let input = RequestInput {
+        id: "req-approve-2".to_string(),
+        request_id: "rq-approve-2".to_string(),
+        card_id: Some("approve-card".to_string()),
+        action: "approve".to_string(),
+        expected_version: Some(2),
+        payload: r#"{"decision":"yes","note":"explicit"}"#.to_string(),
+    };
+    let change = CardUpdate {
+        id: "approve-card".to_string(),
+        expected_version: 2,
+        title: "Approved".to_string(),
+        state: CardState::Ready,
+        stage: Some(Stage::PlanReview),
+        attempt: Some(1),
+        workflow: Some("default".to_string()),
+        payload: r#"{"approved":true}"#.to_string(),
+    };
+    let audit = unique_audit("request.apply");
+    let audit_id = audit.id.clone();
+    let actor_clone = actor.clone();
+    let outcome = store
+        .write(actor_clone, LATER + 1, move |txn| {
+            txn.execute_request(&audit, input, "updated-content", Some(change), |_| Ok(()))
+        })
+        .expect("explicit change request");
+    assert_eq!(outcome.request.result.as_deref(), Some("updated-content"));
+    let view = store.read_view().unwrap();
+    let card = view.card_by_id("approve-card").unwrap().unwrap();
+    assert_eq!(card.version, 3);
+    assert_eq!(card.title, "Approved");
+    assert_eq!(card.state, CardState::Ready);
+    assert_eq!(card.stage, Some(Stage::PlanReview));
+    assert_eq!(card.attempt, Some(1));
+    assert_eq!(card.workflow.as_deref(), Some("default"));
+    assert_eq!(card.payload, r#"{"approved":true}"#);
+    assert_eq!(
+        view.audit_entry(&audit_id).unwrap().unwrap().card_version,
+        Some(3)
+    );
+    drop(view);
+
+    // Change must match request card_id/expected_version; mismatch is Validation before effect.
+    let input = RequestInput {
+        id: "req-approve-bad-change".to_string(),
+        request_id: "rq-approve-bad-change".to_string(),
+        card_id: Some("approve-card".to_string()),
+        action: "approve".to_string(),
+        expected_version: Some(3),
+        payload: "x".to_string(),
+    };
+    let bad_change = CardUpdate {
+        id: "other".to_string(),
+        expected_version: 3,
+        title: "Bad".to_string(),
+        state: CardState::Done,
+        stage: None,
+        attempt: None,
+        workflow: None,
+        payload: "{}".to_string(),
+    };
+    let audit = unique_audit("request.apply");
+    let actor_clone = actor;
+    let result = store.write(actor_clone, LATER + 2, move |txn| {
+        txn.execute_request(&audit, input, "bad", Some(bad_change), |_| Ok(()))
+    });
+    assert!(matches!(result, Err(StoreError::Validation(_))));
+    let view = store.read_view().unwrap();
+    assert_eq!(view.card_by_id("approve-card").unwrap().unwrap().version, 3);
+    drop(view);
+}
+
+#[test]
+fn request_audit_request_id_is_filled_or_must_match_actor_context() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    create_card(
+        &store,
+        &human_actor("alice"),
+        "n1-card",
+        "repo",
+        "N1",
+        CardKind::Wave,
+    );
+
+    // Context without request_id: request audit gets the request_id from the request input.
+    let actor = human_actor("alice");
+    let audit = make_audit("audit-n1-filled", "request.apply", "request", "ok");
+    let input = RequestInput {
+        id: "req-n1-filled".to_string(),
+        request_id: "rq-n1-filled".to_string(),
+        card_id: Some("n1-card".to_string()),
+        action: "note".to_string(),
+        expected_version: Some(1),
+        payload: "p".to_string(),
+    };
+    store
+        .write(actor, NOW, move |txn| {
+            txn.execute_request(&audit, input, "filled", None, |_| Ok(()))
+        })
+        .expect("filled request id");
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.audit_entry("audit-n1-filled")
+            .unwrap()
+            .unwrap()
+            .request_id
+            .as_deref(),
+        Some("rq-n1-filled")
+    );
+    drop(view);
+
+    // Matching actor.request_id is accepted and recorded.
+    let mut actor = human_actor("alice");
+    actor.request_id = Some("rq-n1-match".to_string());
+    let audit = make_audit("audit-n1-match", "request.apply", "request", "ok");
+    let input = RequestInput {
+        id: "req-n1-match".to_string(),
+        request_id: "rq-n1-match".to_string(),
+        card_id: Some("n1-card".to_string()),
+        action: "note".to_string(),
+        expected_version: Some(2),
+        payload: "p2".to_string(),
+    };
+    store
+        .write(actor, NOW, move |txn| {
+            txn.execute_request(&audit, input, "matched", None, |_| Ok(()))
+        })
+        .expect("matching request id");
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.audit_entry("audit-n1-match")
+            .unwrap()
+            .unwrap()
+            .request_id
+            .as_deref(),
+        Some("rq-n1-match")
+    );
+    let audits_before = count_rows(&store, "audit_log");
+    let requests_before = count_rows(&store, "requests");
+    let version_before = view.card_by_id("n1-card").unwrap().unwrap().version;
+    drop(view);
+
+    // Divergent actor.request_id is rejected before any effect/audit/request row.
+    let mut actor = human_actor("alice");
+    actor.request_id = Some("rq-other".to_string());
+    let audit = make_audit("audit-n1-divergent", "request.apply", "request", "ok");
+    let input = RequestInput {
+        id: "req-n1-div".to_string(),
+        request_id: "rq-n1-div".to_string(),
+        card_id: Some("n1-card".to_string()),
+        action: "note".to_string(),
+        expected_version: Some(version_before),
+        payload: "p3".to_string(),
+    };
+    let result = store.write(actor, NOW, move |txn| {
+        txn.execute_request(&audit, input, "divergent", None, |_| Ok(()))
+    });
+    assert!(matches!(result, Err(StoreError::Validation(_))));
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.card_by_id("n1-card").unwrap().unwrap().version,
+        version_before
+    );
+    assert!(view.request_by_id("req-n1-div").unwrap().is_none());
+    drop(view);
+    assert_eq!(count_rows(&store, "audit_log"), audits_before);
+    assert_eq!(count_rows(&store, "requests"), requests_before);
+
+    // Empty actor.request_id remains rejected by ActorContext validation before the transaction.
+    let mut actor = human_actor("alice");
+    actor.request_id = Some(String::new());
+    let audit = make_audit("audit-n1-empty", "request.apply", "request", "ok");
+    let result = store.write(actor, NOW, move |txn| {
+        txn.execute_request(
+            &audit,
+            RequestInput {
+                id: "req-n1-empty".to_string(),
+                request_id: "rq-n1-empty".to_string(),
+                card_id: None,
+                action: "note".to_string(),
+                expected_version: None,
+                payload: "p".to_string(),
+            },
+            "empty",
+            None,
+            |_| Ok(()),
+        )
+    });
+    assert!(matches!(result, Err(StoreError::Validation(_))));
+    assert_eq!(count_rows(&store, "audit_log"), audits_before);
+}
 #[test]
 fn concurrent_same_request_has_one_effect_and_replays_for_others() {
     let temp = TestDir::new();
@@ -669,11 +1015,13 @@ fn concurrent_same_request_has_one_effect_and_replays_for_others() {
     let actor = human_actor("alice");
     create_card(&store, &actor, "rq-card", "repo", "RQC", CardKind::Wave);
     let barrier = Arc::new(Barrier::new(4));
+    let effect_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = Vec::new();
     for index in 0..4 {
         let store = Arc::clone(&store);
         let barrier = Arc::clone(&barrier);
         let actor = actor.clone();
+        let effect_calls = Arc::clone(&effect_calls);
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             let audit = make_audit(
@@ -682,15 +1030,35 @@ fn concurrent_same_request_has_one_effect_and_replays_for_others() {
                 "request",
                 "ok",
             );
+            let outbox_audit = make_audit(
+                &format!("audit-rq-race-outbox-{index}"),
+                "outbox.enqueue",
+                "outbox",
+                "ok",
+            );
             let input = RequestInput {
                 id: format!("req-race-{index}"),
                 request_id: "same-key".to_string(),
                 card_id: Some("rq-card".to_string()),
-                action: "set-payload".to_string(),
+                action: "approve".to_string(),
                 expected_version: Some(1),
                 payload: "once".to_string(),
             };
-            store.write(actor, NOW, move |txn| txn.execute_request(&audit, input))
+            store.write(actor, NOW, move |txn| {
+                txn.execute_request(&audit, input, "once-result", None, move |txn| {
+                    effect_calls.fetch_add(1, Ordering::SeqCst);
+                    txn.enqueue_outbox(
+                        &outbox_audit,
+                        NewOutbox {
+                            id: format!("ob-race-{index}"),
+                            dispatch_key: "dk-race".to_string(),
+                            effect_type: "notify".to_string(),
+                            payload: "{}".to_string(),
+                        },
+                    )?;
+                    Ok(())
+                })
+            })
         }));
     }
     let mut fresh = 0usize;
@@ -703,17 +1071,23 @@ fn concurrent_same_request_has_one_effect_and_replays_for_others() {
             fresh += 1;
         }
         assert_eq!(outcome.request.request_id, "same-key");
+        assert_eq!(outcome.request.result.as_deref(), Some("once-result"));
     }
     assert_eq!((fresh, replayed), (1, 3));
+    assert_eq!(effect_calls.load(Ordering::SeqCst), 1);
     let view = store.read_view().unwrap();
     let card = view.card_by_id("rq-card").unwrap().unwrap();
     assert_eq!(card.version, 2);
-    assert_eq!(card.payload, "once");
+    assert_eq!(card.payload, "{}");
+    assert_eq!(view.outbox_pending().unwrap().len(), 1);
+    assert_eq!(view.outbox_pending().unwrap()[0].dispatch_key, "dk-race");
+    drop(view);
     assert_eq!(count_rows(&store, "requests"), 1);
+    assert_eq!(count_rows(&store, "outbox"), 1);
     assert_eq!(
         count_rows(&store, "audit_log"),
-        2,
-        "one card + one request audit"
+        3,
+        "one card + one request audit + one outbox audit"
     );
 }
 
@@ -782,10 +1156,15 @@ fn audited_denial_commits_only_audit_and_enforces_reason_limits() {
     let mut bad_audit = make_audit("audit-denial-501", "card.update", "card", "denied");
     bad_audit.reason = Some(reason_501);
     let result = store.record_denial(denial_actor, LATER, &bad_audit);
-    assert!(
-        matches!(result, Err(StoreError::Validation(_))),
-        "got {result:?}"
-    );
+    match result {
+        Err(StoreError::Validation(message)) => {
+            assert!(
+                message.contains("exceeds 500 UTF-8 bytes"),
+                "501-byte rejection must come from the API byte limit: {message}"
+            );
+        }
+        other => panic!("expected Validation for 501-byte reason: {other:?}"),
+    }
     assert_eq!(
         count_rows(&store, "audit_log"),
         before_audit + 2,
@@ -1201,7 +1580,13 @@ fn artifacts_typed_blob_limits_digest_immutability_and_debug_redaction() {
             },
         )
     });
-    assert!(matches!(result, Err(StoreError::Validation(_))));
+    match result {
+        Err(StoreError::Validation(message)) => assert!(
+            message.contains("exceeds 1 MiB"),
+            "1 MiB+1 rejection must come from the API limit: {message}"
+        ),
+        other => panic!("expected Validation for 1 MiB+1 artifact: {other:?}"),
+    }
     let secret_content = b"TOPSECRET-ARTIFACT-BYTES".to_vec();
     let secret_digest = sha256_hex(&secret_content);
     let wrong_digest = sha256_hex(b"different");
@@ -1268,7 +1653,7 @@ fn artifacts_typed_blob_limits_digest_immutability_and_debug_redaction() {
             },
         )
     });
-    assert!(matches!(result, Err(StoreError::Conflict(_))));
+    assert!(matches!(result, Err(StoreError::NotFound(_))));
     assert_eq!(count_rows(&store, "artifacts"), 1);
     assert_eq!(count_rows(&store, "audit_log"), audit_before + 1);
     assert_eq!(
@@ -1331,12 +1716,13 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     let actor = human_actor("alice");
+    let bob = human_actor("bob");
     create_card(&store, &actor, "sel-card", "repo", "SEL", CardKind::Wave);
     let revision = "rev-1".to_string();
     let revision_sha = "a".repeat(64);
     let digest = "b".repeat(64);
 
-    // Pending selection: both approver_id and self_approved are NULL.
+    // Pending selection: initiator/actor come from ActorContext; approver/self_approved are NULL.
     let actor_clone = actor.clone();
     let audit = unique_audit("selection.create");
     let pending = store
@@ -1346,12 +1732,9 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
                 NewSelection {
                     id: "sel-pending".to_string(),
                     card_id: "sel-card".to_string(),
-                    initiator_id: "alice".to_string(),
                     revision: "rev-1".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),
-                    approver_id: None,
-                    self_approved: None,
                 },
             )
         })
@@ -1359,65 +1742,30 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
     assert_eq!(pending.approver_id, None);
     assert_eq!(pending.self_approved, None);
     assert_eq!(pending.actor_id, "alice");
+    assert_eq!(pending.initiator_id, "alice");
     let view = store.read_view().unwrap();
     assert_eq!(
         view.selection_by_id("sel-pending").unwrap().unwrap(),
         pending
     );
     assert_eq!(view.selections_for_card("sel-card").unwrap().len(), 1);
+    assert!(view.approvals_for_card("sel-card").unwrap().is_empty());
     drop(view);
 
-    // Half-filled / inconsistent selection inputs rejected.
-    for (index, (approver, flag)) in [
-        (Some("bob"), None),
-        (None, Some(false)),
-        (Some("bob"), Some(true)),
-        (Some("alice"), Some(false)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let actor_clone = actor.clone();
-        let audit = unique_audit("selection.create");
-        let result = store.write(actor_clone, NOW, move |txn| {
-            txn.create_selection(
-                &audit,
-                NewSelection {
-                    id: format!("sel-bad-{index}"),
-                    card_id: "sel-card".to_string(),
-                    initiator_id: "alice".to_string(),
-                    revision: "rev-1".to_string(),
-                    revision_sha256: "a".repeat(64),
-                    digest: "b".repeat(64),
-                    approver_id: approver.map(str::to_string),
-                    self_approved: flag,
-                },
-            )
-        });
-        assert!(
-            matches!(result, Err(StoreError::Validation(_))),
-            "bad selection #{index}"
-        );
-    }
-    assert_eq!(count_rows(&store, "selections"), 1);
-
-    // Approve pending selection with a different operator (self_approved=false).
-    let actor_clone = actor.clone();
+    // Different actor bob approves: approver_id/self_approved derived by store.
+    let bob_clone = bob.clone();
     let approval_audit = unique_audit("selection.approve");
     let approval = store
-        .write(actor_clone, LATER, move |txn| {
+        .write(bob_clone, LATER, move |txn| {
             txn.approve_selection(
                 &approval_audit,
                 NewApproval {
                     id: "ap-1".to_string(),
                     selection_id: "sel-pending".to_string(),
                     card_id: "sel-card".to_string(),
-                    initiator_id: "alice".to_string(),
-                    approver_id: "bob".to_string(),
                     revision: "rev-1".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),
-                    self_approved: false,
                 },
             )
         })
@@ -1439,35 +1787,31 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
     drop(view);
 
     // Duplicate approval for the already approved selection.
-    let actor_clone = actor.clone();
+    let carol = human_actor("carol");
+    let carol_clone = carol.clone();
     let dup_audit = unique_audit("selection.approve");
     assert!(matches!(
-        store.write(actor_clone, LATER, move |txn| {
+        store.write(carol_clone, LATER, move |txn| {
             txn.approve_selection(
                 &dup_audit,
                 NewApproval {
                     id: "ap-2".to_string(),
                     selection_id: "sel-pending".to_string(),
                     card_id: "sel-card".to_string(),
-                    initiator_id: "alice".to_string(),
-                    approver_id: "carol".to_string(),
                     revision: "rev-1".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),
-                    self_approved: false,
                 },
             )
         }),
         Err(StoreError::Conflict(_))
     ));
 
-    // Pending selection with mismatched approval links (card/revision/sha/digest/initiator).
-    let mut pending_ids = Vec::new();
+    // Pending selections with mismatched approval links (card/revision/sha/digest).
     for index in 0..6 {
         let actor_clone = actor.clone();
         let audit = unique_audit("selection.create");
         let id = format!("sel-check-{index}");
-        pending_ids.push(id.clone());
         store
             .write(actor_clone, LATER, move |txn| {
                 txn.create_selection(
@@ -1475,12 +1819,9 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
                     NewSelection {
                         id,
                         card_id: "sel-card".to_string(),
-                        initiator_id: "alice".to_string(),
                         revision: "rev-1".to_string(),
                         revision_sha256: "a".repeat(64),
                         digest: "b".repeat(64),
-                        approver_id: None,
-                        self_approved: None,
                     },
                 )
             })
@@ -1490,7 +1831,6 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
         (
             "sel-check-0",
             "other-card",
-            "alice",
             "rev-1",
             "a".repeat(64),
             "b".repeat(64),
@@ -1498,44 +1838,32 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
         (
             "sel-check-1",
             "sel-card",
-            "other",
-            "rev-1",
+            "rev-2",
             "a".repeat(64),
             "b".repeat(64),
         ),
         (
             "sel-check-2",
             "sel-card",
-            "alice",
-            "rev-2",
-            "a".repeat(64),
+            "rev-1",
+            "c".repeat(64),
             "b".repeat(64),
         ),
         (
             "sel-check-3",
             "sel-card",
-            "alice",
-            "rev-1",
-            "c".repeat(64),
-            "b".repeat(64),
-        ),
-        (
-            "sel-check-4",
-            "sel-card",
-            "alice",
             "rev-1",
             "a".repeat(64),
             "c".repeat(64),
         ),
     ];
-    for (index, (selection_id, card_id, initiator, revision, sha, digest)) in
+    for (index, (selection_id, card_id, revision, sha, digest)) in
         mismatches.into_iter().enumerate()
     {
         let actor_clone = actor.clone();
         let audit = unique_audit("selection.approve");
         let selection_id = selection_id.to_string();
         let card_id = card_id.to_string();
-        let initiator = initiator.to_string();
         let revision = revision.to_string();
         let result = store.write(actor_clone, LATER, move |txn| {
             txn.approve_selection(
@@ -1544,12 +1872,9 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
                     id: format!("ap-mismatch-{index}"),
                     selection_id,
                     card_id,
-                    initiator_id: initiator,
-                    approver_id: "bob".to_string(),
                     revision,
                     revision_sha256: sha,
                     digest,
-                    self_approved: false,
                 },
             )
         });
@@ -1558,28 +1883,6 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
             "mismatch #{index}: {result:?}"
         );
     }
-    // Self_approved flag must match approver==initiator.
-    let actor_clone = actor.clone();
-    let flag_audit = unique_audit("selection.approve");
-    assert!(matches!(
-        store.write(actor_clone, LATER, move |txn| {
-            txn.approve_selection(
-                &flag_audit,
-                NewApproval {
-                    id: "ap-wrong-flag".to_string(),
-                    selection_id: "sel-check-5".to_string(),
-                    card_id: "sel-card".to_string(),
-                    initiator_id: "alice".to_string(),
-                    approver_id: "alice".to_string(),
-                    revision: "rev-1".to_string(),
-                    revision_sha256: "a".repeat(64),
-                    digest: "b".repeat(64),
-                    self_approved: false,
-                },
-            )
-        }),
-        Err(StoreError::Validation(_))
-    ));
     // Orphan selection -> NotFound.
     let actor_clone = actor.clone();
     let orphan_audit = unique_audit("selection.approve");
@@ -1591,18 +1894,15 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
                     id: "ap-orphan".to_string(),
                     selection_id: "missing-selection".to_string(),
                     card_id: "sel-card".to_string(),
-                    initiator_id: "alice".to_string(),
-                    approver_id: "bob".to_string(),
                     revision: "rev-1".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),
-                    self_approved: false,
                 },
             )
         }),
         Err(StoreError::NotFound(_))
     ));
-    // Self-approval records identity and self_approved=true.
+    // Self-approval records actor identity and self_approved=true.
     let actor_clone = actor.clone();
     let self_audit = unique_audit("selection.approve");
     let self_approval = store
@@ -1613,53 +1913,193 @@ fn selections_approvals_pending_self_approval_and_consistency_errors() {
                     id: "ap-self".to_string(),
                     selection_id: "sel-check-5".to_string(),
                     card_id: "sel-card".to_string(),
-                    initiator_id: "alice".to_string(),
-                    approver_id: "alice".to_string(),
                     revision: "rev-1".to_string(),
                     revision_sha256: "a".repeat(64),
                     digest: "b".repeat(64),
-                    self_approved: true,
                 },
             )
         })
         .expect("self approval");
     assert!(self_approval.self_approved);
     assert_eq!(self_approval.approver_id, "alice");
+    assert_eq!(self_approval.initiator_id, "alice");
     let view = store.read_view().unwrap();
     let selection = view.selection_by_id("sel-check-5").unwrap().unwrap();
     assert_eq!(selection.approver_id.as_deref(), Some("alice"));
     assert_eq!(selection.self_approved, Some(true));
     assert_eq!(view.approvals_for_card("sel-card").unwrap().len(), 2);
-    assert_eq!(
-        view.selection_by_id("sel-check-5")
-            .unwrap()
-            .unwrap()
-            .revision,
-        revision
-    );
-    assert_eq!(
-        view.selection_by_id("sel-check-5")
-            .unwrap()
-            .unwrap()
-            .revision_sha256,
-        revision_sha
-    );
-    assert_eq!(
-        view.selection_by_id("sel-check-5").unwrap().unwrap().digest,
-        digest
-    );
+    assert_eq!(selection.revision, revision);
+    assert_eq!(selection.revision_sha256, revision_sha);
+    assert_eq!(selection.digest, digest);
+    drop(view);
 }
 
-fn typed_new_card(
-    store: &Store,
-    actor: &ActorContext,
-    mut card: NewCard,
-) -> Result<Card, StoreError> {
+#[test]
+fn selection_approver_identity_cannot_be_spoofed_and_selection_always_starts_pending() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let alice = human_actor("alice");
+    let bob = human_actor("bob");
+    create_card(&store, &alice, "spoof-card", "repo", "SPF", CardKind::Wave);
+
+    // NewSelection has no approver/self_approved/initiator fields: store derives initiator from
+    // ActorContext and always creates a pending selection without an approval row.
+    for (index, creator, expected_initiator) in
+        [(0usize, alice.clone(), "alice"), (1, bob.clone(), "bob")]
+    {
+        let actor_clone = creator.clone();
+        let audit = unique_audit("selection.create");
+        let selection = store
+            .write(actor_clone, NOW, move |txn| {
+                txn.create_selection(
+                    &audit,
+                    NewSelection {
+                        id: format!("sel-spoof-{index}"),
+                        card_id: "spoof-card".to_string(),
+                        revision: "rev-1".to_string(),
+                        revision_sha256: "a".repeat(64),
+                        digest: "b".repeat(64),
+                    },
+                )
+            })
+            .unwrap_or_else(|error| panic!("selection #{index}: {error:?}"));
+        assert_eq!(selection.actor_id, expected_initiator);
+        assert_eq!(selection.initiator_id, expected_initiator);
+        assert_eq!(selection.approver_id, None);
+        assert_eq!(selection.self_approved, None);
+        let view = store.read_view().unwrap();
+        assert_eq!(
+            view.selection_by_id(&format!("sel-spoof-{index}"))
+                .unwrap()
+                .unwrap()
+                .approver_id,
+            None
+        );
+        assert!(view
+            .approval_for_selection(&format!("sel-spoof-{index}"))
+            .unwrap()
+            .is_none());
+        drop(view);
+    }
+
+    // Approver identity comes from ActorContext, never from the request payload:
+    // alice (initiator) approving her own selection is recorded as self_approved=true/alice.
+    let actor_clone = alice.clone();
+    let audit = unique_audit("selection.approve");
+    let self_approval = store
+        .write(actor_clone, LATER, move |txn| {
+            txn.approve_selection(
+                &audit,
+                NewApproval {
+                    id: "ap-spoof-alice".to_string(),
+                    selection_id: "sel-spoof-0".to_string(),
+                    card_id: "spoof-card".to_string(),
+                    revision: "rev-1".to_string(),
+                    revision_sha256: "a".repeat(64),
+                    digest: "b".repeat(64),
+                },
+            )
+        })
+        .expect("alice self approval");
+    assert_eq!(self_approval.approver_id, "alice");
+    assert_eq!(self_approval.initiator_id, "alice");
+    assert!(self_approval.self_approved);
+
+    // bob approving alice's selection is recorded as bob/self_approved=false.
+    let actor_clone = bob.clone();
+    let audit = unique_audit("selection.approve");
+    let alice_selection_by_bob = store
+        .write(actor_clone, LATER, move |txn| {
+            txn.approve_selection(
+                &audit,
+                NewApproval {
+                    id: "ap-spoof-bob".to_string(),
+                    selection_id: "sel-spoof-1".to_string(),
+                    card_id: "spoof-card".to_string(),
+                    revision: "rev-1".to_string(),
+                    revision_sha256: "a".repeat(64),
+                    digest: "b".repeat(64),
+                },
+            )
+        })
+        .expect("bob approves bob selection");
+    assert_eq!(alice_selection_by_bob.approver_id, "bob");
+    assert_eq!(alice_selection_by_bob.initiator_id, "bob");
+    assert!(alice_selection_by_bob.self_approved);
+
+    // alice approving a bob-initiated selection records alice/self_approved=false.
+    let actor_clone = bob.clone();
+    let audit = unique_audit("selection.create");
+    store
+        .write(actor_clone, LATER, move |txn| {
+            txn.create_selection(
+                &audit,
+                NewSelection {
+                    id: "sel-spoof-bob-2".to_string(),
+                    card_id: "spoof-card".to_string(),
+                    revision: "rev-2".to_string(),
+                    revision_sha256: "c".repeat(64),
+                    digest: "d".repeat(64),
+                },
+            )
+        })
+        .expect("bob second selection");
+    let actor_clone = alice.clone();
+    let audit = unique_audit("selection.approve");
+    let bob_selection_by_alice = store
+        .write(actor_clone, LATER, move |txn| {
+            txn.approve_selection(
+                &audit,
+                NewApproval {
+                    id: "ap-spoof-alice-2".to_string(),
+                    selection_id: "sel-spoof-bob-2".to_string(),
+                    card_id: "spoof-card".to_string(),
+                    revision: "rev-2".to_string(),
+                    revision_sha256: "c".repeat(64),
+                    digest: "d".repeat(64),
+                },
+            )
+        })
+        .expect("alice approves bob selection");
+    assert_eq!(bob_selection_by_alice.approver_id, "alice");
+    assert_eq!(bob_selection_by_alice.initiator_id, "bob");
+    assert!(!bob_selection_by_alice.self_approved);
+
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.selection_by_id("sel-spoof-0")
+            .unwrap()
+            .unwrap()
+            .approver_id
+            .as_deref(),
+        Some("alice")
+    );
+    assert_eq!(
+        view.selection_by_id("sel-spoof-0")
+            .unwrap()
+            .unwrap()
+            .self_approved,
+        Some(true)
+    );
+    assert_eq!(
+        view.selection_by_id("sel-spoof-bob-2")
+            .unwrap()
+            .unwrap()
+            .approver_id
+            .as_deref(),
+        Some("alice")
+    );
+    assert_eq!(
+        view.selection_by_id("sel-spoof-bob-2")
+            .unwrap()
+            .unwrap()
+            .self_approved,
+        Some(false)
+    );
+}
+fn typed_new_card(store: &Store, actor: &ActorContext, card: NewCard) -> Result<Card, StoreError> {
     let actor = actor.clone();
     let audit = unique_audit("card.create");
-    if card.parent_id.is_some() && card.kind == CardKind::Wave {
-        card.kind = CardKind::Wave;
-    }
     store.write(actor, NOW, move |txn| txn.create_card(&audit, card))
 }
 
@@ -1766,13 +2206,13 @@ fn typed_card_hierarchy_queries_and_validation_errors() {
     wave_child.parent_id = Some("tree-root".to_string());
     assert!(matches!(
         typed_new_card(&store, &actor, wave_child),
-        Err(StoreError::Conflict(_))
+        Err(StoreError::Validation(_))
     ));
     let mut orphan = NewCard::new("orphan", "repo", "ORPH.1", CardKind::Card);
     orphan.parent_id = Some("missing-parent".to_string());
     assert!(matches!(
         typed_new_card(&store, &actor, orphan),
-        Err(StoreError::Conflict(_))
+        Err(StoreError::NotFound(_))
     ));
     let mut duplicate = NewCard::new("dual-key", "repo", "T.1", CardKind::Card);
     duplicate.parent_id = Some("tree-root".to_string());
@@ -2632,6 +3072,10 @@ fn users_sessions_tokens_are_hash_only_with_active_lookup_rules() {
                 "bad hash #{index} kind {kind}: {error:?}"
             );
             let rendered = format!("{error:?} {error}");
+            assert!(
+                rendered.contains("must be lowercase SHA-256 hex"),
+                "bad hash rejection must come from the API hash validator: {rendered}"
+            );
             if !bad_hash.is_empty() {
                 assert!(
                     !rendered.contains(bad_hash),
@@ -2999,7 +3443,7 @@ fn users_sessions_tokens_are_hash_only_with_active_lookup_rules() {
     let _ = t_a;
     drop(view);
 
-    // Disabled user blocks new sessions/tokens and active lookups until re-enabled.
+    // Disabled user revokes active sessions/tokens atomically; re-enable does not reactivate.
     let active_session_hash = sha256_hex(b"s-active-before-disable");
     let active_session = create_session(
         &store,
@@ -3026,24 +3470,29 @@ fn users_sessions_tokens_are_hash_only_with_active_lookup_rules() {
     assert_eq!(
         view.session_active_by_hash(&active_session_hash, LATER + 1)
             .unwrap(),
-        Some(active_session.clone())
+        Some(active_session)
     );
     assert_eq!(
         view.token_active_by_hash(&active_token_hash, LATER + 1)
             .unwrap(),
-        Some(active_token.clone())
+        Some(active_token)
     );
     drop(view);
 
     let actor_clone = actor.clone();
-    let audit = unique_audit("user.disable");
+    let disable_audit = unique_audit("user.disable");
+    let disable_audit_id = disable_audit.id.clone();
     let disabled = store
         .write(actor_clone, LATER + 10, move |txn| {
-            txn.disable_user(&audit, "u-carol")
+            txn.disable_user(&disable_audit, "u-carol")
         })
         .expect("disable user");
     assert_eq!(disabled.disabled_at, Some(LATER + 10));
     let view = store.read_view().unwrap();
+    let revoked_session = view.session_by_hash(&active_session_hash).unwrap().unwrap();
+    let revoked_token = view.token_by_hash(&active_token_hash).unwrap().unwrap();
+    assert_eq!(revoked_session.revoked_at, Some(LATER + 10));
+    assert_eq!(revoked_token.revoked_at, Some(LATER + 10));
     assert!(view
         .session_active_by_hash(&active_session_hash, LATER + 11)
         .unwrap()
@@ -3052,6 +3501,12 @@ fn users_sessions_tokens_are_hash_only_with_active_lookup_rules() {
         .token_active_by_hash(&active_token_hash, LATER + 11)
         .unwrap()
         .is_none());
+    let disable_entry = view
+        .audit_entry(&disable_audit_id)
+        .unwrap()
+        .expect("disable audit");
+    assert_eq!(disable_entry.action, "user.disable");
+    assert_eq!(disable_entry.result, "ok");
     drop(view);
     assert!(matches!(
         create_session(
@@ -3078,24 +3533,120 @@ fn users_sessions_tokens_are_hash_only_with_active_lookup_rules() {
         Err(StoreError::Conflict(_))
     ));
     let actor_clone = actor.clone();
-    let audit = unique_audit("user.enable");
+    let enable_audit = unique_audit("user.enable");
     let reenabled = store
         .write(actor_clone, LATER + 12, move |txn| {
-            txn.set_user_disabled(&audit, "u-carol", None)
+            txn.set_user_disabled(&enable_audit, "u-carol", None)
         })
         .expect("re-enable user");
     assert_eq!(reenabled.disabled_at, None);
     let view = store.read_view().unwrap();
+    let still_revoked_session = view.session_by_hash(&active_session_hash).unwrap().unwrap();
+    let still_revoked_token = view.token_by_hash(&active_token_hash).unwrap().unwrap();
+    assert_eq!(still_revoked_session.revoked_at, Some(LATER + 10));
+    assert_eq!(still_revoked_token.revoked_at, Some(LATER + 10));
+    assert!(view
+        .session_active_by_hash(&active_session_hash, LATER + 13)
+        .unwrap()
+        .is_none());
+    assert!(view
+        .token_active_by_hash(&active_token_hash, LATER + 13)
+        .unwrap()
+        .is_none());
+    drop(view);
+    // Re-enabled user can create new sessions/tokens, while the old revoked ones stay revoked.
+    let new_session_hash = sha256_hex(b"s-after-reenable");
+    let new_session = create_session(
+        &store,
+        &actor,
+        LATER + 13,
+        "s-after-reenable",
+        &new_session_hash,
+        "u-carol",
+        LATER + 1000,
+    )
+    .expect("session after re-enable");
+    let new_token_hash = sha256_hex(b"t-after-reenable");
+    let new_token = create_token(
+        &store,
+        &actor,
+        LATER + 13,
+        "t-after-reenable",
+        &new_token_hash,
+        "u-carol",
+        None,
+    )
+    .expect("token after re-enable");
+    let view = store.read_view().unwrap();
     assert_eq!(
-        view.session_active_by_hash(&active_session_hash, LATER + 13)
-            .unwrap(),
-        Some(active_session)
+        view.session_by_hash(&new_session_hash).unwrap(),
+        Some(new_session)
     );
     assert_eq!(
-        view.token_active_by_hash(&active_token_hash, LATER + 13)
-            .unwrap(),
-        Some(active_token)
+        view.token_by_hash(&new_token_hash).unwrap(),
+        Some(new_token)
     );
+    assert_eq!(
+        view.session_active_by_hash(&new_session_hash, LATER + 14)
+            .unwrap()
+            .unwrap()
+            .id,
+        "s-after-reenable"
+    );
+    assert_eq!(
+        view.token_active_by_hash(&new_token_hash, LATER + 14)
+            .unwrap()
+            .unwrap()
+            .id,
+        "t-after-reenable"
+    );
+    drop(view);
+
+    // set_user_disabled(Some(..)) also revokes active sessions/tokens; missing user -> NotFound.
+    let third_session_hash = sha256_hex(b"s-carol-third");
+    create_session(
+        &store,
+        &actor,
+        LATER + 15,
+        "s-carol-third",
+        &third_session_hash,
+        "u-carol",
+        LATER + 1000,
+    )
+    .expect("third session");
+    let actor_clone = actor.clone();
+    let disable_audit = unique_audit("user.disable");
+    let disabled = store
+        .write(actor_clone, LATER + 20, move |txn| {
+            txn.set_user_disabled(&disable_audit, "u-carol", Some(LATER + 19))
+        })
+        .expect("set disabled_at");
+    assert_eq!(disabled.disabled_at, Some(LATER + 19));
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.session_by_hash(&third_session_hash)
+            .unwrap()
+            .unwrap()
+            .revoked_at,
+        Some(LATER + 20)
+    );
+    assert!(view
+        .session_active_by_hash(&third_session_hash, LATER + 21)
+        .unwrap()
+        .is_none());
+    drop(view);
+    let actor_clone = actor.clone();
+    let enable_audit = unique_audit("user.enable");
+    store
+        .write(actor_clone, LATER + 21, move |txn| {
+            txn.set_user_disabled(&enable_audit, "u-carol", None)
+        })
+        .expect("re-enable second time");
+    let view = store.read_view().unwrap();
+    assert!(view
+        .session_active_by_hash(&third_session_hash, LATER + 22)
+        .unwrap()
+        .is_none());
     drop(view);
     let actor_clone = actor.clone();
     let audit = unique_audit("user.disable");
@@ -3199,7 +3750,7 @@ fn i64_extremes_validation_edges_actor_kinds_and_panic_rollback() {
     let actor = human_actor("alice");
     let audit = unique_audit("request.apply");
     let result = store.write(actor.clone(), NOW, move |txn| {
-        txn.execute_request(&audit, request_overflow)
+        txn.execute_request(&audit, request_overflow, "overflow", None, |_| Ok(()))
     });
     assert!(matches!(result, Err(StoreError::Conflict(_))));
     for (index, bad) in [
@@ -3233,7 +3784,9 @@ fn i64_extremes_validation_edges_actor_kinds_and_panic_rollback() {
     {
         let actor = actor.clone();
         let audit = unique_audit("request.apply");
-        let result = store.write(actor, NOW, move |txn| txn.execute_request(&audit, bad));
+        let result = store.write(actor, NOW, move |txn| {
+            txn.execute_request(&audit, bad, "bad", None, |_| Ok(()))
+        });
         assert!(
             matches!(result, Err(StoreError::Validation(_))),
             "bad request #{index}: {result:?}"
@@ -3253,6 +3806,9 @@ fn i64_extremes_validation_edges_actor_kinds_and_panic_rollback() {
                     expected_version: None,
                     payload: "p".to_string(),
                 },
+                "ok",
+                None,
+                |_| Ok(()),
             )
         })
         .expect("cardless request");
@@ -3909,68 +4465,6 @@ fn r141_nit_1e_quota_stages_negative_fields_and_card_version_negative() {
 }
 
 #[test]
-fn selection_with_consistent_approver_fields_is_already_closed_for_approval() {
-    let temp = TestDir::new();
-    let store = open_store(&temp.state_path());
-    let actor = human_actor("alice");
-    create_card(&store, &actor, "sel-pre", "repo", "SP", CardKind::Wave);
-
-    for (index, approver, flag) in [(0usize, "alice", true), (1, "bob", false)] {
-        let actor_clone = actor.clone();
-        let audit = unique_audit("selection.create");
-        let selection = store
-            .write(actor_clone, NOW, move |txn| {
-                txn.create_selection(
-                    &audit,
-                    NewSelection {
-                        id: format!("sel-pre-{index}"),
-                        card_id: "sel-pre".to_string(),
-                        initiator_id: "alice".to_string(),
-                        revision: "rev-1".to_string(),
-                        revision_sha256: "a".repeat(64),
-                        digest: "b".repeat(64),
-                        approver_id: Some(approver.to_string()),
-                        self_approved: Some(flag),
-                    },
-                )
-            })
-            .unwrap_or_else(|error| panic!("selection #{index}: {error:?}"));
-        assert_eq!(selection.approver_id.as_deref(), Some(approver));
-        assert_eq!(selection.self_approved, Some(flag));
-    }
-    // Because a selection created with an approver is already closed, approval is rejected.
-    for (index, initiator, approver, flag) in
-        [(0usize, "alice", "bob", false), (1, "alice", "alice", true)]
-    {
-        let actor_clone = actor.clone();
-        let audit = unique_audit("selection.approve");
-        let result = store.write(actor_clone, LATER, move |txn| {
-            txn.approve_selection(
-                &audit,
-                NewApproval {
-                    id: format!("ap-pre-{index}"),
-                    selection_id: format!("sel-pre-{index}"),
-                    card_id: "sel-pre".to_string(),
-                    initiator_id: initiator.to_string(),
-                    approver_id: approver.to_string(),
-                    revision: "rev-1".to_string(),
-                    revision_sha256: "a".repeat(64),
-                    digest: "b".repeat(64),
-                    self_approved: flag,
-                },
-            )
-        });
-        assert!(
-            matches!(result, Err(StoreError::Conflict(_))),
-            "already-closed selection #{index}: {result:?}"
-        );
-    }
-    let view = store.read_view().unwrap();
-    assert!(view.approvals_for_card("sel-pre").unwrap().is_empty());
-    drop(view);
-}
-
-#[test]
 fn requests_record_web_and_system_origins_and_replay_preserves_origin() {
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
@@ -3993,14 +4487,14 @@ fn requests_record_web_and_system_origins_and_replay_preserves_origin() {
         };
         let outcome = store
             .write(actor.clone(), NOW, move |txn| {
-                txn.execute_request(&audit, input)
+                txn.execute_request(&audit, input, "noted", None, |_| Ok(()))
             })
             .expect("origin request");
         assert!(!outcome.replayed);
         assert_eq!(outcome.request.origin, origin);
         assert_eq!(outcome.request.origin.as_str(), origin_text);
         assert_eq!(outcome.request.actor_id, actor_id);
-        assert_eq!(outcome.request.result.as_deref(), Some("ok"));
+        assert_eq!(outcome.request.result.as_deref(), Some("noted"));
         let audits = store.read_view().unwrap().audit_entries().unwrap().len();
         let replay_input = RequestInput {
             id: format!("rq-origin-replay-{index}"),
@@ -4013,16 +4507,2857 @@ fn requests_record_web_and_system_origins_and_replay_preserves_origin() {
         let replay_audit = unique_audit("request.apply");
         let replay = store
             .write(actor, LATER, move |txn| {
-                txn.execute_request(&replay_audit, replay_input)
+                txn.execute_request(&replay_audit, replay_input, "ignored", None, |_| Ok(()))
             })
             .expect("replay origin request");
         assert!(replay.replayed);
         assert_eq!(replay.request.origin, origin);
         assert_eq!(replay.request.id, outcome.request.id);
+        assert_eq!(replay.request.result.as_deref(), Some("noted"));
         assert_eq!(
             store.read_view().unwrap().audit_entries().unwrap().len(),
             audits,
             "replay must not append audit"
         );
     }
+}
+
+fn db_fingerprint(store: &Store) -> String {
+    raw_write(store, |conn| {
+        let tables: Vec<String> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .map_err(map_sqlite)?;
+            let rows = statement
+                .query_map([], |row| row.get(0))
+                .map_err(map_sqlite)?;
+            let mut tables = Vec::new();
+            for row in rows {
+                tables.push(row.map_err(map_sqlite)?);
+            }
+            tables
+        };
+        let mut out = String::new();
+        for table in tables {
+            out.push_str("TABLE:");
+            out.push_str(&table);
+            out.push('\n');
+            let mut statement = conn
+                .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+                .map_err(map_sqlite)?;
+            let columns = statement.column_count();
+            let mut rows = statement.query([]).map_err(map_sqlite)?;
+            while let Some(row) = rows.next().map_err(map_sqlite)? {
+                for index in 0..columns {
+                    let value: rusqlite::types::Value = row.get(index).map_err(map_sqlite)?;
+                    out.push_str(&format!("{value:?}|"));
+                }
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    })
+    .expect("db fingerprint")
+}
+
+fn assert_discarded_error_rolls_back<F>(store: &Store, actor: &ActorContext, operation: F)
+where
+    F: FnOnce(&mut WriteTxn<'_>) -> Result<(), StoreError> + Send + 'static,
+{
+    let before = db_fingerprint(store);
+    let result = store.write(actor.clone(), NOW + 777, move |txn| {
+        let _ = operation(txn);
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(StoreError::TransactionFailed)),
+        "discarded method error must fail transaction commit: {result:?}"
+    );
+    assert_eq!(
+        db_fingerprint(store),
+        before,
+        "discarded method error must roll back every effect/audit/row"
+    );
+}
+
+#[test]
+fn write_txn_poisoning_blocks_discarded_errors_and_refuses_commit_after_failure() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    create_card(
+        &store,
+        &actor,
+        "poison-card",
+        "repo",
+        "POISON",
+        CardKind::Wave,
+    );
+    let dup_audit = make_audit("audit-dup-existing", "seed", "test", "ok");
+    store
+        .record_denial(actor.clone(), NOW, &dup_audit)
+        .expect("seed duplicate audit id");
+    let before = db_fingerprint(&store);
+
+    // Case 1 from review: effect update then duplicate audit id, error discarded by closure.
+    let actor_clone = actor.clone();
+    let dup_for_case = dup_audit.clone();
+    let result = store.write(actor_clone, NOW + 2, move |txn| {
+        let update = CardUpdate {
+            id: "poison-card".to_string(),
+            expected_version: 1,
+            title: "MustRollback".to_string(),
+            state: CardState::Running,
+            stage: None,
+            attempt: None,
+            workflow: None,
+            payload: "rolled-back".to_string(),
+        };
+        assert!(matches!(
+            txn.update_card(&dup_for_case, update),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(txn.is_failed());
+        Ok(())
+    });
+    assert!(matches!(result, Err(StoreError::TransactionFailed)));
+    assert_eq!(db_fingerprint(&store), before);
+
+    // Case 2: empty AuditRecord id after update, error discarded.
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, NOW + 2, move |txn| {
+        let empty_audit = make_audit("", "card.update", "card", "ok");
+        let update = CardUpdate {
+            id: "poison-card".to_string(),
+            expected_version: 1,
+            title: "MustRollbackEmptyAudit".to_string(),
+            state: CardState::Running,
+            stage: None,
+            attempt: None,
+            workflow: None,
+            payload: "rolled-back".to_string(),
+        };
+        assert!(matches!(
+            txn.update_card(&empty_audit, update),
+            Err(StoreError::Validation(_))
+        ));
+        Ok(())
+    });
+    assert!(matches!(result, Err(StoreError::TransactionFailed)));
+    assert_eq!(db_fingerprint(&store), before);
+
+    // Case 3: create_card duplicate key after audit insertion, error discarded -> no orphan audit.
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, NOW + 2, move |txn| {
+        let audit = make_audit("audit-orphan-create", "card.create", "card", "ok");
+        let duplicate = NewCard::new("poison-card-2", "repo", "POISON", CardKind::Wave);
+        assert!(matches!(
+            txn.create_card(&audit, duplicate),
+            Err(StoreError::Conflict(_))
+        ));
+        Ok(())
+    });
+    assert!(matches!(result, Err(StoreError::TransactionFailed)));
+    assert_eq!(db_fingerprint(&store), before);
+
+    // Failed WriteTxn refuses further methods and cannot commit even if closure returns Ok.
+    let actor_clone = actor.clone();
+    let dup_for_chain = dup_audit.clone();
+    let result = store.write(actor_clone, NOW + 3, move |txn| {
+        let update = CardUpdate {
+            id: "poison-card".to_string(),
+            expected_version: 1,
+            title: "Chain".to_string(),
+            state: CardState::Running,
+            stage: None,
+            attempt: None,
+            workflow: None,
+            payload: "{}".to_string(),
+        };
+        let _ = txn.update_card(&dup_for_chain, update);
+        let second_audit = make_audit("audit-after-failure", "outbox.enqueue", "outbox", "ok");
+        let second = txn.enqueue_outbox(
+            &second_audit,
+            NewOutbox {
+                id: "ob-after-failure".to_string(),
+                dispatch_key: "dk-after-failure".to_string(),
+                effect_type: "notify".to_string(),
+                payload: "{}".to_string(),
+            },
+        );
+        assert!(matches!(second, Err(StoreError::TransactionFailed)));
+        Ok(())
+    });
+    assert!(matches!(result, Err(StoreError::TransactionFailed)));
+    assert_eq!(db_fingerprint(&store), before);
+
+    // Earlier successful effect in the same closure is rolled back when a later method fails.
+    let actor_clone = actor.clone();
+    let dup_for_earlier = dup_audit.clone();
+    let result = store.write(actor_clone, NOW + 4, move |txn| {
+        let create_audit = make_audit("audit-before-failure", "card.create", "card", "ok");
+        txn.create_card(
+            &create_audit,
+            NewCard::new("card-before-failure", "repo", "BEFORE", CardKind::Wave),
+        )?;
+        let update = CardUpdate {
+            id: "poison-card".to_string(),
+            expected_version: 1,
+            title: "LaterFailure".to_string(),
+            state: CardState::Running,
+            stage: None,
+            attempt: None,
+            workflow: None,
+            payload: "{}".to_string(),
+        };
+        let _ = txn.update_card(&dup_for_earlier, update);
+        Ok(())
+    });
+    assert!(matches!(result, Err(StoreError::TransactionFailed)));
+    assert_eq!(db_fingerprint(&store), before);
+
+    // Closure propagating the original error returns that typed error and rolls back.
+    let actor_clone = actor.clone();
+    let dup_for_err = dup_audit.clone();
+    let result = store.write(actor_clone, NOW + 5, move |txn| {
+        txn.update_card(
+            &dup_for_err,
+            CardUpdate {
+                id: "poison-card".to_string(),
+                expected_version: 1,
+                title: "Propagated".to_string(),
+                state: CardState::Running,
+                stage: None,
+                attempt: None,
+                workflow: None,
+                payload: "{}".to_string(),
+            },
+        )
+    });
+    assert!(matches!(result, Err(StoreError::Conflict(_))));
+    assert_eq!(db_fingerprint(&store), before);
+
+    // record_denial duplicate audit id returns error and leaves no extra row.
+    let denial_result = store.record_denial(actor.clone(), NOW + 6, &dup_audit);
+    assert!(matches!(denial_result, Err(StoreError::Conflict(_))));
+    assert_eq!(db_fingerprint(&store), before);
+
+    // Writer remains usable after all poisoned transactions.
+    let audit = unique_audit("card.create");
+    store
+        .write(actor.clone(), NOW + 7, move |txn| {
+            txn.create_card(
+                &audit,
+                NewCard::new("after-poison", "repo", "AFTER", CardKind::Wave),
+            )
+        })
+        .expect("writer alive after poisoned txns");
+    assert!(store
+        .read_view()
+        .unwrap()
+        .card_by_id("after-poison")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn every_write_method_poisoned_discarded_error_rolls_back_all_tables() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    create_card(&store, &actor, "p-card", "repo", "PC", CardKind::Wave);
+    create_user(&store, &actor, "p-user", "puser", "h", UserRole::Operator).expect("user");
+    create_session(
+        &store,
+        &actor,
+        NOW,
+        "p-session",
+        &sha256_hex(b"p-session-hash"),
+        "p-user",
+        NOW + 100_000,
+    )
+    .expect("session");
+    create_token(
+        &store,
+        &actor,
+        NOW,
+        "p-token",
+        &sha256_hex(b"p-token-hash"),
+        "p-user",
+        None,
+    )
+    .expect("token");
+    let audit = unique_audit("execution.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_execution(
+                &audit,
+                NewExecution {
+                    id: "p-exec".to_string(),
+                    card_id: "p-card".to_string(),
+                    stage: Stage::Spec,
+                    slot: "A".to_string(),
+                    harness: "h".to_string(),
+                    model: "m".to_string(),
+                    attempt: 0,
+                    infra_retry: 0,
+                    result_status: None,
+                    candidate_sha: None,
+                    state: ExecState::Running,
+                    dispatch_key: "dp-p-exec".to_string(),
+                },
+            )
+        })
+        .expect("execution");
+    let content = b"artifact-bytes".to_vec();
+    let digest = sha256_hex(&content);
+    let audit = unique_audit("artifact.insert");
+    let actor_clone = actor.clone();
+    let content_for_artifact = content.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.insert_artifact(
+                &audit,
+                NewArtifact {
+                    id: "p-art".to_string(),
+                    execution_id: None,
+                    card_id: "p-card".to_string(),
+                    kind: "log".to_string(),
+                    digest,
+                    content: content_for_artifact,
+                    metadata: "{}".to_string(),
+                },
+            )
+        })
+        .expect("artifact");
+    let audit = unique_audit("receipt.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_receipt(
+                &audit,
+                NewReceipt {
+                    id: "p-receipt".to_string(),
+                    execution_id: "p-exec".to_string(),
+                    card_id: "p-card".to_string(),
+                    status: "ok".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+        .expect("receipt");
+    let audit = unique_audit("score.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_score(
+                &audit,
+                NewScore {
+                    id: "p-score".to_string(),
+                    execution_id: "p-exec".to_string(),
+                    card_id: "p-card".to_string(),
+                    category: "tests".to_string(),
+                    score: 1,
+                    evidence: "ok".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+        .expect("score");
+    let audit = unique_audit("problem.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_problem(
+                &audit,
+                NewProblem {
+                    id: "p-problem".to_string(),
+                    card_id: Some("p-card".to_string()),
+                    execution_id: Some("p-exec".to_string()),
+                    kind: "flake".to_string(),
+                    signature: "psig".to_string(),
+                    summary: "summary".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+        .expect("problem");
+    let audit = unique_audit("quota.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_quota(
+                &audit,
+                NewQuota {
+                    id: "p-quota".to_string(),
+                    harness: "ph".to_string(),
+                    period_start: 1,
+                    period_end: None,
+                    reason: "limit".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+        .expect("quota");
+    let audit = unique_quota_hold();
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_quota_hold(
+                &audit,
+                NewQuotaHold {
+                    id: "p-hold".to_string(),
+                    card_id: "p-card".to_string(),
+                    stage: Stage::Spec,
+                    attempt: 0,
+                    slot: "H".to_string(),
+                    harness: "ph".to_string(),
+                    infra_retry: 0,
+                    reason: "limit".to_string(),
+                    until: NOW + 100,
+                },
+            )
+        })
+        .expect("hold");
+    let audit = unique_audit("quota_closure.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_quota_closure(
+                &audit,
+                NewQuotaClosure {
+                    id: "p-closure".to_string(),
+                    card_id: "p-card".to_string(),
+                    stage: Stage::Plan,
+                    attempt: 0,
+                    slot: "C".to_string(),
+                    harness: "ph".to_string(),
+                    infra_retry: 0,
+                    reason: "limit".to_string(),
+                    until: NOW + 100,
+                },
+            )
+        })
+        .expect("closure");
+    let audit = unique_audit("selection.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_selection(
+                &audit,
+                NewSelection {
+                    id: "p-sel".to_string(),
+                    card_id: "p-card".to_string(),
+                    revision: "rev".to_string(),
+                    revision_sha256: "a".repeat(64),
+                    digest: "b".repeat(64),
+                },
+            )
+        })
+        .expect("selection");
+    let audit = unique_audit("selection.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_selection(
+                &audit,
+                NewSelection {
+                    id: "p-sel-approve".to_string(),
+                    card_id: "p-card".to_string(),
+                    revision: "rev".to_string(),
+                    revision_sha256: "a".repeat(64),
+                    digest: "b".repeat(64),
+                },
+            )
+        })
+        .expect("approve selection");
+    let seed_outbox = |id: &str, dispatch_key: &str| {
+        let audit = unique_audit("outbox.enqueue");
+        let actor = actor.clone();
+        let id = id.to_string();
+        let key = dispatch_key.to_string();
+        store
+            .write(actor, NOW, move |txn| {
+                txn.enqueue_outbox(
+                    &audit,
+                    NewOutbox {
+                        id,
+                        dispatch_key: key,
+                        effect_type: "notify".to_string(),
+                        payload: "{}".to_string(),
+                    },
+                )
+            })
+            .expect("outbox enqueue");
+    };
+    // Claimed active row: dk-p-claimed/claim-p (lease 1000 from NOW; helpers at NOW+777 are valid).
+    seed_outbox("p-ob-claimed", "dk-p-claimed");
+    let audit = unique_audit("outbox.claim");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.claim_next_outbox(&audit, "claim-p", 1000)
+        })
+        .expect("claim active")
+        .expect("claimed active");
+    // Uncertain row: dk-p-uncertain/claim-uncertain (claimed at NOW+1? claim at NOW+1).
+    seed_outbox("p-ob-uncertain", "dk-p-uncertain");
+    let audit = unique_audit("outbox.claim");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW + 1, move |txn| {
+            txn.claim_next_outbox(&audit, "claim-uncertain", 10)
+        })
+        .expect("claim uncertain")
+        .expect("claimed uncertain");
+    let audit = unique_audit("outbox.fail");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW + 2, move |txn| {
+            txn.fail_outbox(&audit, "dk-p-uncertain", "claim-uncertain", "boom")
+        })
+        .expect("mark uncertain");
+    // Expired claimed row: dk-p-expired/claim-expired (lease 1 from NOW).
+    seed_outbox("p-ob-expired", "dk-p-expired");
+    let audit = unique_audit("outbox.claim");
+    let actor_for_claim = actor.clone();
+    store
+        .write(actor_for_claim, NOW, move |txn| {
+            txn.claim_next_outbox(&audit, "claim-expired", 1)
+        })
+        .expect("claim expired")
+        .expect("claimed expired");
+    // Pending row for claim_next_outbox poisoning test.
+    seed_outbox("p-ob-for-claim", "dk-p-for-claim");
+
+    let dup_audit = make_audit("audit-dup-existing", "seed", "test", "ok");
+    store
+        .record_denial(actor.clone(), NOW, &dup_audit)
+        .expect("seed dup audit");
+    let new_audit = |id: &str| make_audit(id, "test", "test", "ok");
+
+    // create_card: audit first; duplicate card key fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-create-card");
+        txn.create_card(
+            &audit,
+            NewCard::new("p-card-dup", "repo", "PC", CardKind::Wave),
+        )
+        .map(|_| ())
+    });
+    // update_card: effect first; duplicate audit id rolls back update.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.update_card(
+            &dup,
+            CardUpdate {
+                id: "p-card".to_string(),
+                expected_version: 1,
+                title: "Poison".to_string(),
+                state: CardState::Running,
+                stage: None,
+                attempt: None,
+                workflow: None,
+                payload: "{}".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // execute_request: effect/CAS/request first; duplicate audit id rolls back.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.execute_request(
+            &dup,
+            RequestInput {
+                id: "p-req".to_string(),
+                request_id: "p-rq".to_string(),
+                card_id: Some("p-card".to_string()),
+                action: "approve".to_string(),
+                expected_version: Some(1),
+                payload: "p".to_string(),
+            },
+            "poison-result",
+            None,
+            |_| Ok(()),
+        )
+        .map(|_| ())
+    });
+    // enqueue_outbox: audit first; duplicate dispatch_key fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-enqueue");
+        txn.enqueue_outbox(
+            &audit,
+            NewOutbox {
+                id: "p-ob-dup".to_string(),
+                dispatch_key: "dk-p-claimed".to_string(),
+                effect_type: "notify".to_string(),
+                payload: "{}".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // claim_next_outbox: effect first; duplicate audit id rolls back claim.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.claim_next_outbox(&dup, "claim-poison", 100).map(|_| ())
+    });
+    // complete_outbox: effect first; duplicate audit id rolls back done status.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.complete_outbox(&dup, "dk-p-claimed", "claim-p", "done-poison")
+            .map(|_| ())
+    });
+    // fail_outbox: effect first; duplicate audit id rolls back uncertain status.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.fail_outbox(&dup, "dk-p-claimed", "claim-p", "fail-poison")
+            .map(|_| ())
+    });
+    // reconcile_outbox: effect first; duplicate audit id rolls back expiry reconcile.
+    let dup = dup_audit.clone();
+    let before_reconcile = db_fingerprint(&store);
+    let result = store.write(actor.clone(), NOW + 10, move |txn| {
+        let _ = txn.reconcile_outbox(&dup);
+        Ok(())
+    });
+    assert!(matches!(result, Err(StoreError::TransactionFailed)));
+    assert_eq!(db_fingerprint(&store), before_reconcile);
+    // resolve_uncertain: effect first; duplicate audit id rolls back resolution.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.resolve_uncertain(
+            &dup,
+            "dk-p-uncertain",
+            OutboxResolution::Done {
+                result: "manual".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // insert_artifact: audit first; duplicate id fails effect -> no orphan audit.
+    let content_dup = b"artifact-bytes".to_vec();
+    let digest_dup = sha256_hex(&content_dup);
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-artifact");
+        txn.insert_artifact(
+            &audit,
+            NewArtifact {
+                id: "p-art".to_string(),
+                execution_id: None,
+                card_id: "p-card".to_string(),
+                kind: "log".to_string(),
+                digest: digest_dup,
+                content: content_dup,
+                metadata: "{}".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // create_selection: audit first; duplicate id fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-selection");
+        txn.create_selection(
+            &audit,
+            NewSelection {
+                id: "p-sel".to_string(),
+                card_id: "p-card".to_string(),
+                revision: "rev".to_string(),
+                revision_sha256: "a".repeat(64),
+                digest: "b".repeat(64),
+            },
+        )
+        .map(|_| ())
+    });
+    // approve_selection: effect first; duplicate audit id rolls back approval+selection update.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.approve_selection(
+            &dup,
+            NewApproval {
+                id: "p-ap-poison".to_string(),
+                selection_id: "p-sel-approve".to_string(),
+                card_id: "p-card".to_string(),
+                revision: "rev".to_string(),
+                revision_sha256: "a".repeat(64),
+                digest: "b".repeat(64),
+            },
+        )
+        .map(|_| ())
+    });
+    // create_user: audit first; duplicate username fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-user");
+        txn.create_user(
+            &audit,
+            NewUser {
+                id: "p-user-dup".to_string(),
+                username: "PUSER".to_string(),
+                password_hash: "h".to_string(),
+                role: UserRole::Viewer,
+                disabled_at: None,
+            },
+        )
+        .map(|_| ())
+    });
+    // set_user_disabled: effect first; duplicate audit id rolls back disable+revocations.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.set_user_disabled(&dup, "p-user", Some(LATER))
+            .map(|_| ())
+    });
+    // disable_user: effect first; duplicate audit id rolls back disable+revocations.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.disable_user(&dup, "p-user").map(|_| ())
+    });
+    // create_session: audit first; duplicate hash fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-session");
+        txn.create_session(
+            &audit,
+            NewSession {
+                id: "p-session-dup".to_string(),
+                session_hash: sha256_hex(b"p-session-hash"),
+                user_id: "p-user".to_string(),
+                expires_at: NOW + 100_000,
+            },
+        )
+        .map(|_| ())
+    });
+    // revoke_session: audit first; duplicate audit id fails before update; poisoned refusal.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.revoke_session(&dup, "p-session").map(|_| ())
+    });
+    // revoke_all_user_sessions: audit first; duplicate audit id fails before update.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.revoke_all_user_sessions(&dup, "p-user").map(|_| ())
+    });
+    // create_token: audit first; duplicate hash fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-token");
+        txn.create_token(
+            &audit,
+            NewToken {
+                id: "p-token-dup".to_string(),
+                token_hash: sha256_hex(b"p-token-hash"),
+                user_id: "p-user".to_string(),
+                label: "pat".to_string(),
+                expires_at: None,
+            },
+        )
+        .map(|_| ())
+    });
+    // revoke_token: audit first; duplicate audit id fails before update.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.revoke_token(&dup, "p-token").map(|_| ())
+    });
+    // revoke_all_user_tokens: audit first; duplicate audit id fails before update.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.revoke_all_user_tokens(&dup, "p-user").map(|_| ())
+    });
+    // create_execution: audit first; duplicate dispatch_key fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-execution");
+        txn.create_execution(
+            &audit,
+            NewExecution {
+                id: "p-exec-dup".to_string(),
+                card_id: "p-card".to_string(),
+                stage: Stage::Spec,
+                slot: "Z".to_string(),
+                harness: "h".to_string(),
+                model: "m".to_string(),
+                attempt: 0,
+                infra_retry: 0,
+                result_status: None,
+                candidate_sha: None,
+                state: ExecState::Running,
+                dispatch_key: "dp-p-exec".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // update_execution: effect first; duplicate audit id rolls back state transition.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.update_execution(
+            &dup,
+            ExecutionUpdate {
+                id: "p-exec".to_string(),
+                expected_state: ExecState::Running,
+                state: ExecState::Accepted,
+                result_status: Some("ok".to_string()),
+                candidate_sha: None,
+            },
+        )
+        .map(|_| ())
+    });
+    // create_receipt: audit first; duplicate id fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-receipt");
+        txn.create_receipt(
+            &audit,
+            NewReceipt {
+                id: "p-receipt".to_string(),
+                execution_id: "p-exec".to_string(),
+                card_id: "p-card".to_string(),
+                status: "ok".to_string(),
+                payload: "{}".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // create_score: audit first; duplicate (execution,category) fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-score");
+        txn.create_score(
+            &audit,
+            NewScore {
+                id: "p-score-dup".to_string(),
+                execution_id: "p-exec".to_string(),
+                card_id: "p-card".to_string(),
+                category: "tests".to_string(),
+                score: 2,
+                evidence: "ok".to_string(),
+                payload: "{}".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // create_problem: audit first; duplicate id fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-problem");
+        txn.create_problem(
+            &audit,
+            NewProblem {
+                id: "p-problem".to_string(),
+                card_id: Some("p-card".to_string()),
+                execution_id: None,
+                kind: "flake".to_string(),
+                signature: "psig".to_string(),
+                summary: "summary".to_string(),
+                payload: "{}".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // create_quota: audit first; duplicate (harness,period) fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-quota");
+        txn.create_quota(
+            &audit,
+            NewQuota {
+                id: "p-quota-dup".to_string(),
+                harness: "ph".to_string(),
+                period_start: 1,
+                period_end: None,
+                reason: "limit".to_string(),
+                payload: "{}".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // create_quota_hold: audit first; duplicate active tuple fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-hold");
+        txn.create_quota_hold(
+            &audit,
+            NewQuotaHold {
+                id: "p-hold-dup".to_string(),
+                card_id: "p-card".to_string(),
+                stage: Stage::Spec,
+                attempt: 0,
+                slot: "H".to_string(),
+                harness: "ph".to_string(),
+                infra_retry: 0,
+                reason: "limit".to_string(),
+                until: NOW + 100,
+            },
+        )
+        .map(|_| ())
+    });
+    // release_quota_hold: audit first; duplicate audit id fails before release.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.release_quota_hold(&dup, "p-hold").map(|_| ())
+    });
+    // create_quota_closure: audit first; duplicate tuple fails effect -> no orphan audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-closure");
+        txn.create_quota_closure(
+            &audit,
+            NewQuotaClosure {
+                id: "p-closure-dup".to_string(),
+                card_id: "p-card".to_string(),
+                stage: Stage::Plan,
+                attempt: 0,
+                slot: "C".to_string(),
+                harness: "ph".to_string(),
+                infra_retry: 0,
+                reason: "limit".to_string(),
+                until: NOW + 100,
+            },
+        )
+        .map(|_| ())
+    });
+}
+
+fn unique_quota_hold() -> AuditRecord {
+    unique_audit("quota_hold.create")
+}
+
+#[test]
+fn outbox_claim_next_is_fifo_by_created_at_then_id() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    for (now, id, key) in [
+        (200_i64, "ob-b", "dk-b"),
+        (100_i64, "ob-z", "dk-z"),
+        (200_i64, "ob-a", "dk-a"),
+    ] {
+        let actor = actor.clone();
+        let id = id.to_string();
+        let key = key.to_string();
+        let audit = unique_audit("outbox.enqueue");
+        store
+            .write(actor, now, move |txn| {
+                txn.enqueue_outbox(
+                    &audit,
+                    NewOutbox {
+                        id,
+                        dispatch_key: key,
+                        effect_type: "effect".to_string(),
+                        payload: "{}".to_string(),
+                    },
+                )
+            })
+            .expect("enqueue");
+    }
+    let first = claim_outbox(&store, &actor, NOW, "claim-1", 10)
+        .expect("claim 1")
+        .expect("first");
+    let second = claim_outbox(&store, &actor, NOW, "claim-2", 10)
+        .expect("claim 2")
+        .expect("second");
+    let third = claim_outbox(&store, &actor, NOW, "claim-3", 10)
+        .expect("claim 3")
+        .expect("third");
+    assert_eq!(first.id, "ob-z", "oldest created_at must be claimed first");
+    assert_eq!(first.dispatch_key, "dk-z");
+    assert_eq!(
+        second.id, "ob-a",
+        "same created_at tie breaks by id ascending"
+    );
+    assert_eq!(third.id, "ob-b");
+    assert!(claim_outbox(&store, &actor, NOW, "claim-4", 10)
+        .expect("claim 4")
+        .is_none());
+}
+
+#[test]
+fn outbox_uncertain_resolution_transition_table_and_idempotency() {
+    let actor = human_actor("alice");
+    let cases: &[(&str, &str, &str)] = &[
+        ("pending", "done", "conflict"),
+        ("pending", "retry", "conflict"),
+        ("claimed", "done", "conflict"),
+        ("claimed", "retry", "conflict"),
+        ("done", "done", "conflict"),
+        ("done", "retry", "conflict"),
+        ("uncertain", "done", "done"),
+        ("uncertain", "retry", "pending"),
+    ];
+    for (case_index, (from, operation, expected)) in cases.iter().enumerate() {
+        let temp = TestDir::new();
+        let store = open_store(&temp.state_path());
+        let audit = unique_audit("outbox.enqueue");
+        let actor_for_setup = actor.clone();
+        store
+            .write(actor_for_setup, NOW, move |txn| {
+                txn.enqueue_outbox(
+                    &audit,
+                    NewOutbox {
+                        id: "ob-res".to_string(),
+                        dispatch_key: "dk-res".to_string(),
+                        effect_type: "effect".to_string(),
+                        payload: "{}".to_string(),
+                    },
+                )
+            })
+            .expect("enqueue");
+        if *from != "pending" {
+            let audit = unique_audit("outbox.claim");
+            let actor_for_setup = actor.clone();
+            store
+                .write(actor_for_setup, NOW, move |txn| {
+                    txn.claim_next_outbox(&audit, "claim-1", 10)
+                })
+                .expect("claim")
+                .expect("claimed");
+            if *from == "done" {
+                let audit = unique_audit("outbox.complete");
+                let actor_for_setup = actor.clone();
+                store
+                    .write(actor_for_setup, NOW + 1, move |txn| {
+                        txn.complete_outbox(&audit, "dk-res", "claim-1", "ok")
+                    })
+                    .expect("complete");
+            } else if *from == "uncertain" {
+                let audit = unique_audit("outbox.fail");
+                let actor_for_setup = actor.clone();
+                store
+                    .write(actor_for_setup, NOW + 1, move |txn| {
+                        txn.fail_outbox(&audit, "dk-res", "claim-1", "boom")
+                    })
+                    .expect("fail");
+            }
+        }
+        let audits_before = count_rows(&store, "audit_log");
+        let audit = unique_audit("outbox.resolve");
+        let audit_id = audit.id.clone();
+        let resolution = if *operation == "done" {
+            OutboxResolution::Done {
+                result: "manual-done".to_string(),
+            }
+        } else {
+            OutboxResolution::Retry
+        };
+        let actor_for_resolve = actor.clone();
+        let result = store.write(actor_for_resolve, NOW + 2, move |txn| {
+            txn.resolve_uncertain(&audit, "dk-res", resolution)
+        });
+        if *expected == "conflict" {
+            match result {
+                Err(StoreError::Conflict(message)) => assert!(
+                    message.contains("not in uncertain state"),
+                    "case {case_index} from {from} op {operation}: wrong conflict reason {message}"
+                ),
+                other => panic!("case {case_index} from {from} op {operation}: {other:?}"),
+            }
+            assert_eq!(count_rows(&store, "audit_log"), audits_before);
+            let entry = store
+                .read_view()
+                .unwrap()
+                .outbox_by_dispatch_key("dk-res")
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.status.as_str(), *from);
+        } else {
+            let entry = result.unwrap_or_else(|error| {
+                panic!("case {case_index} from {from} op {operation}: {error:?}")
+            });
+            assert_eq!(entry.status.as_str(), *expected);
+            assert_eq!(count_rows(&store, "audit_log"), audits_before + 1);
+            let view = store.read_view().unwrap();
+            let audit_entry = view.audit_entry(&audit_id).unwrap().expect("resolve audit");
+            assert_eq!(audit_entry.action, "outbox.resolve");
+            if *expected == "done" {
+                assert_eq!(entry.result.as_deref(), Some("manual-done"));
+                assert_eq!(entry.claim_id.as_deref(), Some("claim-1"));
+            } else {
+                assert_eq!(entry.claim_id, None);
+                assert_eq!(entry.claimed_at, None);
+                assert_eq!(entry.lease_until, None);
+                assert_eq!(entry.result, None);
+            }
+            drop(view);
+            // Replay/idempotency: resolving again from the new state conflicts without effect/audit.
+            let before = db_fingerprint(&store);
+            let audit = unique_audit("outbox.resolve");
+            let resolution = if *operation == "done" {
+                OutboxResolution::Done {
+                    result: "again".to_string(),
+                }
+            } else {
+                OutboxResolution::Retry
+            };
+            let actor_again = actor.clone();
+            let again = store.write(actor_again, NOW + 3, move |txn| {
+                txn.resolve_uncertain(&audit, "dk-res", resolution)
+            });
+            assert!(matches!(again, Err(StoreError::Conflict(_))));
+            assert_eq!(db_fingerprint(&store), before);
+            // claim continues to pick only pending rows.
+            let claimed =
+                claim_outbox(&store, &actor, NOW + 4, "claim-2", 10).expect("claim query");
+            if *expected == "pending" {
+                let claimed = claimed.expect("retried pending row must be claimable");
+                assert_eq!(claimed.status, OutboxStatus::Claimed);
+                assert_eq!(claimed.claim_id.as_deref(), Some("claim-2"));
+                assert_eq!(claimed.attempts, 2);
+                assert_eq!(claimed.claimed_at, Some(NOW + 4));
+            } else {
+                assert!(claimed.is_none(), "done row must not be claimed");
+            }
+        }
+    }
+    // Missing dispatch_key -> NotFound.
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let audit = unique_audit("outbox.resolve");
+    let actor = actor.clone();
+    let result = store.write(actor, NOW, move |txn| {
+        txn.resolve_uncertain(&audit, "missing-dispatch", OutboxResolution::Retry)
+    });
+    assert!(matches!(result, Err(StoreError::NotFound(_))));
+}
+
+#[test]
+fn outbox_reconcile_without_changes_writes_no_audit_and_expired_logs_once() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    let audit = unique_audit("outbox.enqueue");
+    let actor_setup = actor.clone();
+    store
+        .write(actor_setup, NOW, move |txn| {
+            txn.enqueue_outbox(
+                &audit,
+                NewOutbox {
+                    id: "ob-n5".to_string(),
+                    dispatch_key: "dk-n5".to_string(),
+                    effect_type: "effect".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+        .expect("enqueue");
+    let audits_before = count_rows(&store, "audit_log");
+    for _ in 0..5 {
+        assert!(reconcile_outbox(&store, &actor, NOW)
+            .expect("empty reconcile")
+            .is_empty());
+    }
+    assert_eq!(
+        count_rows(&store, "audit_log"),
+        audits_before,
+        "empty reconcile calls must not grow audit_log"
+    );
+    let audit = unique_audit("outbox.claim");
+    let actor_claim = actor.clone();
+    store
+        .write(actor_claim, NOW, move |txn| {
+            txn.claim_next_outbox(&audit, "claim-1", 10)
+        })
+        .expect("claim")
+        .expect("claimed");
+    let after_claim = count_rows(&store, "audit_log");
+    assert_eq!(
+        reconcile_outbox(&store, &actor, NOW + 9)
+            .expect("active lease")
+            .len(),
+        0
+    );
+    assert_eq!(count_rows(&store, "audit_log"), after_claim);
+    let expired = reconcile_outbox(&store, &actor, NOW + 10).expect("expired reconcile");
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].status, OutboxStatus::Uncertain);
+    assert_eq!(count_rows(&store, "audit_log"), after_claim + 1);
+    let after_expire = count_rows(&store, "audit_log");
+    for _ in 0..3 {
+        assert!(reconcile_outbox(&store, &actor, NOW + 11)
+            .expect("repeat reconcile")
+            .is_empty());
+    }
+    assert_eq!(count_rows(&store, "audit_log"), after_expire);
+}
+
+#[test]
+fn execution_state_cas_update_transitions_active_index_and_rollback() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    create_card(
+        &store,
+        &actor,
+        "exec-cas-card",
+        "repo",
+        "EU",
+        CardKind::Wave,
+    );
+    for (id, state, dispatch) in [
+        ("exec-u1", ExecState::Intent, "dp-u1"),
+        ("exec-u2", ExecState::Accepted, "dp-u2"),
+    ] {
+        let audit = unique_audit("execution.create");
+        let actor_clone = actor.clone();
+        let id = id.to_string();
+        let dispatch = dispatch.to_string();
+        store
+            .write(actor_clone, NOW, move |txn| {
+                txn.create_execution(
+                    &audit,
+                    NewExecution {
+                        id,
+                        card_id: "exec-cas-card".to_string(),
+                        stage: Stage::Spec,
+                        slot: "A".to_string(),
+                        harness: "h".to_string(),
+                        model: "m".to_string(),
+                        attempt: 0,
+                        infra_retry: 0,
+                        result_status: None,
+                        candidate_sha: None,
+                        state,
+                        dispatch_key: dispatch,
+                    },
+                )
+            })
+            .expect("create execution");
+    }
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.active_execution("exec-cas-card", Stage::Spec, 0, "A")
+            .unwrap()
+            .unwrap()
+            .id,
+        "exec-u1"
+    );
+    assert_eq!(
+        view.active_executions_for_card("exec-cas-card")
+            .unwrap()
+            .iter()
+            .map(|execution| execution.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["exec-u1"]
+    );
+    drop(view);
+
+    // intent -> running CAS succeeds and writes one audit line.
+    let audit = unique_audit("execution.update");
+    let audit_id = audit.id.clone();
+    let actor_clone = actor.clone();
+    let updated = store
+        .write(actor_clone, LATER, move |txn| {
+            txn.update_execution(
+                &audit,
+                ExecutionUpdate {
+                    id: "exec-u1".to_string(),
+                    expected_state: ExecState::Intent,
+                    state: ExecState::Running,
+                    result_status: None,
+                    candidate_sha: None,
+                },
+            )
+        })
+        .expect("intent to running");
+    assert_eq!(updated.state, ExecState::Running);
+    assert_eq!(updated.updated_at, LATER);
+    assert_eq!(updated.result_status, None);
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.audit_entry(&audit_id).unwrap().unwrap().action,
+        "execution.update"
+    );
+    assert_eq!(
+        view.active_execution("exec-cas-card", Stage::Spec, 0, "A")
+            .unwrap()
+            .unwrap()
+            .id,
+        "exec-u1"
+    );
+    drop(view);
+
+    // Active unique index blocks making exec-u2 active while exec-u1 still occupies the slot.
+    let audits_before = count_rows(&store, "audit_log");
+    let audit = unique_audit("execution.update");
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, LATER + 1, move |txn| {
+        txn.update_execution(
+            &audit,
+            ExecutionUpdate {
+                id: "exec-u2".to_string(),
+                expected_state: ExecState::Accepted,
+                state: ExecState::Running,
+                result_status: Some("retry".to_string()),
+                candidate_sha: None,
+            },
+        )
+    });
+    assert!(
+        matches!(result, Err(StoreError::Conflict(_))),
+        "active slot unique violation must be Conflict: {result:?}"
+    );
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.execution_by_id("exec-u2").unwrap().unwrap().state,
+        ExecState::Accepted
+    );
+    assert_eq!(
+        view.execution_by_id("exec-u2")
+            .unwrap()
+            .unwrap()
+            .result_status,
+        None
+    );
+    drop(view);
+    assert_eq!(count_rows(&store, "audit_log"), audits_before);
+
+    // Transition exec-u1 running -> accepted frees the slot and sets result fields.
+    let audit = unique_audit("execution.update");
+    let actor_clone = actor.clone();
+    let accepted = store
+        .write(actor_clone, LATER + 2, move |txn| {
+            txn.update_execution(
+                &audit,
+                ExecutionUpdate {
+                    id: "exec-u1".to_string(),
+                    expected_state: ExecState::Running,
+                    state: ExecState::Accepted,
+                    result_status: Some("succeeded".to_string()),
+                    candidate_sha: Some("sha-deadbeef".to_string()),
+                },
+            )
+        })
+        .expect("running to accepted");
+    assert_eq!(accepted.state, ExecState::Accepted);
+    assert_eq!(accepted.result_status.as_deref(), Some("succeeded"));
+    assert_eq!(accepted.candidate_sha.as_deref(), Some("sha-deadbeef"));
+    assert_eq!(accepted.updated_at, LATER + 2);
+    let view = store.read_view().unwrap();
+    assert!(view
+        .active_execution("exec-cas-card", Stage::Spec, 0, "A")
+        .unwrap()
+        .is_none());
+    assert!(view
+        .active_executions_for_card("exec-cas-card")
+        .unwrap()
+        .is_empty());
+    drop(view);
+
+    // Once the slot is free, exec-u2 can transition accepted -> running.
+    let audit = unique_audit("execution.update");
+    let actor_clone = actor.clone();
+    let running_u2 = store
+        .write(actor_clone, LATER + 3, move |txn| {
+            txn.update_execution(
+                &audit,
+                ExecutionUpdate {
+                    id: "exec-u2".to_string(),
+                    expected_state: ExecState::Accepted,
+                    state: ExecState::Running,
+                    result_status: None,
+                    candidate_sha: None,
+                },
+            )
+        })
+        .expect("accepted to running after slot freed");
+    assert_eq!(running_u2.state, ExecState::Running);
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.active_execution("exec-cas-card", Stage::Spec, 0, "A")
+            .unwrap()
+            .unwrap()
+            .id,
+        "exec-u2"
+    );
+    drop(view);
+
+    // Stale expected state -> Conflict; missing execution -> NotFound.
+    let audit = unique_audit("execution.update");
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, LATER + 4, move |txn| {
+        txn.update_execution(
+            &audit,
+            ExecutionUpdate {
+                id: "exec-u1".to_string(),
+                expected_state: ExecState::Running,
+                state: ExecState::Failed,
+                result_status: None,
+                candidate_sha: None,
+            },
+        )
+    });
+    assert!(matches!(result, Err(StoreError::Conflict(_))));
+    let audit = unique_audit("execution.update");
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, LATER + 4, move |txn| {
+        txn.update_execution(
+            &audit,
+            ExecutionUpdate {
+                id: "missing-exec".to_string(),
+                expected_state: ExecState::Intent,
+                state: ExecState::Running,
+                result_status: None,
+                candidate_sha: None,
+            },
+        )
+    });
+    assert!(matches!(result, Err(StoreError::NotFound(_))));
+}
+
+#[test]
+fn execution_card_links_are_checked_for_artifacts_receipts_and_scores() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    create_card(&store, &actor, "link-card-a", "repo", "LA", CardKind::Wave);
+    create_card(&store, &actor, "link-card-b", "repo", "LB", CardKind::Wave);
+    let audit = unique_audit("execution.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_execution(
+                &audit,
+                NewExecution {
+                    id: "link-exec".to_string(),
+                    card_id: "link-card-a".to_string(),
+                    stage: Stage::Spec,
+                    slot: "A".to_string(),
+                    harness: "h".to_string(),
+                    model: "m".to_string(),
+                    attempt: 0,
+                    infra_retry: 0,
+                    result_status: None,
+                    candidate_sha: None,
+                    state: ExecState::Running,
+                    dispatch_key: "dp-link".to_string(),
+                },
+            )
+        })
+        .expect("execution");
+    let content = b"link-artifact".to_vec();
+    let digest = sha256_hex(&content);
+    let audits_before = count_rows(&store, "audit_log");
+
+    // Artifact mismatch/missing execution.
+    for (index, execution_id, expected_mismatch) in [
+        (0usize, Some("link-exec".to_string()), true),
+        (1, Some("missing-exec".to_string()), false),
+    ] {
+        let actor_clone = actor.clone();
+        let audit = unique_audit("artifact.insert");
+        let content = content.clone();
+        let digest = digest.clone();
+        let result = store.write(actor_clone, NOW, move |txn| {
+            txn.insert_artifact(
+                &audit,
+                NewArtifact {
+                    id: format!("link-art-bad-{index}"),
+                    execution_id,
+                    card_id: "link-card-b".to_string(),
+                    kind: "report".to_string(),
+                    digest,
+                    content,
+                    metadata: "{}".to_string(),
+                },
+            )
+        });
+        if expected_mismatch {
+            assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(StoreError::NotFound(_))), "{result:?}");
+        }
+    }
+    // Valid artifact with execution on card A.
+    let actor_clone = actor.clone();
+    let audit = unique_audit("artifact.insert");
+    let content_ok = content.clone();
+    let digest_ok = digest.clone();
+    let artifact = store
+        .write(actor_clone, NOW, move |txn| {
+            txn.insert_artifact(
+                &audit,
+                NewArtifact {
+                    id: "link-art-ok".to_string(),
+                    execution_id: Some("link-exec".to_string()),
+                    card_id: "link-card-a".to_string(),
+                    kind: "report".to_string(),
+                    digest: digest_ok,
+                    content: content_ok,
+                    metadata: "{}".to_string(),
+                },
+            )
+        })
+        .expect("valid artifact link");
+    assert_eq!(artifact.execution_id.as_deref(), Some("link-exec"));
+
+    // Receipt mismatch/missing execution.
+    let audits_before_receipt = count_rows(&store, "audit_log");
+    for (index, execution_id, card_id, expected) in [
+        (0usize, "link-exec", "link-card-b", "conflict"),
+        (1, "missing-exec", "link-card-a", "not_found"),
+    ] {
+        let actor_clone = actor.clone();
+        let audit = unique_audit("receipt.create");
+        let execution_id = execution_id.to_string();
+        let card_id = card_id.to_string();
+        let result = store.write(actor_clone, NOW, move |txn| {
+            txn.create_receipt(
+                &audit,
+                NewReceipt {
+                    id: format!("link-receipt-bad-{index}"),
+                    execution_id,
+                    card_id,
+                    status: "ok".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        });
+        if expected == "conflict" {
+            assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(StoreError::NotFound(_))), "{result:?}");
+        }
+    }
+    assert_eq!(count_rows(&store, "audit_log"), audits_before_receipt);
+    let actor_clone = actor.clone();
+    let audit = unique_audit("receipt.create");
+    let receipt = store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_receipt(
+                &audit,
+                NewReceipt {
+                    id: "link-receipt-ok".to_string(),
+                    execution_id: "link-exec".to_string(),
+                    card_id: "link-card-a".to_string(),
+                    status: "ok".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+        .expect("valid receipt link");
+    assert_eq!(receipt.card_id, "link-card-a");
+
+    // Score mismatch/missing execution.
+    let audits_before_score = count_rows(&store, "audit_log");
+    for (index, execution_id, card_id, expected) in [
+        (0usize, "link-exec", "link-card-b", "conflict"),
+        (1, "missing-exec", "link-card-a", "not_found"),
+    ] {
+        let actor_clone = actor.clone();
+        let audit = unique_audit("score.create");
+        let execution_id = execution_id.to_string();
+        let card_id = card_id.to_string();
+        let result = store.write(actor_clone, NOW, move |txn| {
+            txn.create_score(
+                &audit,
+                NewScore {
+                    id: format!("link-score-bad-{index}"),
+                    execution_id,
+                    card_id,
+                    category: format!("cat-{index}"),
+                    score: 1,
+                    evidence: "e".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        });
+        if expected == "conflict" {
+            assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(StoreError::NotFound(_))), "{result:?}");
+        }
+    }
+    assert_eq!(count_rows(&store, "audit_log"), audits_before_score);
+    let actor_clone = actor.clone();
+    let audit = unique_audit("score.create");
+    let score = store
+        .write(actor_clone, NOW, move |txn| {
+            txn.create_score(
+                &audit,
+                NewScore {
+                    id: "link-score-ok".to_string(),
+                    execution_id: "link-exec".to_string(),
+                    card_id: "link-card-a".to_string(),
+                    category: "tests".to_string(),
+                    score: 100,
+                    evidence: "ok".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+        .expect("valid score link");
+    assert_eq!(score.card_id, "link-card-a");
+    assert!(count_rows(&store, "audit_log") >= audits_before);
+}
+
+#[test]
+fn actor_session_or_token_id_rejects_64_char_hex_hashes() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let base_actor = human_actor("alice");
+    let lower_hash = sha256_hex(b"token-or-session-secret");
+    let upper_hash = "A".repeat(64);
+    let audits_before = count_rows(&store, "audit_log");
+    for (label, value) in [("lower", lower_hash.clone()), ("upper", upper_hash)] {
+        let mut actor = base_actor.clone();
+        actor.session_or_token_id = Some(value.clone());
+        let audit = unique_audit("audit.note");
+        let result = store.record_denial(actor.clone(), NOW, &audit);
+        assert!(
+            matches!(result, Err(StoreError::Validation(_))),
+            "{label} hash id must be rejected: {result:?}"
+        );
+        let mut actor_write = base_actor.clone();
+        actor_write.session_or_token_id = Some(value);
+        let audit = unique_audit("card.create");
+        let result = store.write(actor_write, NOW, move |txn| {
+            txn.create_card(
+                &audit,
+                NewCard::new("hash-id-card", "repo", "HID", CardKind::Wave),
+            )
+        });
+        assert!(matches!(result, Err(StoreError::Validation(_))));
+    }
+    assert_eq!(count_rows(&store, "audit_log"), audits_before);
+    assert_eq!(count_rows(&store, "cards"), 0);
+
+    // Opaque non-hex64 IDs remain accepted and audited verbatim.
+    for (id_value, expected) in [
+        ("session-id-1".to_string(), "session-id-1".to_string()),
+        ("z".repeat(64), "z".repeat(64)),
+        ("not-hex".to_string(), "not-hex".to_string()),
+    ] {
+        let mut actor = base_actor.clone();
+        actor.session_or_token_id = Some(id_value.clone());
+        let audit = unique_audit("audit.note");
+        let audit_id = audit.id.clone();
+        store
+            .record_denial(actor, NOW, &audit)
+            .unwrap_or_else(|error| panic!("opaque id {id_value} rejected: {error:?}"));
+        let view = store.read_view().unwrap();
+        assert_eq!(
+            view.audit_entry(&audit_id)
+                .unwrap()
+                .unwrap()
+                .session_or_token_id
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        drop(view);
+    }
+}
+
+#[test]
+fn constraint_errors_map_to_typed_not_found_validation_conflict() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    create_card(&store, &actor, "err-parent", "repo", "P", CardKind::Wave);
+    create_card(&store, &actor, "err-card", "repo", "E", CardKind::Wave);
+
+    // FK missing parent -> NotFound.
+    let mut orphan = NewCard::new("err-orphan", "repo", "ORPH.1", CardKind::Card);
+    orphan.parent_id = Some("missing-parent".to_string());
+    assert!(matches!(
+        typed_new_card(&store, &actor, orphan),
+        Err(StoreError::NotFound(_))
+    ));
+    // CHECK wave with parent -> Validation.
+    let mut wave_child = NewCard::new("err-wave", "repo", "P.9", CardKind::Wave);
+    wave_child.parent_id = Some("err-parent".to_string());
+    assert!(matches!(
+        typed_new_card(&store, &actor, wave_child),
+        Err(StoreError::Validation(_))
+    ));
+    // Trigger hierarchy prefix validation -> Validation.
+    let mut bad_prefix = NewCard::new("err-prefix", "repo", "WRONG.1", CardKind::Card);
+    bad_prefix.parent_id = Some("err-parent".to_string());
+    let result = typed_new_card(&store, &actor, bad_prefix);
+    assert!(
+        matches!(result, Err(StoreError::Validation(_))),
+        "hierarchy trigger failure must be Validation: {result:?}"
+    );
+    // UNIQUE duplicate repo/key -> Conflict.
+    let duplicate = NewCard::new("err-dup", "repo", "E", CardKind::Wave);
+    assert!(matches!(
+        typed_new_card(&store, &actor, duplicate),
+        Err(StoreError::Conflict(_))
+    ));
+    // FK missing card for selection/artifact/quota_hold -> NotFound.
+    let audit = unique_audit("selection.create");
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, NOW, move |txn| {
+        txn.create_selection(
+            &audit,
+            NewSelection {
+                id: "err-sel".to_string(),
+                card_id: "missing-card".to_string(),
+                revision: "rev".to_string(),
+                revision_sha256: "a".repeat(64),
+                digest: "b".repeat(64),
+            },
+        )
+    });
+    assert!(matches!(result, Err(StoreError::NotFound(_))));
+    let artifact_content = b"x".to_vec();
+    let digest = sha256_hex(&artifact_content);
+    let audit = unique_audit("artifact.insert");
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, NOW, move |txn| {
+        txn.insert_artifact(
+            &audit,
+            NewArtifact {
+                id: "err-art".to_string(),
+                execution_id: None,
+                card_id: "missing-card".to_string(),
+                kind: "k".to_string(),
+                digest,
+                content: artifact_content,
+                metadata: "{}".to_string(),
+            },
+        )
+    });
+    assert!(matches!(result, Err(StoreError::NotFound(_))));
+    let audit = unique_audit("quota_hold.create");
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, NOW, move |txn| {
+        txn.create_quota_hold(
+            &audit,
+            NewQuotaHold {
+                id: "err-hold".to_string(),
+                card_id: "missing-card".to_string(),
+                stage: Stage::Spec,
+                attempt: 0,
+                slot: "A".to_string(),
+                harness: "h".to_string(),
+                infra_retry: 0,
+                reason: "limit".to_string(),
+                until: NOW + 10,
+            },
+        )
+    });
+    assert!(matches!(result, Err(StoreError::NotFound(_))));
+}
+
+#[test]
+fn session_and_token_creation_reject_already_expired_deadlines() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    create_user(&store, &actor, "exp-user", "expuser", "h", UserRole::Viewer).expect("user");
+    let audits_before = count_rows(&store, "audit_log");
+    for (index, expires_at) in [NOW, NOW - 1, i64::MIN].into_iter().enumerate() {
+        let actor_clone = actor.clone();
+        let audit = unique_audit("session.create");
+        let result = store.write(actor_clone, NOW, move |txn| {
+            txn.create_session(
+                &audit,
+                NewSession {
+                    id: format!("exp-session-{index}"),
+                    session_hash: sha256_hex(format!("exp-session-{index}").as_bytes()),
+                    user_id: "exp-user".to_string(),
+                    expires_at,
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(StoreError::Validation(_))),
+            "session expires_at {expires_at} must be rejected: {result:?}"
+        );
+    }
+    for (index, expires_at) in [Some(NOW), Some(NOW - 1), Some(i64::MIN)]
+        .into_iter()
+        .enumerate()
+    {
+        let actor_clone = actor.clone();
+        let audit = unique_audit("token.create");
+        let result = store.write(actor_clone, NOW, move |txn| {
+            txn.create_token(
+                &audit,
+                NewToken {
+                    id: format!("exp-token-{index}"),
+                    token_hash: sha256_hex(format!("exp-token-{index}").as_bytes()),
+                    user_id: "exp-user".to_string(),
+                    label: "pat".to_string(),
+                    expires_at,
+                },
+            )
+        });
+        assert!(
+            matches!(result, Err(StoreError::Validation(_))),
+            "token expires_at {expires_at:?} must be rejected: {result:?}"
+        );
+    }
+    assert_eq!(count_rows(&store, "audit_log"), audits_before);
+    assert_eq!(count_rows(&store, "sessions"), 0);
+    assert_eq!(count_rows(&store, "tokens"), 0);
+    // Future deadlines and non-expiring tokens are accepted.
+    let session = create_session(
+        &store,
+        &actor,
+        NOW,
+        "exp-session-ok",
+        &sha256_hex(b"exp-session-ok"),
+        "exp-user",
+        NOW + 1,
+    )
+    .expect("future session");
+    assert_eq!(session.expires_at, NOW + 1);
+    let token = create_token(
+        &store,
+        &actor,
+        NOW,
+        "exp-token-ok",
+        &sha256_hex(b"exp-token-ok"),
+        "exp-user",
+        Some(NOW + 1),
+    )
+    .expect("future token");
+    assert_eq!(token.expires_at, Some(NOW + 1));
+    let nonexpiring = create_token(
+        &store,
+        &actor,
+        NOW,
+        "exp-token-none",
+        &sha256_hex(b"exp-token-none"),
+        "exp-user",
+        None,
+    )
+    .expect("non expiring token");
+    assert_eq!(nonexpiring.expires_at, None);
+}
+
+fn with_method_audit<T, F>(
+    store: &Store,
+    actor: &ActorContext,
+    now: i64,
+    action: &str,
+    call: F,
+) -> T
+where
+    F: FnOnce(AuditRecord, ActorContext) -> Result<T, StoreError>,
+{
+    let mut audit = unique_audit(action);
+    audit.action = action.to_string();
+    audit.target_type = "method".to_string();
+    audit.target_id = Some(action.to_string());
+    let audit_id = audit.id.clone();
+    let before = count_rows(store, "audit_log");
+    let result = call(audit, actor.clone()).unwrap_or_else(|error| panic!("{action}: {error:?}"));
+    assert_eq!(
+        count_rows(store, "audit_log"),
+        before + 1,
+        "{action} must write exactly one audit row"
+    );
+    let view = store.read_view().unwrap();
+    let entry = view
+        .audit_entry(&audit_id)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{action} audit row missing"));
+    assert_eq!(entry.actor_id, actor.actor_id, "{action} actor_id");
+    assert_eq!(entry.action, action, "{action} action");
+    assert_eq!(entry.target_type, "method", "{action} target_type");
+    assert_eq!(
+        entry.target_id.as_deref(),
+        Some(action),
+        "{action} target_id"
+    );
+    assert_eq!(entry.origin, actor.origin, "{action} origin");
+    assert_eq!(entry.result, "ok", "{action} result");
+    drop(view);
+    let _ = now;
+    result
+}
+
+#[test]
+fn every_public_write_method_records_exactly_one_audit_row_with_actor_action_target_origin() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    create_card(&store, &actor, "a-card", "repo", "AC", CardKind::Wave);
+    create_user(&store, &actor, "a-user", "auser", "h", UserRole::Operator).expect("user");
+
+    // create_card / update_card
+    let card = with_method_audit(&store, &actor, NOW, "card.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_card(
+                &audit,
+                NewCard::new("a-card-created", "repo", "AC1", CardKind::Wave),
+            )
+        })
+    });
+    assert_eq!(card.id, "a-card-created");
+    let updated = with_method_audit(&store, &actor, LATER, "card.update", |audit, actor| {
+        store.write(actor, LATER, move |txn| {
+            txn.update_card(
+                &audit,
+                CardUpdate {
+                    id: "a-card-created".to_string(),
+                    expected_version: 1,
+                    title: "Updated".to_string(),
+                    state: CardState::Ready,
+                    stage: Some(Stage::Plan),
+                    attempt: Some(1),
+                    workflow: None,
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+    });
+    assert_eq!(updated.version, 2);
+
+    // execute_request (fresh request audit row)
+    let outcome = with_method_audit(&store, &actor, LATER, "request.apply", |audit, actor| {
+        store.write(actor, LATER, move |txn| {
+            txn.execute_request(
+                &audit,
+                RequestInput {
+                    id: "a-req".to_string(),
+                    request_id: "a-rq".to_string(),
+                    card_id: Some("a-card-created".to_string()),
+                    action: "approve".to_string(),
+                    expected_version: Some(2),
+                    payload: "p".to_string(),
+                },
+                "audited-result",
+                None,
+                |_| Ok(()),
+            )
+        })
+    });
+    assert_eq!(outcome.request.result.as_deref(), Some("audited-result"));
+
+    // Outbox lifecycle: enqueue/claim/complete/fail/reconcile/resolve each audited once.
+    let _ob1 = with_method_audit(&store, &actor, NOW, "outbox.enqueue", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.enqueue_outbox(
+                &audit,
+                NewOutbox {
+                    id: "a-ob-1".to_string(),
+                    dispatch_key: "dk-a-1".to_string(),
+                    effect_type: "effect".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+    });
+    let claimed1 = with_method_audit(&store, &actor, NOW, "outbox.claim", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.claim_next_outbox(&audit, "a-claim-1", 10)
+        })
+    })
+    .expect("claimed 1");
+    assert_eq!(claimed1.id, "a-ob-1");
+    let done = with_method_audit(
+        &store,
+        &actor,
+        NOW + 1,
+        "outbox.complete",
+        |audit, actor| {
+            store.write(actor, NOW + 1, move |txn| {
+                txn.complete_outbox(&audit, "dk-a-1", "a-claim-1", "done")
+            })
+        },
+    );
+    assert_eq!(done.status, OutboxStatus::Done);
+    let _ob2 = with_method_audit(&store, &actor, NOW + 2, "outbox.enqueue", |audit, actor| {
+        store.write(actor, NOW + 2, move |txn| {
+            txn.enqueue_outbox(
+                &audit,
+                NewOutbox {
+                    id: "a-ob-2".to_string(),
+                    dispatch_key: "dk-a-2".to_string(),
+                    effect_type: "effect".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+    });
+    let _claimed2 = with_method_audit(&store, &actor, NOW + 2, "outbox.claim", |audit, actor| {
+        store.write(actor, NOW + 2, move |txn| {
+            txn.claim_next_outbox(&audit, "a-claim-2", 10)
+        })
+    })
+    .expect("claimed 2");
+    let failed = with_method_audit(&store, &actor, NOW + 3, "outbox.fail", |audit, actor| {
+        store.write(actor, NOW + 3, move |txn| {
+            txn.fail_outbox(&audit, "dk-a-2", "a-claim-2", "boom")
+        })
+    });
+    assert_eq!(failed.status, OutboxStatus::Uncertain);
+    let resolved = with_method_audit(&store, &actor, NOW + 4, "outbox.resolve", |audit, actor| {
+        store.write(actor, NOW + 4, move |txn| {
+            txn.resolve_uncertain(
+                &audit,
+                "dk-a-2",
+                OutboxResolution::Done {
+                    result: "manual".to_string(),
+                },
+            )
+        })
+    });
+    assert_eq!(resolved.status, OutboxStatus::Done);
+    let _ob3 = with_method_audit(&store, &actor, NOW + 5, "outbox.enqueue", |audit, actor| {
+        store.write(actor, NOW + 5, move |txn| {
+            txn.enqueue_outbox(
+                &audit,
+                NewOutbox {
+                    id: "a-ob-3".to_string(),
+                    dispatch_key: "dk-a-3".to_string(),
+                    effect_type: "effect".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+    });
+    let _claimed3 = with_method_audit(&store, &actor, NOW + 5, "outbox.claim", |audit, actor| {
+        store.write(actor, NOW + 5, move |txn| {
+            txn.claim_next_outbox(&audit, "a-claim-3", 1)
+        })
+    })
+    .expect("claimed 3");
+    let reconciled = with_method_audit(
+        &store,
+        &actor,
+        NOW + 6,
+        "outbox.reconcile",
+        |audit, actor| store.write(actor, NOW + 6, move |txn| txn.reconcile_outbox(&audit)),
+    );
+    assert_eq!(reconciled.len(), 1);
+
+    // Artifact + selection/approval.
+    let content = b"audit-artifact".to_vec();
+    let digest = sha256_hex(&content);
+    let artifact = with_method_audit(&store, &actor, NOW, "artifact.insert", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.insert_artifact(
+                &audit,
+                NewArtifact {
+                    id: "a-art".to_string(),
+                    execution_id: None,
+                    card_id: "a-card".to_string(),
+                    kind: "log".to_string(),
+                    digest,
+                    content,
+                    metadata: "{}".to_string(),
+                },
+            )
+        })
+    });
+    assert_eq!(artifact.id, "a-art");
+    let selection = with_method_audit(&store, &actor, NOW, "selection.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_selection(
+                &audit,
+                NewSelection {
+                    id: "a-sel".to_string(),
+                    card_id: "a-card".to_string(),
+                    revision: "rev".to_string(),
+                    revision_sha256: "a".repeat(64),
+                    digest: "b".repeat(64),
+                },
+            )
+        })
+    });
+    assert_eq!(selection.id, "a-sel");
+    let approval = with_method_audit(
+        &store,
+        &actor,
+        LATER,
+        "selection.approve",
+        |audit, actor| {
+            store.write(actor, LATER, move |txn| {
+                txn.approve_selection(
+                    &audit,
+                    NewApproval {
+                        id: "a-ap".to_string(),
+                        selection_id: "a-sel".to_string(),
+                        card_id: "a-card".to_string(),
+                        revision: "rev".to_string(),
+                        revision_sha256: "a".repeat(64),
+                        digest: "b".repeat(64),
+                    },
+                )
+            })
+        },
+    );
+    assert!(approval.self_approved);
+
+    // Users/sessions/tokens.
+    let user = with_method_audit(&store, &actor, NOW, "user.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_user(
+                &audit,
+                NewUser {
+                    id: "a-user-2".to_string(),
+                    username: "auser2".to_string(),
+                    password_hash: "h2".to_string(),
+                    role: UserRole::Viewer,
+                    disabled_at: None,
+                },
+            )
+        })
+    });
+    assert_eq!(user.username, "auser2");
+    let session = with_method_audit(&store, &actor, NOW, "session.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_session(
+                &audit,
+                NewSession {
+                    id: "a-session".to_string(),
+                    session_hash: sha256_hex(b"a-session"),
+                    user_id: "a-user-2".to_string(),
+                    expires_at: LATER + 1000,
+                },
+            )
+        })
+    });
+    assert_eq!(session.id, "a-session");
+    let revoked_session =
+        with_method_audit(&store, &actor, NOW, "session.revoke", |audit, actor| {
+            store.write(actor, NOW, move |txn| {
+                txn.revoke_session(&audit, "a-session")
+            })
+        });
+    assert_eq!(revoked_session.revoked_at, Some(NOW));
+    let revoked_count =
+        with_method_audit(&store, &actor, NOW, "session.revoke_all", |audit, actor| {
+            store.write(actor, NOW, move |txn| {
+                txn.revoke_all_user_sessions(&audit, "a-user-2")
+            })
+        });
+    assert_eq!(revoked_count, 0);
+    let token = with_method_audit(&store, &actor, NOW, "token.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_token(
+                &audit,
+                NewToken {
+                    id: "a-token".to_string(),
+                    token_hash: sha256_hex(b"a-token"),
+                    user_id: "a-user-2".to_string(),
+                    label: "pat".to_string(),
+                    expires_at: None,
+                },
+            )
+        })
+    });
+    assert_eq!(token.id, "a-token");
+    let revoked_token = with_method_audit(&store, &actor, NOW, "token.revoke", |audit, actor| {
+        store.write(actor, NOW, move |txn| txn.revoke_token(&audit, "a-token"))
+    });
+    assert_eq!(revoked_token.revoked_at, Some(NOW));
+    let revoked_tokens =
+        with_method_audit(&store, &actor, NOW, "token.revoke_all", |audit, actor| {
+            store.write(actor, NOW, move |txn| {
+                txn.revoke_all_user_tokens(&audit, "a-user-2")
+            })
+        });
+    assert_eq!(revoked_tokens, 0);
+    let disabled = with_method_audit(&store, &actor, NOW, "user.disable", |audit, actor| {
+        store.write(actor, NOW, move |txn| txn.disable_user(&audit, "a-user-2"))
+    });
+    assert_eq!(disabled.disabled_at, Some(NOW));
+    let enabled = with_method_audit(&store, &actor, NOW, "user.enable", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.set_user_disabled(&audit, "a-user-2", None)
+        })
+    });
+    assert_eq!(enabled.disabled_at, None);
+
+    // Executions/engine.
+    let execution = with_method_audit(&store, &actor, NOW, "execution.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_execution(
+                &audit,
+                NewExecution {
+                    id: "a-exec".to_string(),
+                    card_id: "a-card".to_string(),
+                    stage: Stage::Spec,
+                    slot: "A".to_string(),
+                    harness: "h".to_string(),
+                    model: "m".to_string(),
+                    attempt: 0,
+                    infra_retry: 0,
+                    result_status: None,
+                    candidate_sha: None,
+                    state: ExecState::Intent,
+                    dispatch_key: "dp-a-exec".to_string(),
+                },
+            )
+        })
+    });
+    assert_eq!(execution.state, ExecState::Intent);
+    let moved_exec =
+        with_method_audit(&store, &actor, LATER, "execution.update", |audit, actor| {
+            store.write(actor, LATER, move |txn| {
+                txn.update_execution(
+                    &audit,
+                    ExecutionUpdate {
+                        id: "a-exec".to_string(),
+                        expected_state: ExecState::Intent,
+                        state: ExecState::Running,
+                        result_status: None,
+                        candidate_sha: None,
+                    },
+                )
+            })
+        });
+    assert_eq!(moved_exec.state, ExecState::Running);
+
+    // Receipts/scores/problems/quotas/holds/closures.
+    let receipt = with_method_audit(&store, &actor, NOW, "receipt.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_receipt(
+                &audit,
+                NewReceipt {
+                    id: "a-receipt".to_string(),
+                    execution_id: "a-exec".to_string(),
+                    card_id: "a-card".to_string(),
+                    status: "ok".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+    });
+    assert_eq!(receipt.id, "a-receipt");
+    let score = with_method_audit(&store, &actor, NOW, "score.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_score(
+                &audit,
+                NewScore {
+                    id: "a-score".to_string(),
+                    execution_id: "a-exec".to_string(),
+                    card_id: "a-card".to_string(),
+                    category: "tests".to_string(),
+                    score: 100,
+                    evidence: "ok".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+    });
+    assert_eq!(score.score, 100);
+    let problem = with_method_audit(&store, &actor, NOW, "problem.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_problem(
+                &audit,
+                NewProblem {
+                    id: "a-problem".to_string(),
+                    card_id: Some("a-card".to_string()),
+                    execution_id: Some("a-exec".to_string()),
+                    kind: "flake".to_string(),
+                    signature: "asig".to_string(),
+                    summary: "summary".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+    });
+    assert_eq!(problem.id, "a-problem");
+    let quota = with_method_audit(&store, &actor, NOW, "quota.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_quota(
+                &audit,
+                NewQuota {
+                    id: "a-quota".to_string(),
+                    harness: "ah".to_string(),
+                    period_start: 1,
+                    period_end: None,
+                    reason: "limit".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )
+        })
+    });
+    assert_eq!(quota.id, "a-quota");
+    let hold = with_method_audit(&store, &actor, NOW, "quota_hold.create", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.create_quota_hold(
+                &audit,
+                NewQuotaHold {
+                    id: "a-hold".to_string(),
+                    card_id: "a-card".to_string(),
+                    stage: Stage::Spec,
+                    attempt: 0,
+                    slot: "H".to_string(),
+                    harness: "ah".to_string(),
+                    infra_retry: 0,
+                    reason: "limit".to_string(),
+                    until: NOW + 100,
+                },
+            )
+        })
+    });
+    assert_eq!(hold.id, "a-hold");
+    let released = with_method_audit(
+        &store,
+        &actor,
+        LATER,
+        "quota_hold.release",
+        |audit, actor| {
+            store.write(actor, LATER, move |txn| {
+                txn.release_quota_hold(&audit, "a-hold")
+            })
+        },
+    );
+    assert_eq!(released.released_at, Some(LATER));
+    let closure = with_method_audit(
+        &store,
+        &actor,
+        NOW,
+        "quota_closure.create",
+        |audit, actor| {
+            store.write(actor, NOW, move |txn| {
+                txn.create_quota_closure(
+                    &audit,
+                    NewQuotaClosure {
+                        id: "a-closure".to_string(),
+                        card_id: "a-card".to_string(),
+                        stage: Stage::Plan,
+                        attempt: 0,
+                        slot: "C".to_string(),
+                        harness: "ah".to_string(),
+                        infra_retry: 0,
+                        reason: "limit".to_string(),
+                        until: NOW + 100,
+                    },
+                )
+            })
+        },
+    );
+    assert_eq!(closure.id, "a-closure");
+
+    // record_denial audit-only commit.
+    with_method_audit(&store, &actor, NOW, "audit.denial", |audit, actor| {
+        store.record_denial(actor, NOW, &audit)
+    });
+}
+
+#[test]
+fn engine_read_queries_filter_all_components_and_state() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    let actor = human_actor("alice");
+    create_card(&store, &actor, "filter-a", "repo", "FA", CardKind::Wave);
+    create_card(&store, &actor, "filter-b", "repo", "FB", CardKind::Wave);
+    raw_write(&store, |conn| {
+        // Request filter: wrong actor and wrong request_id inserted before target.
+        conn.execute_batch(
+            "INSERT INTO requests (id, actor_id, request_id, payload_sha256, card_id, action, expected_version, payload, result, status, origin, created_at, completed_at) VALUES
+              ('req-other','alice','rq-other','sha',NULL,'act',NULL,'{}','ok','done','cli',1,1),
+              ('req-bob','bob','rq-a','sha',NULL,'act',NULL,'{}','ok','done','cli',2,2),
+              ('req-a','alice','rq-a','sha',NULL,'act',NULL,'{}','ok','done','cli',3,3);
+             INSERT INTO executions (id, card_id, stage, slot, harness, model, attempt, infra_retry, result_status, candidate_sha, state, dispatch_key, created_at, updated_at) VALUES
+              ('ex-wstage','filter-a','build','S','h','m',1,0,NULL,NULL,'running','dp-wstage',1,1),
+              ('ex-wattempt','filter-a','plan','S','h','m',2,0,NULL,NULL,'running','dp-wattempt',2,2),
+              ('ex-wslot','filter-a','plan','T','h','m',1,0,NULL,NULL,'running','dp-wslot',3,3),
+              ('ex-term','filter-a','plan','S','h','m',1,0,NULL,NULL,'accepted','dp-term',4,4),
+              ('ex-failed','filter-a','spec','A','h','m',0,0,NULL,NULL,'failed','dp-failed',5,5),
+              ('ex-cancelled','filter-a','spec','B','h','m',0,0,NULL,NULL,'cancelled','dp-cancelled',6,6),
+              ('ex-target','filter-a','plan','S','h','m',1,0,NULL,NULL,'running','dp-target',7,7);
+             INSERT INTO quota_holds (id, card_id, stage, attempt, slot, harness, infra_retry, reason, until, created_at, released_at) VALUES
+              ('hold-wcard','filter-b','plan',1,'S','h',2,'limit',42,1,NULL),
+              ('hold-wstage','filter-a','spec',1,'S','h',2,'limit',42,2,NULL),
+              ('hold-wattempt','filter-a','plan',2,'S','h',2,'limit',42,3,NULL),
+              ('hold-wslot','filter-a','plan',1,'T','h',2,'limit',42,4,NULL),
+              ('hold-winfra','filter-a','plan',1,'S','h',3,'limit',42,5,NULL),
+              ('hold-released','filter-a','plan',1,'S','h',2,'limit',42,6,999),
+              ('hold-target','filter-a','plan',1,'S','h',2,'limit',42,7,NULL);
+             INSERT INTO quota_closures (id, card_id, stage, attempt, slot, harness, infra_retry, reason, until, created_at) VALUES
+              ('clos-wcard','filter-b','plan',1,'S','h',2,'limit',42,1),
+              ('clos-wstage','filter-a','spec',1,'S','h',2,'limit',42,2),
+              ('clos-wattempt','filter-a','plan',2,'S','h',2,'limit',42,3),
+              ('clos-wslot','filter-a','plan',1,'T','h',2,'limit',42,4),
+              ('clos-winfra','filter-a','plan',1,'S','h',3,'limit',42,5),
+              ('clos-target','filter-a','plan',1,'S','h',2,'limit',42,6);",
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    })
+    .expect("raw filter fixtures");
+    let view = store.read_view().unwrap();
+    assert_eq!(
+        view.request_by_actor_request("alice", "rq-a")
+            .unwrap()
+            .unwrap()
+            .id,
+        "req-a"
+    );
+    assert_eq!(
+        view.request_by_actor_request("bob", "rq-a")
+            .unwrap()
+            .unwrap()
+            .id,
+        "req-bob"
+    );
+    assert!(view
+        .request_by_actor_request("carol", "rq-a")
+        .unwrap()
+        .is_none());
+    assert!(view
+        .request_by_actor_request("alice", "rq-missing")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        view.active_execution("filter-a", Stage::Plan, 1, "S")
+            .unwrap()
+            .unwrap()
+            .id,
+        "ex-target"
+    );
+    assert_eq!(
+        view.active_execution("filter-a", Stage::Build, 1, "S")
+            .unwrap()
+            .unwrap()
+            .id,
+        "ex-wstage"
+    );
+    assert_eq!(
+        view.active_execution("filter-a", Stage::Plan, 2, "S")
+            .unwrap()
+            .unwrap()
+            .id,
+        "ex-wattempt"
+    );
+    assert_eq!(
+        view.active_execution("filter-a", Stage::Plan, 1, "T")
+            .unwrap()
+            .unwrap()
+            .id,
+        "ex-wslot"
+    );
+    assert!(view
+        .active_execution("filter-a", Stage::Plan, 1, "MISSING")
+        .unwrap()
+        .is_none());
+    let active_ids: Vec<String> = view
+        .active_executions_for_card("filter-a")
+        .unwrap()
+        .into_iter()
+        .map(|execution| execution.id)
+        .collect();
+    assert_eq!(
+        active_ids,
+        vec![
+            "ex-wstage".to_string(),
+            "ex-wattempt".to_string(),
+            "ex-wslot".to_string(),
+            "ex-target".to_string()
+        ]
+    );
+    assert_eq!(
+        view.quota_hold_active("filter-a", Stage::Plan, 1, "S", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "hold-target"
+    );
+    assert_eq!(
+        view.quota_hold_active("filter-a", Stage::Spec, 1, "S", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "hold-wstage"
+    );
+    assert_eq!(
+        view.quota_hold_active("filter-a", Stage::Plan, 2, "S", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "hold-wattempt"
+    );
+    assert_eq!(
+        view.quota_hold_active("filter-a", Stage::Plan, 1, "T", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "hold-wslot"
+    );
+    assert_eq!(
+        view.quota_hold_active("filter-a", Stage::Plan, 1, "S", 3)
+            .unwrap()
+            .unwrap()
+            .id,
+        "hold-winfra"
+    );
+    assert_eq!(
+        view.quota_hold_active("filter-b", Stage::Plan, 1, "S", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "hold-wcard"
+    );
+    assert!(view
+        .quota_hold_active("filter-a", Stage::Spec, 1, "T", 3)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        view.quota_closure("filter-a", Stage::Plan, 1, "S", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "clos-target"
+    );
+    assert_eq!(
+        view.quota_closure("filter-a", Stage::Spec, 1, "S", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "clos-wstage"
+    );
+    assert_eq!(
+        view.quota_closure("filter-a", Stage::Plan, 2, "S", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "clos-wattempt"
+    );
+    assert_eq!(
+        view.quota_closure("filter-a", Stage::Plan, 1, "T", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "clos-wslot"
+    );
+    assert_eq!(
+        view.quota_closure("filter-a", Stage::Plan, 1, "S", 3)
+            .unwrap()
+            .unwrap()
+            .id,
+        "clos-winfra"
+    );
+    assert_eq!(
+        view.quota_closure("filter-b", Stage::Plan, 1, "S", 2)
+            .unwrap()
+            .unwrap()
+            .id,
+        "clos-wcard"
+    );
+    assert!(view
+        .quota_closure("filter-a", Stage::Spec, 1, "T", 3)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn read_view_list_queries_have_deterministic_ordering() {
+    let temp = TestDir::new();
+    let store = open_store(&temp.state_path());
+    raw_write(&store, |conn| {
+        conn.execute_batch(
+            "INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at)
+               VALUES ('p','ord','P',NULL,'wave','Root','running',NULL,NULL,NULL,1,'{}','seed',1,1);
+             INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at)
+               VALUES ('pb','ord','P.B','p','card','B','blocked',NULL,NULL,NULL,1,'{}','seed',1,1);
+             INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at)
+               VALUES ('pa','ord','P.A','p','card','A','running',NULL,NULL,NULL,2,'{}','seed',1,1);
+             INSERT INTO cards (id, repo, key, parent_id, kind, title, state, stage, attempt, workflow, version, payload, created_by, created_at, updated_at)
+               VALUES ('pb1','ord','P.B.1','pb','card','B1','running',NULL,NULL,NULL,2,'{}','seed',1,1);
+
+             INSERT INTO requests (id, actor_id, request_id, payload_sha256, card_id, action, expected_version, payload, result, status, origin, created_at, completed_at) VALUES
+               ('req-z','actor-ord','rq-z','sha','p','a',NULL,'{}','ok','done','cli',30,30),
+               ('req-b','actor-ord','rq-b','sha','p','a',NULL,'{}','ok','done','cli',20,20),
+               ('req-a','actor-ord','rq-a','sha','p','a',NULL,'{}','ok','done','cli',20,20),
+               ('req-c','actor-ord','rq-c','sha','p','a',NULL,'{}','ok','done','cli',10,10);
+
+             INSERT INTO executions (id, card_id, stage, slot, harness, model, attempt, infra_retry, result_status, candidate_sha, state, dispatch_key, created_at, updated_at) VALUES
+               ('ex-z','p','spec','D','h','m',1,0,NULL,NULL,'accepted','dp-z',30,30),
+               ('ex-b','p','spec','A','h','m',0,0,NULL,NULL,'running','dp-b',20,20),
+               ('ex-f','p','spec','E','h','m',2,0,NULL,NULL,'failed','dp-f',5,5),
+               ('ex-a','p','plan','B','h','m',1,0,NULL,NULL,'intent','dp-a',20,20),
+               ('ex-c','p','build','C','h','m',0,0,NULL,NULL,'running','dp-c',10,10);
+
+             INSERT INTO artifacts (id, execution_id, card_id, kind, digest, sha256, size, content, metadata, created_at) VALUES
+               ('art-z',NULL,'p','k','d','s',1,X'00','{}',30),
+               ('art-b','ex-b','p','k','d','s',1,X'00','{}',20),
+               ('art-a','ex-b','p','k','d','s',1,X'00','{}',20);
+
+             INSERT INTO receipts (id, execution_id, card_id, status, payload, created_at) VALUES
+               ('rec-z','ex-b','p','ok','{}',30),
+               ('rec-b','ex-f','p','ok','{}',20),
+               ('rec-a','ex-a','p','ok','{}',20),
+               ('rec-c','ex-c','p','ok','{}',10);
+
+             INSERT INTO scores (id, execution_id, card_id, category, score, evidence, payload, created_at) VALUES
+               ('s-c','ex-b','p','beta',1,'e','{}',30),
+               ('s-b','ex-b','p','alpha',1,'e','{}',20),
+               ('s-a','ex-a','p','gamma',1,'e','{}',20);
+
+             INSERT INTO problems (id, card_id, execution_id, kind, signature, summary, payload, created_at) VALUES
+               ('pr-late','p','ex-b','k','sig1','s','{}',30),
+               ('pr-other','p',NULL,'k','sig2','s','{}',15),
+               ('pr-b','p','ex-a','k','sig1','s','{}',20),
+               ('pr-a','p','ex-a','k','sig1','s','{}',20);
+
+             INSERT INTO quota_holds (id, card_id, stage, attempt, slot, harness, infra_retry, reason, until, created_at, released_at) VALUES
+               ('qh-z','p','spec',0,'O3','h',0,'limit',42,30,1),
+               ('qh-b','p','spec',0,'O2','h',0,'limit',42,20,1),
+               ('qh-a','p','spec',0,'O1','h',0,'limit',42,20,1),
+               ('qh-0','p','spec',0,'O0','h',0,'limit',42,10,1);
+
+             INSERT INTO quota_closures (id, card_id, stage, attempt, slot, harness, infra_retry, reason, until, created_at) VALUES
+               ('qc-z','p','spec',0,'O3','h',0,'limit',42,30),
+               ('qc-b','p','spec',0,'O2','h',0,'limit',42,20),
+               ('qc-a','p','spec',0,'O1','h',0,'limit',42,20),
+               ('qc-0','p','spec',0,'O0','h',0,'limit',42,10);
+
+             INSERT INTO selections (id, card_id, actor_id, initiator_id, approver_id, revision, revision_sha256, digest, self_approved, created_at, updated_at) VALUES
+               ('sel-z','p','u','u',NULL,'rev','a','b',NULL,30,30),
+               ('sel-b','p','u','u','u','rev','a','b',1,20,20),
+               ('sel-a','p','u','u','u','rev','a','b',1,20,20),
+               ('sel-0','p','u','u','u','rev','a','b',1,10,10);
+
+             INSERT INTO approvals (id, selection_id, card_id, revision, revision_sha256, digest, initiator_id, approver_id, self_approved, created_at) VALUES
+               ('ap-z','sel-z','p','rev','a','b','u','u',1,30),
+               ('ap-b','sel-b','p','rev','a','b','u','u',1,20),
+               ('ap-a','sel-a','p','rev','a','b','u','u',1,20),
+               ('ap-0','sel-0','p','rev','a','b','u','u',1,10);
+
+             INSERT INTO outbox (id, dispatch_key, effect_type, payload, status, claim_id, claimed_at, lease_until, attempts, result, created_at, updated_at) VALUES
+               ('ob-3','dko-3','e','{}','pending',NULL,NULL,NULL,0,NULL,30,30),
+               ('ob-b','dko-b','e','{}','pending',NULL,NULL,NULL,0,NULL,20,20),
+               ('ob-a','dko-a','e','{}','pending',NULL,NULL,NULL,0,NULL,20,20),
+               ('ob-0','dko-0','e','{}','pending',NULL,NULL,NULL,0,NULL,10,10);
+
+             INSERT INTO users (id, username, password_hash, role, disabled_at, created_at) VALUES
+               ('u-charlie','Charlie','h','viewer',NULL,1),
+               ('u-alice','alice','h','viewer',NULL,1),
+               ('u-bob','Bob','h','viewer',NULL,1),
+               ('u-ord','orduser','h','viewer',NULL,1);
+
+             INSERT INTO sessions (id, session_hash, user_id, created_at, last_seen_at, expires_at, revoked_at) VALUES
+               ('s-z','0000000000000000000000000000000000000000000000000000000000000001','u-ord',30,NULL,999,NULL),
+               ('s-b','0000000000000000000000000000000000000000000000000000000000000002','u-ord',20,NULL,999,NULL),
+               ('s-a','0000000000000000000000000000000000000000000000000000000000000003','u-ord',20,NULL,999,NULL),
+               ('s-0','0000000000000000000000000000000000000000000000000000000000000004','u-ord',10,NULL,999,NULL);
+
+             INSERT INTO tokens (id, token_hash, user_id, label, created_at, expires_at, revoked_at, last_used_at) VALUES
+               ('t-z','0000000000000000000000000000000000000000000000000000000000000005','u-ord','p',30,NULL,NULL,NULL),
+               ('t-b','0000000000000000000000000000000000000000000000000000000000000006','u-ord','p',20,NULL,NULL,NULL),
+               ('t-a','0000000000000000000000000000000000000000000000000000000000000007','u-ord','p',20,NULL,NULL,NULL),
+               ('t-0','0000000000000000000000000000000000000000000000000000000000000008','u-ord','p',10,NULL,NULL,NULL);
+
+             INSERT INTO audit_log (id, actor_id, actor_kind, session_or_token_id, action, target_type, target_id, repo, card_version, request_id, result, reason, origin, created_at) VALUES
+               ('aud-z','aud-ord','human',NULL,'a','card','target-ord',NULL,NULL,NULL,'ok',NULL,'cli',30),
+               ('aud-b','aud-ord','human',NULL,'a','card','target-ord',NULL,NULL,NULL,'ok',NULL,'cli',20),
+               ('aud-other','other','human',NULL,'a','card','other',NULL,NULL,NULL,'ok',NULL,'cli',15),
+               ('aud-a','aud-ord','human',NULL,'a','card','target-ord',NULL,NULL,NULL,'ok',NULL,'cli',20),
+               ('aud-0','aud-ord','human',NULL,'a','card','target-ord',NULL,NULL,NULL,'ok',NULL,'cli',10);",
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    })
+    .expect("raw ordering fixtures");
+    let view = store.read_view().unwrap();
+    let card_keys = |cards: Vec<Card>| cards.into_iter().map(|card| card.key).collect::<Vec<_>>();
+    assert_eq!(
+        card_keys(view.cards_by_repo("ord").unwrap()),
+        vec!["P", "P.A", "P.B", "P.B.1"]
+    );
+    assert_eq!(
+        view.cards_by_parent("p")
+            .unwrap()
+            .into_iter()
+            .map(|card| card.id)
+            .collect::<Vec<_>>(),
+        vec!["pa", "pb"]
+    );
+    assert_eq!(
+        view.card_children("p")
+            .unwrap()
+            .into_iter()
+            .map(|card| card.id)
+            .collect::<Vec<_>>(),
+        vec!["pa", "pb"]
+    );
+    assert_eq!(
+        card_keys(view.cards_by_state("ord", CardState::Running).unwrap()),
+        vec!["P", "P.A", "P.B.1"]
+    );
+    assert_eq!(
+        card_keys(view.cards_by_version("ord", 2).unwrap()),
+        vec!["P.A", "P.B.1"]
+    );
+    assert_eq!(
+        card_keys(view.card_tree("p").unwrap()),
+        vec!["P", "P.A", "P.B", "P.B.1"]
+    );
+    assert_eq!(
+        view.requests_by_actor("actor-ord")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["req-c", "req-a", "req-b", "req-z"]
+    );
+    assert_eq!(
+        view.requests_for_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["req-c", "req-a", "req-b", "req-z"]
+    );
+    assert_eq!(
+        view.executions_by_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["ex-f", "ex-c", "ex-a", "ex-b", "ex-z"]
+    );
+    assert_eq!(
+        view.active_executions_for_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["ex-c", "ex-a", "ex-b"]
+    );
+    assert_eq!(
+        view.artifacts_for_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["art-a", "art-b", "art-z"]
+    );
+    assert_eq!(
+        view.artifacts_for_execution("ex-b")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["art-a", "art-b"]
+    );
+    assert_eq!(
+        view.receipts_by_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["rec-c", "rec-a", "rec-b", "rec-z"]
+    );
+    assert_eq!(
+        view.scores_by_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["s-a", "s-b", "s-c"]
+    );
+    assert_eq!(
+        view.scores_by_execution("ex-b")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["s-b", "s-c"]
+    );
+    assert_eq!(
+        view.problems_by_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["pr-other", "pr-a", "pr-b", "pr-late"]
+    );
+    assert_eq!(
+        view.problems_by_signature("sig1")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["pr-a", "pr-b", "pr-late"]
+    );
+    assert_eq!(
+        view.quota_holds_for_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["qh-0", "qh-a", "qh-b", "qh-z"]
+    );
+    assert_eq!(
+        view.quota_closures_for_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["qc-0", "qc-a", "qc-b", "qc-z"]
+    );
+    assert_eq!(
+        view.selections_for_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["sel-0", "sel-a", "sel-b", "sel-z"]
+    );
+    assert_eq!(
+        view.approvals_for_card("p")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["ap-0", "ap-a", "ap-b", "ap-z"]
+    );
+    assert_eq!(
+        view.approval_for_selection("sel-b").unwrap().unwrap().id,
+        "ap-b"
+    );
+    assert_eq!(
+        view.outbox_by_status(OutboxStatus::Pending)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["ob-0", "ob-a", "ob-b", "ob-3"]
+    );
+    assert_eq!(
+        view.outbox_pending()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["ob-0", "ob-a", "ob-b", "ob-3"]
+    );
+    assert_eq!(
+        view.users()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.username)
+            .collect::<Vec<_>>(),
+        vec!["alice", "Bob", "Charlie", "orduser"]
+    );
+    assert_eq!(
+        view.sessions_for_user("u-ord")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["s-0", "s-a", "s-b", "s-z"]
+    );
+    assert_eq!(
+        view.tokens_for_user("u-ord")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["t-0", "t-a", "t-b", "t-z"]
+    );
+    assert_eq!(
+        view.audit_entries()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["aud-0", "aud-other", "aud-a", "aud-b", "aud-z"]
+    );
+    assert_eq!(
+        view.audit_entries_for_actor("aud-ord")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["aud-0", "aud-a", "aud-b", "aud-z"]
+    );
+    assert_eq!(
+        view.audit_entries_for_target("card", "target-ord")
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec!["aud-0", "aud-a", "aud-b", "aud-z"]
+    );
 }

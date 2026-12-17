@@ -39,6 +39,7 @@ pub enum StoreError {
     WriterPanic,
     WriterTransactionOpen,
     WriterClosed,
+    TransactionFailed,
     Conflict(String),
     NotFound(String),
     Validation(String),
@@ -153,6 +154,9 @@ impl fmt::Display for StoreError {
                 )
             }
             StoreError::WriterClosed => write!(f, "writer thread is closed"),
+            StoreError::TransactionFailed => {
+                write!(f, "write transaction has failed and cannot commit")
+            }
             StoreError::Conflict(message) => write!(f, "conflict: {message}"),
             StoreError::NotFound(message) => write!(f, "not found: {message}"),
             StoreError::Validation(message) => write!(f, "validation failed: {message}"),

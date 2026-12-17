@@ -7,16 +7,17 @@ use sha2::{Digest, Sha256};
 use crate::error::map_sqlite;
 use crate::model::{
     is_sha256_hex, ActorContext, Approval, ArtifactMeta, AuditRecord, Card, CardUpdate, Execution,
-    NewApproval, NewArtifact, NewCard, NewExecution, NewOutbox, NewProblem, NewQuota,
-    NewQuotaClosure, NewQuotaHold, NewReceipt, NewScore, NewSelection, NewSession, NewToken,
-    NewUser, OutboxEntry, OutboxStatus, Problem, Quota, QuotaClosure, QuotaHold, Receipt,
-    RequestInput, RequestOutcome, RequestRecord, Score, Selection, Session, Token, User,
+    ExecutionUpdate, NewApproval, NewArtifact, NewCard, NewExecution, NewOutbox, NewProblem,
+    NewQuota, NewQuotaClosure, NewQuotaHold, NewReceipt, NewScore, NewSelection, NewSession,
+    NewToken, NewUser, OutboxEntry, OutboxResolution, OutboxStatus, Problem, Quota, QuotaClosure,
+    QuotaHold, Receipt, RequestInput, RequestOutcome, RequestRecord, Score, Selection, Session,
+    Token, User,
 };
 use crate::read::{
-    approval_from_row, card_from_row, outbox_from_row, quota_hold_from_row, request_from_row,
-    selection_from_row, session_from_row, token_from_row, user_from_row, APPROVAL_COLUMNS,
-    CARD_COLUMNS, OUTBOX_COLUMNS, QUOTA_HOLD_COLUMNS, REQUEST_COLUMNS, SELECTION_COLUMNS,
-    SESSION_COLUMNS, TOKEN_COLUMNS, USER_COLUMNS,
+    approval_from_row, card_from_row, execution_from_row, outbox_from_row, quota_hold_from_row,
+    request_from_row, selection_from_row, session_from_row, token_from_row, user_from_row,
+    APPROVAL_COLUMNS, CARD_COLUMNS, EXECUTION_COLUMNS, OUTBOX_COLUMNS, QUOTA_HOLD_COLUMNS,
+    REQUEST_COLUMNS, SELECTION_COLUMNS, SESSION_COLUMNS, TOKEN_COLUMNS, USER_COLUMNS,
 };
 use crate::{Store, StoreError};
 
@@ -25,8 +26,17 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn sql_error(error: rusqlite::Error) -> StoreError {
+    let extended = error.sqlite_extended_error_code();
     match map_sqlite(error) {
-        StoreError::Constraint(message) => StoreError::Conflict(message),
+        StoreError::Constraint(message) => match extended {
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY) => StoreError::NotFound(message),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK)
+            | Some(rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL)
+            | Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER) => StoreError::Validation(message),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+            | Some(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY) => StoreError::Conflict(message),
+            _ => StoreError::Conflict(message),
+        },
         other => other,
     }
 }
@@ -79,6 +89,15 @@ fn fetch_card(conn: &Connection, id: &str) -> Result<Option<Card>, StoreError> {
         &format!("SELECT {CARD_COLUMNS} FROM cards WHERE id = ?1"),
         params![id],
         card_from_row,
+    )
+}
+
+fn fetch_execution(conn: &Connection, id: &str) -> Result<Option<Execution>, StoreError> {
+    crate::read::query_optional(
+        conn,
+        &format!("SELECT {EXECUTION_COLUMNS} FROM executions WHERE id = ?1"),
+        params![id],
+        execution_from_row,
     )
 }
 
@@ -169,6 +188,22 @@ fn fetch_quota_hold(conn: &Connection, id: &str) -> Result<Option<QuotaHold>, St
     )
 }
 
+fn validate_execution_card(
+    conn: &Connection,
+    execution_id: &str,
+    card_id: &str,
+    link_name: &str,
+) -> Result<Execution, StoreError> {
+    let execution = fetch_execution(conn, execution_id)?
+        .ok_or_else(|| StoreError::NotFound("execution".to_string()))?;
+    if execution.card_id != card_id {
+        return Err(StoreError::Conflict(format!(
+            "{link_name} execution_id does not belong to card"
+        )));
+    }
+    Ok(execution)
+}
+
 fn id_string_from_row(row: &Row<'_>) -> rusqlite::Result<String> {
     row.get(0)
 }
@@ -218,6 +253,7 @@ pub struct WriteTxn<'a> {
     conn: &'a mut Connection,
     actor: &'a ActorContext,
     now: i64,
+    failed: bool,
 }
 
 impl WriteTxn<'_> {
@@ -229,13 +265,52 @@ impl WriteTxn<'_> {
         self.now
     }
 
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    fn run_op<T>(
+        &mut self,
+        operation: impl FnOnce(&mut WriteTxn<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if self.failed {
+            return Err(StoreError::TransactionFailed);
+        }
+        match operation(self) {
+            Ok(value) => {
+                if self.failed {
+                    Err(StoreError::TransactionFailed)
+                } else {
+                    Ok(value)
+                }
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
     // ---------------- cards ----------------
 
     pub fn create_card(&mut self, audit: &AuditRecord, card: NewCard) -> Result<Card, StoreError> {
+        self.run_op(|txn| txn.create_card_inner(audit, card))
+    }
+
+    fn create_card_inner(
+        &mut self,
+        audit: &AuditRecord,
+        card: NewCard,
+    ) -> Result<Card, StoreError> {
         validate_card_key(&card.key)?;
         validate_attempt_and_retry(card.attempt, None)?;
         if card.version < 0 {
             return Err(validation("card version must be non-negative"));
+        }
+        if let Some(parent_id) = &card.parent_id {
+            if fetch_card(self.conn, parent_id)?.is_none() {
+                return Err(StoreError::NotFound("parent card".to_string()));
+            }
         }
         let effective_audit = audit_with_version(audit, card.version);
         insert_audit(self.conn, self.actor, self.now, &effective_audit)?;
@@ -281,6 +356,14 @@ impl WriteTxn<'_> {
     }
 
     pub fn update_card(
+        &mut self,
+        audit: &AuditRecord,
+        update: CardUpdate,
+    ) -> Result<Card, StoreError> {
+        self.run_op(|txn| txn.update_card_inner(audit, update))
+    }
+
+    fn update_card_inner(
         &mut self,
         audit: &AuditRecord,
         update: CardUpdate,
@@ -333,11 +416,31 @@ impl WriteTxn<'_> {
 
     // ---------------- requests / idempotency ----------------
 
-    pub fn execute_request(
+    pub fn execute_request<F>(
         &mut self,
         audit: &AuditRecord,
         input: RequestInput,
-    ) -> Result<RequestOutcome, StoreError> {
+        result: &str,
+        change: Option<CardUpdate>,
+        effect: F,
+    ) -> Result<RequestOutcome, StoreError>
+    where
+        F: FnOnce(&mut WriteTxn<'_>) -> Result<(), StoreError>,
+    {
+        self.run_op(|txn| txn.execute_request_inner(audit, input, result, change, effect))
+    }
+
+    fn execute_request_inner<F>(
+        &mut self,
+        audit: &AuditRecord,
+        input: RequestInput,
+        result: &str,
+        change: Option<CardUpdate>,
+        effect: F,
+    ) -> Result<RequestOutcome, StoreError>
+    where
+        F: FnOnce(&mut WriteTxn<'_>) -> Result<(), StoreError>,
+    {
         audit.validate()?;
         validate_non_empty("request.id", &input.id)?;
         validate_non_empty("request.request_id", &input.request_id)?;
@@ -352,6 +455,24 @@ impl WriteTxn<'_> {
             return Err(validation(
                 "request.card_id and expected_version must be provided together",
             ));
+        }
+        validate_non_empty("request.result", result)?;
+        if let Some(context_request_id) = &self.actor.request_id {
+            if context_request_id != &input.request_id {
+                return Err(validation("actor.request_id must match request.request_id"));
+            }
+        }
+        if let Some(change) = &change {
+            match (&input.card_id, input.expected_version) {
+                (Some(card_id), Some(expected_version))
+                    if card_id == &change.id && expected_version == change.expected_version => {}
+                _ => {
+                    return Err(validation(
+                        "request change must match request.card_id and expected_version",
+                    ));
+                }
+            }
+            validate_attempt_and_retry(change.attempt, None)?;
         }
         let payload_sha256 = sha256_hex(input.payload.as_bytes());
         if let Some(existing) = crate::read::query_optional(
@@ -371,26 +492,46 @@ impl WriteTxn<'_> {
                     "request_id already used with a different intent".to_string(),
                 ));
             }
+            // Replay returns the persisted result without CAS, audit or effect closure.
             return Ok(RequestOutcome {
                 request: existing,
                 replayed: true,
             });
         }
 
+        // Fresh request: optional CAS increment of the card; never replaces card payload
+        // unless the caller supplied an explicit CardUpdate in `change`.
         let mut new_version: Option<i64> = None;
-        let result_text = if let (Some(card_id), Some(expected_version)) =
-            (&input.card_id, input.expected_version)
-        {
+        if let (Some(card_id), Some(expected_version)) = (&input.card_id, input.expected_version) {
             let next = expected_version
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Conflict("card version overflow".to_string()))?;
-            let changed = self
-                .conn
-                .execute(
-                    "UPDATE cards SET payload = ?1, version = ?2, updated_at = ?3 WHERE id = ?4 AND version = ?5",
-                    params![input.payload, next, self.now, card_id, expected_version],
-                )
-                .map_err(sql_error)?;
+            let changed = if let Some(change) = &change {
+                self.conn
+                    .execute(
+                        "UPDATE cards SET title = ?1, state = ?2, stage = ?3, attempt = ?4, workflow = ?5, payload = ?6, version = ?7, updated_at = ?8 WHERE id = ?9 AND version = ?10",
+                        params![
+                            change.title,
+                            change.state.as_str(),
+                            change.stage.map(|stage| stage.as_str()),
+                            change.attempt,
+                            change.workflow,
+                            change.payload,
+                            next,
+                            self.now,
+                            card_id,
+                            expected_version
+                        ],
+                    )
+                    .map_err(sql_error)?
+            } else {
+                self.conn
+                    .execute(
+                        "UPDATE cards SET version = ?1, updated_at = ?2 WHERE id = ?3 AND version = ?4",
+                        params![next, self.now, card_id, expected_version],
+                    )
+                    .map_err(sql_error)?
+            };
             if changed == 0 {
                 let exists: Option<i64> = self
                     .conn
@@ -407,10 +548,7 @@ impl WriteTxn<'_> {
                 };
             }
             new_version = Some(next);
-            format!("version={next}")
-        } else {
-            "ok".to_string()
-        };
+        }
 
         self.conn
             .execute(
@@ -424,17 +562,23 @@ impl WriteTxn<'_> {
                     input.action,
                     input.expected_version,
                     input.payload,
-                    result_text,
+                    result,
                     self.actor.origin.as_str(),
                     self.now
                 ],
             )
             .map_err(sql_error)?;
+        effect(self)?;
+        if self.failed {
+            return Err(StoreError::TransactionFailed);
+        }
         let effective_audit = match new_version {
             Some(version) => audit_with_version(audit, version),
             None => audit.clone(),
         };
-        insert_audit(self.conn, self.actor, self.now, &effective_audit)?;
+        let mut request_actor = self.actor.clone();
+        request_actor.request_id = Some(input.request_id.clone());
+        insert_audit(self.conn, &request_actor, self.now, &effective_audit)?;
         let request = fetch_request_by_id(self.conn, &input.id)?
             .ok_or_else(|| StoreError::NotFound("request".to_string()))?;
         Ok(RequestOutcome {
@@ -442,10 +586,17 @@ impl WriteTxn<'_> {
             replayed: false,
         })
     }
-
     // ---------------- outbox ----------------
 
     pub fn enqueue_outbox(
+        &mut self,
+        audit: &AuditRecord,
+        outbox: NewOutbox,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.enqueue_outbox_inner(audit, outbox))
+    }
+
+    fn enqueue_outbox_inner(
         &mut self,
         audit: &AuditRecord,
         outbox: NewOutbox,
@@ -471,6 +622,15 @@ impl WriteTxn<'_> {
     }
 
     pub fn claim_next_outbox(
+        &mut self,
+        audit: &AuditRecord,
+        claim_id: &str,
+        lease_ms: i64,
+    ) -> Result<Option<OutboxEntry>, StoreError> {
+        self.run_op(|txn| txn.claim_next_outbox_inner(audit, claim_id, lease_ms))
+    }
+
+    fn claim_next_outbox_inner(
         &mut self,
         audit: &AuditRecord,
         claim_id: &str,
@@ -542,6 +702,16 @@ impl WriteTxn<'_> {
         claim_id: &str,
         result: &str,
     ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.complete_outbox_inner(audit, dispatch_key, claim_id, result))
+    }
+
+    fn complete_outbox_inner(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        claim_id: &str,
+        result: &str,
+    ) -> Result<OutboxEntry, StoreError> {
         audit.validate()?;
         let entry = self.verify_current_claim(dispatch_key, claim_id)?;
         let changed = self
@@ -560,6 +730,16 @@ impl WriteTxn<'_> {
     }
 
     pub fn fail_outbox(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        claim_id: &str,
+        reason: &str,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.fail_outbox_inner(audit, dispatch_key, claim_id, reason))
+    }
+
+    fn fail_outbox_inner(
         &mut self,
         audit: &AuditRecord,
         dispatch_key: &str,
@@ -587,6 +767,13 @@ impl WriteTxn<'_> {
         &mut self,
         audit: &AuditRecord,
     ) -> Result<Vec<OutboxEntry>, StoreError> {
+        self.run_op(|txn| txn.reconcile_outbox_inner(audit))
+    }
+
+    fn reconcile_outbox_inner(
+        &mut self,
+        audit: &AuditRecord,
+    ) -> Result<Vec<OutboxEntry>, StoreError> {
         audit.validate()?;
         let ids: Vec<String> = crate::read::query_all(
             self.conn,
@@ -609,13 +796,74 @@ impl WriteTxn<'_> {
                 }
             }
         }
+        if updated.is_empty() {
+            return Ok(updated);
+        }
         insert_audit(self.conn, self.actor, self.now, audit)?;
         Ok(updated)
+    }
+
+    pub fn resolve_uncertain(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        resolution: OutboxResolution,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.run_op(|txn| txn.resolve_uncertain_inner(audit, dispatch_key, resolution))
+    }
+
+    fn resolve_uncertain_inner(
+        &mut self,
+        audit: &AuditRecord,
+        dispatch_key: &str,
+        resolution: OutboxResolution,
+    ) -> Result<OutboxEntry, StoreError> {
+        validate_non_empty("outbox.dispatch_key", dispatch_key)?;
+        let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.status != OutboxStatus::Uncertain {
+            return Err(StoreError::Conflict(
+                "outbox is not in uncertain state".to_string(),
+            ));
+        }
+        let changed = match resolution {
+            OutboxResolution::Done { result } => self
+                .conn
+                .execute(
+                    "UPDATE outbox SET status = 'done', result = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'uncertain'",
+                    params![result, self.now, entry.id],
+                )
+                .map_err(sql_error)?,
+            OutboxResolution::Retry => self
+                .conn
+                .execute(
+                    "UPDATE outbox SET status = 'pending', claim_id = NULL, claimed_at = NULL, lease_until = NULL, result = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'uncertain'",
+                    params![self.now, entry.id],
+                )
+                .map_err(sql_error)?,
+        };
+        if changed != 1 {
+            return Err(StoreError::Conflict(
+                "outbox resolution did not match uncertain state".to_string(),
+            ));
+        }
+        let resolved = fetch_outbox_by_id(self.conn, &entry.id)?
+            .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        insert_audit(self.conn, self.actor, self.now, audit)?;
+        Ok(resolved)
     }
 
     // ---------------- artifacts ----------------
 
     pub fn insert_artifact(
+        &mut self,
+        audit: &AuditRecord,
+        artifact: NewArtifact,
+    ) -> Result<ArtifactMeta, StoreError> {
+        self.run_op(|txn| txn.insert_artifact_inner(audit, artifact))
+    }
+
+    fn insert_artifact_inner(
         &mut self,
         audit: &AuditRecord,
         artifact: NewArtifact,
@@ -632,6 +880,9 @@ impl WriteTxn<'_> {
             return Err(validation("artifact digest does not match content"));
         }
         let size = artifact.content.len() as i64;
+        if let Some(execution_id) = &artifact.execution_id {
+            validate_execution_card(self.conn, execution_id, &artifact.card_id, "artifact")?;
+        }
         insert_audit(self.conn, self.actor, self.now, audit)?;
         self.conn
             .execute(
@@ -669,46 +920,31 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         selection: NewSelection,
     ) -> Result<Selection, StoreError> {
+        self.run_op(|txn| txn.create_selection_inner(audit, selection))
+    }
+
+    fn create_selection_inner(
+        &mut self,
+        audit: &AuditRecord,
+        selection: NewSelection,
+    ) -> Result<Selection, StoreError> {
         validate_non_empty("selection.id", &selection.id)?;
         validate_non_empty("selection.card_id", &selection.card_id)?;
-        validate_non_empty("selection.initiator_id", &selection.initiator_id)?;
         validate_non_empty("selection.revision", &selection.revision)?;
         validate_non_empty("selection.revision_sha256", &selection.revision_sha256)?;
         validate_non_empty("selection.digest", &selection.digest)?;
-        match (&selection.approver_id, selection.self_approved) {
-            (None, None) => {}
-            (Some(approver), Some(flag)) => {
-                validate_non_empty("selection.approver_id", approver)?;
-                let expected = approver == &selection.initiator_id;
-                if flag != expected {
-                    return Err(validation(
-                        "self_approved must match approver_id == initiator_id",
-                    ));
-                }
-            }
-            _ => {
-                return Err(validation(
-                    "approver_id and self_approved must both be set or both be null",
-                ));
-            }
-        }
         insert_audit(self.conn, self.actor, self.now, audit)?;
-        let self_value = selection
-            .self_approved
-            .map(|flag| if flag { 1_i64 } else { 0_i64 });
         self.conn
             .execute(
-                "INSERT INTO selections (id, card_id, actor_id, initiator_id, approver_id, revision, revision_sha256, digest, self_approved, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+                "INSERT INTO selections (id, card_id, actor_id, initiator_id, approver_id, revision, revision_sha256, digest, self_approved, created_at, updated_at) VALUES (?1,?2,?3,?4,NULL,?5,?6,?7,NULL,?8,?8)",
                 params![
                     selection.id,
                     selection.card_id,
                     self.actor.actor_id,
-                    selection.initiator_id,
-                    selection.approver_id,
+                    self.actor.actor_id,
                     selection.revision,
                     selection.revision_sha256,
                     selection.digest,
-                    self_value,
                     self.now
                 ],
             )
@@ -717,18 +953,25 @@ impl WriteTxn<'_> {
             id: selection.id,
             card_id: selection.card_id,
             actor_id: self.actor.actor_id.clone(),
-            initiator_id: selection.initiator_id,
-            approver_id: selection.approver_id,
+            initiator_id: self.actor.actor_id.clone(),
+            approver_id: None,
             revision: selection.revision,
             revision_sha256: selection.revision_sha256,
             digest: selection.digest,
-            self_approved: selection.self_approved,
+            self_approved: None,
             created_at: self.now,
             updated_at: self.now,
         })
     }
-
     pub fn approve_selection(
+        &mut self,
+        audit: &AuditRecord,
+        approval: NewApproval,
+    ) -> Result<Approval, StoreError> {
+        self.run_op(|txn| txn.approve_selection_inner(audit, approval))
+    }
+
+    fn approve_selection_inner(
         &mut self,
         audit: &AuditRecord,
         approval: NewApproval,
@@ -736,21 +979,12 @@ impl WriteTxn<'_> {
         validate_non_empty("approval.id", &approval.id)?;
         validate_non_empty("approval.selection_id", &approval.selection_id)?;
         validate_non_empty("approval.card_id", &approval.card_id)?;
-        validate_non_empty("approval.initiator_id", &approval.initiator_id)?;
-        validate_non_empty("approval.approver_id", &approval.approver_id)?;
         validate_non_empty("approval.revision", &approval.revision)?;
         validate_non_empty("approval.revision_sha256", &approval.revision_sha256)?;
         validate_non_empty("approval.digest", &approval.digest)?;
-        let expected_self = approval.approver_id == approval.initiator_id;
-        if approval.self_approved != expected_self {
-            return Err(validation(
-                "self_approved must match approver_id == initiator_id",
-            ));
-        }
         let selection = fetch_selection(self.conn, &approval.selection_id)?
             .ok_or_else(|| StoreError::NotFound("selection".to_string()))?;
         if approval.card_id != selection.card_id
-            || approval.initiator_id != selection.initiator_id
             || approval.revision != selection.revision
             || approval.revision_sha256 != selection.revision_sha256
             || approval.digest != selection.digest
@@ -766,8 +1000,10 @@ impl WriteTxn<'_> {
                 "selection is already approved".to_string(),
             ));
         }
-        insert_audit(self.conn, self.actor, self.now, audit)?;
-        let self_value = if approval.self_approved { 1_i64 } else { 0_i64 };
+        let approver_id = self.actor.actor_id.clone();
+        let self_approved = approver_id == selection.initiator_id;
+        let initiator_id = selection.initiator_id.clone();
+        let self_value = if self_approved { 1_i64 } else { 0_i64 };
         self.conn
             .execute(
                 "INSERT INTO approvals (id, selection_id, card_id, revision, revision_sha256, digest, initiator_id, approver_id, self_approved, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -778,8 +1014,8 @@ impl WriteTxn<'_> {
                     approval.revision,
                     approval.revision_sha256,
                     approval.digest,
-                    approval.initiator_id,
-                    approval.approver_id,
+                    initiator_id,
+                    approver_id,
                     self_value,
                     self.now
                 ],
@@ -789,13 +1025,14 @@ impl WriteTxn<'_> {
             .execute(
                 "UPDATE selections SET approver_id = ?1, self_approved = ?2, updated_at = ?3 WHERE id = ?4",
                 params![
-                    approval.approver_id,
+                    approver_id,
                     self_value,
                     self.now,
                     approval.selection_id
                 ],
             )
             .map_err(sql_error)?;
+        insert_audit(self.conn, self.actor, self.now, audit)?;
         Ok(Approval {
             id: approval.id,
             selection_id: approval.selection_id,
@@ -803,16 +1040,23 @@ impl WriteTxn<'_> {
             revision: approval.revision,
             revision_sha256: approval.revision_sha256,
             digest: approval.digest,
-            initiator_id: approval.initiator_id,
-            approver_id: approval.approver_id,
-            self_approved: approval.self_approved,
+            initiator_id,
+            approver_id,
+            self_approved,
             created_at: self.now,
         })
     }
-
     // ---------------- users / sessions / tokens ----------------
 
     pub fn create_user(&mut self, audit: &AuditRecord, user: NewUser) -> Result<User, StoreError> {
+        self.run_op(|txn| txn.create_user_inner(audit, user))
+    }
+
+    fn create_user_inner(
+        &mut self,
+        audit: &AuditRecord,
+        user: NewUser,
+    ) -> Result<User, StoreError> {
         validate_non_empty("user.id", &user.id)?;
         validate_non_empty("user.username", &user.username)?;
         validate_non_empty("user.password_hash", &user.password_hash)?;
@@ -846,15 +1090,38 @@ impl WriteTxn<'_> {
         user_id: &str,
         disabled_at: Option<i64>,
     ) -> Result<User, StoreError> {
+        self.run_op(|txn| txn.set_user_disabled_inner(audit, user_id, disabled_at))
+    }
+
+    fn set_user_disabled_inner(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+        disabled_at: Option<i64>,
+    ) -> Result<User, StoreError> {
         let existing = fetch_user(self.conn, user_id)?
             .ok_or_else(|| StoreError::NotFound("user".to_string()))?;
-        insert_audit(self.conn, self.actor, self.now, audit)?;
         self.conn
             .execute(
                 "UPDATE users SET disabled_at = ?1 WHERE id = ?2",
                 params![disabled_at, user_id],
             )
             .map_err(sql_error)?;
+        if disabled_at.is_some() {
+            self.conn
+                .execute(
+                    "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                    params![self.now, user_id],
+                )
+                .map_err(sql_error)?;
+            self.conn
+                .execute(
+                    "UPDATE tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                    params![self.now, user_id],
+                )
+                .map_err(sql_error)?;
+        }
+        insert_audit(self.conn, self.actor, self.now, audit)?;
         Ok(User {
             disabled_at,
             ..existing
@@ -862,10 +1129,23 @@ impl WriteTxn<'_> {
     }
 
     pub fn disable_user(&mut self, audit: &AuditRecord, user_id: &str) -> Result<User, StoreError> {
-        self.set_user_disabled(audit, user_id, Some(self.now))
+        self.run_op(|txn| {
+            let disabled_at = Some(txn.now);
+            txn.set_user_disabled_inner(audit, user_id, disabled_at)
+        })
     }
 
+    /// Create a hashed session; `expires_at` must be strictly in the future. Updating
+    /// `last_seen_at` is an auth-handler concern (R1.5) and intentionally not exposed here.
     pub fn create_session(
+        &mut self,
+        audit: &AuditRecord,
+        session: NewSession,
+    ) -> Result<Session, StoreError> {
+        self.run_op(|txn| txn.create_session_inner(audit, session))
+    }
+
+    fn create_session_inner(
         &mut self,
         audit: &AuditRecord,
         session: NewSession,
@@ -873,6 +1153,9 @@ impl WriteTxn<'_> {
         validate_non_empty("session.id", &session.id)?;
         validate_non_empty("session.user_id", &session.user_id)?;
         validate_hash("session.session_hash", &session.session_hash)?;
+        if session.expires_at <= self.now {
+            return Err(validation("session.expires_at must be in the future"));
+        }
         let user = fetch_user(self.conn, &session.user_id)?
             .ok_or_else(|| StoreError::NotFound("user".to_string()))?;
         if user.disabled_at.is_some() {
@@ -906,6 +1189,14 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         session_id: &str,
     ) -> Result<Session, StoreError> {
+        self.run_op(|txn| txn.revoke_session_inner(audit, session_id))
+    }
+
+    fn revoke_session_inner(
+        &mut self,
+        audit: &AuditRecord,
+        session_id: &str,
+    ) -> Result<Session, StoreError> {
         let existing = fetch_session(self.conn, session_id)?
             .ok_or_else(|| StoreError::NotFound("session".to_string()))?;
         insert_audit(self.conn, self.actor, self.now, audit)?;
@@ -930,6 +1221,14 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         user_id: &str,
     ) -> Result<usize, StoreError> {
+        self.run_op(|txn| txn.revoke_all_user_sessions_inner(audit, user_id))
+    }
+
+    fn revoke_all_user_sessions_inner(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+    ) -> Result<usize, StoreError> {
         if fetch_user(self.conn, user_id)?.is_none() {
             return Err(StoreError::NotFound("user".to_string()));
         }
@@ -942,7 +1241,17 @@ impl WriteTxn<'_> {
             .map_err(sql_error)
     }
 
+    /// Create a hashed token; an explicit `expires_at` must be strictly in the future. Updating
+    /// `last_used_at` is an auth-handler concern (R1.5) and intentionally not exposed here.
     pub fn create_token(
+        &mut self,
+        audit: &AuditRecord,
+        token: NewToken,
+    ) -> Result<Token, StoreError> {
+        self.run_op(|txn| txn.create_token_inner(audit, token))
+    }
+
+    fn create_token_inner(
         &mut self,
         audit: &AuditRecord,
         token: NewToken,
@@ -951,6 +1260,12 @@ impl WriteTxn<'_> {
         validate_non_empty("token.user_id", &token.user_id)?;
         validate_non_empty("token.label", &token.label)?;
         validate_hash("token.token_hash", &token.token_hash)?;
+        if token
+            .expires_at
+            .is_some_and(|deadline| deadline <= self.now)
+        {
+            return Err(validation("token.expires_at must be in the future"));
+        }
         let user = fetch_user(self.conn, &token.user_id)?
             .ok_or_else(|| StoreError::NotFound("user".to_string()))?;
         if user.disabled_at.is_some() {
@@ -986,6 +1301,14 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         token_id: &str,
     ) -> Result<Token, StoreError> {
+        self.run_op(|txn| txn.revoke_token_inner(audit, token_id))
+    }
+
+    fn revoke_token_inner(
+        &mut self,
+        audit: &AuditRecord,
+        token_id: &str,
+    ) -> Result<Token, StoreError> {
         let existing = fetch_token(self.conn, token_id)?
             .ok_or_else(|| StoreError::NotFound("token".to_string()))?;
         insert_audit(self.conn, self.actor, self.now, audit)?;
@@ -1010,6 +1333,14 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         user_id: &str,
     ) -> Result<usize, StoreError> {
+        self.run_op(|txn| txn.revoke_all_user_tokens_inner(audit, user_id))
+    }
+
+    fn revoke_all_user_tokens_inner(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+    ) -> Result<usize, StoreError> {
         if fetch_user(self.conn, user_id)?.is_none() {
             return Err(StoreError::NotFound("user".to_string()));
         }
@@ -1025,6 +1356,14 @@ impl WriteTxn<'_> {
     // ---------------- executions / receipts / scores / problems / quotas ----------------
 
     pub fn create_execution(
+        &mut self,
+        audit: &AuditRecord,
+        execution: NewExecution,
+    ) -> Result<Execution, StoreError> {
+        self.run_op(|txn| txn.create_execution_inner(audit, execution))
+    }
+
+    fn create_execution_inner(
         &mut self,
         audit: &AuditRecord,
         execution: NewExecution,
@@ -1075,7 +1414,64 @@ impl WriteTxn<'_> {
         })
     }
 
+    pub fn update_execution(
+        &mut self,
+        audit: &AuditRecord,
+        update: ExecutionUpdate,
+    ) -> Result<Execution, StoreError> {
+        self.run_op(|txn| txn.update_execution_inner(audit, update))
+    }
+
+    fn update_execution_inner(
+        &mut self,
+        audit: &AuditRecord,
+        update: ExecutionUpdate,
+    ) -> Result<Execution, StoreError> {
+        validate_non_empty("execution.id", &update.id)?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE executions SET state = ?1, result_status = ?2, candidate_sha = ?3, updated_at = ?4 WHERE id = ?5 AND state = ?6",
+                params![
+                    update.state.as_str(),
+                    update.result_status,
+                    update.candidate_sha,
+                    self.now,
+                    update.id,
+                    update.expected_state.as_str()
+                ],
+            )
+            .map_err(sql_error)?;
+        if changed == 0 {
+            let exists: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM executions WHERE id = ?1",
+                    params![update.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite)?;
+            return match exists {
+                Some(_) => Err(StoreError::Conflict("execution state mismatch".to_string())),
+                None => Err(StoreError::NotFound("execution".to_string())),
+            };
+        }
+        let execution = fetch_execution(self.conn, &update.id)?
+            .ok_or_else(|| StoreError::NotFound("execution".to_string()))?;
+        insert_audit(self.conn, self.actor, self.now, audit)?;
+        Ok(execution)
+    }
+
     pub fn create_receipt(
+        &mut self,
+        audit: &AuditRecord,
+        receipt: NewReceipt,
+    ) -> Result<Receipt, StoreError> {
+        self.run_op(|txn| txn.create_receipt_inner(audit, receipt))
+    }
+
+    fn create_receipt_inner(
         &mut self,
         audit: &AuditRecord,
         receipt: NewReceipt,
@@ -1083,6 +1479,12 @@ impl WriteTxn<'_> {
         validate_non_empty("receipt.id", &receipt.id)?;
         validate_non_empty("receipt.execution_id", &receipt.execution_id)?;
         validate_non_empty("receipt.card_id", &receipt.card_id)?;
+        validate_execution_card(
+            self.conn,
+            &receipt.execution_id,
+            &receipt.card_id,
+            "receipt",
+        )?;
         insert_audit(self.conn, self.actor, self.now, audit)?;
         self.conn
             .execute(
@@ -1112,10 +1514,19 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         score: NewScore,
     ) -> Result<Score, StoreError> {
+        self.run_op(|txn| txn.create_score_inner(audit, score))
+    }
+
+    fn create_score_inner(
+        &mut self,
+        audit: &AuditRecord,
+        score: NewScore,
+    ) -> Result<Score, StoreError> {
         validate_non_empty("score.id", &score.id)?;
         validate_non_empty("score.execution_id", &score.execution_id)?;
         validate_non_empty("score.card_id", &score.card_id)?;
         validate_non_empty("score.category", &score.category)?;
+        validate_execution_card(self.conn, &score.execution_id, &score.card_id, "score")?;
         insert_audit(self.conn, self.actor, self.now, audit)?;
         self.conn
             .execute(
@@ -1145,6 +1556,14 @@ impl WriteTxn<'_> {
     }
 
     pub fn create_problem(
+        &mut self,
+        audit: &AuditRecord,
+        problem: NewProblem,
+    ) -> Result<Problem, StoreError> {
+        self.run_op(|txn| txn.create_problem_inner(audit, problem))
+    }
+
+    fn create_problem_inner(
         &mut self,
         audit: &AuditRecord,
         problem: NewProblem,
@@ -1186,6 +1605,14 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         quota: NewQuota,
     ) -> Result<Quota, StoreError> {
+        self.run_op(|txn| txn.create_quota_inner(audit, quota))
+    }
+
+    fn create_quota_inner(
+        &mut self,
+        audit: &AuditRecord,
+        quota: NewQuota,
+    ) -> Result<Quota, StoreError> {
         validate_non_empty("quota.id", &quota.id)?;
         validate_non_empty("quota.harness", &quota.harness)?;
         validate_non_empty("quota.reason", &quota.reason)?;
@@ -1217,6 +1644,14 @@ impl WriteTxn<'_> {
     }
 
     pub fn create_quota_hold(
+        &mut self,
+        audit: &AuditRecord,
+        hold: NewQuotaHold,
+    ) -> Result<QuotaHold, StoreError> {
+        self.run_op(|txn| txn.create_quota_hold_inner(audit, hold))
+    }
+
+    fn create_quota_hold_inner(
         &mut self,
         audit: &AuditRecord,
         hold: NewQuotaHold,
@@ -1264,6 +1699,14 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         hold_id: &str,
     ) -> Result<QuotaHold, StoreError> {
+        self.run_op(|txn| txn.release_quota_hold_inner(audit, hold_id))
+    }
+
+    fn release_quota_hold_inner(
+        &mut self,
+        audit: &AuditRecord,
+        hold_id: &str,
+    ) -> Result<QuotaHold, StoreError> {
         let existing = fetch_quota_hold(self.conn, hold_id)?
             .ok_or_else(|| StoreError::NotFound("quota hold".to_string()))?;
         insert_audit(self.conn, self.actor, self.now, audit)?;
@@ -1284,6 +1727,14 @@ impl WriteTxn<'_> {
     }
 
     pub fn create_quota_closure(
+        &mut self,
+        audit: &AuditRecord,
+        closure: NewQuotaClosure,
+    ) -> Result<QuotaClosure, StoreError> {
+        self.run_op(|txn| txn.create_quota_closure_inner(audit, closure))
+    }
+
+    fn create_quota_closure_inner(
         &mut self,
         audit: &AuditRecord,
         closure: NewQuotaClosure,
@@ -1343,22 +1794,30 @@ impl Store {
                 ));
             }
             conn.execute_batch("BEGIN IMMEDIATE").map_err(map_sqlite)?;
-            let result = {
+            let (result, failed) = {
                 let mut txn = WriteTxn {
                     conn,
                     actor: &actor,
                     now,
+                    failed: false,
                 };
-                operation(&mut txn)
+                let result = operation(&mut txn);
+                (result, txn.failed)
             };
             match result {
-                Ok(value) => match conn.execute_batch("COMMIT") {
-                    Ok(()) => Ok(value),
-                    Err(error) => {
+                Ok(value) => {
+                    if failed {
                         let _ = conn.execute_batch("ROLLBACK");
-                        Err(map_sqlite(error))
+                        return Err(StoreError::TransactionFailed);
                     }
-                },
+                    match conn.execute_batch("COMMIT") {
+                        Ok(()) => Ok(value),
+                        Err(error) => {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            Err(map_sqlite(error))
+                        }
+                    }
+                }
                 Err(error) => {
                     let _ = conn.execute_batch("ROLLBACK");
                     Err(error)
