@@ -1360,6 +1360,7 @@ fn handle_admin_user_create(state: &AppState, request: &WireRequest, now: i64) -
             let Some(password_hash) = password_hash else {
                 return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch));
             };
+            txn.set_request_id(&request_id)?;
             let user = txn.create_user(
                 audit,
                 NewUser {
@@ -1449,6 +1450,7 @@ fn handle_admin_user_role(state: &AppState, request: &WireRequest, now: i64) -> 
                 }
                 GateState::Fresh => {}
             }
+            txn.set_request_id(&request_id)?;
             let user = txn.set_user_role(audit, &user_id, role)?;
             let body = serde_json::json!({"user": UserDto::from_user(&user)}).to_string();
             txn.insert_request_result(
@@ -1527,6 +1529,7 @@ fn handle_admin_user_disable(state: &AppState, request: &WireRequest, now: i64) 
                 }
                 GateState::Fresh => {}
             }
+            txn.set_request_id(&request_id)?;
             let user = txn.disable_user(audit, &user_id)?;
             let body = serde_json::json!({"user": UserDto::from_user(&user)}).to_string();
             txn.insert_request_result(
@@ -1601,6 +1604,7 @@ fn handle_admin_user_revoke_sessions(
                 }
                 GateState::Fresh => {}
             }
+            txn.set_request_id(&request_id)?;
             let revoked = txn.revoke_all_user_sessions(audit, &user_id)?;
             let body =
                 serde_json::json!({"user_id": user_id.clone(), "revoked": revoked}).to_string();
@@ -1676,6 +1680,7 @@ fn handle_admin_user_revoke_tokens(
                 }
                 GateState::Fresh => {}
             }
+            txn.set_request_id(&request_id)?;
             let revoked = txn.revoke_all_user_tokens(audit, &user_id)?;
             let body =
                 serde_json::json!({"user_id": user_id.clone(), "revoked": revoked}).to_string();
@@ -1808,6 +1813,7 @@ fn handle_admin_token_create(state: &AppState, request: &WireRequest, now: i64) 
                 }
                 GateState::Fresh => {}
             }
+            txn.set_request_id(&request_id)?;
             let _token = txn.create_token(
                 audit,
                 NewToken {
@@ -1988,6 +1994,7 @@ fn handle_admin_session_revoke(state: &AppState, request: &WireRequest, now: i64
                 }
                 GateState::Fresh => {}
             }
+            txn.set_request_id(&request_id)?;
             let session = txn.revoke_session(audit, &session_id)?;
             let body =
                 serde_json::json!({"session": SessionDto::from_session(&session)}).to_string();
@@ -2059,6 +2066,7 @@ fn handle_admin_token_revoke(state: &AppState, request: &WireRequest, now: i64) 
                 }
                 GateState::Fresh => {}
             }
+            txn.set_request_id(&request_id)?;
             let token = txn.revoke_token(audit, &token_id)?;
             let body = serde_json::json!({"token": token_dto(&token)}).to_string();
             txn.insert_request_result(

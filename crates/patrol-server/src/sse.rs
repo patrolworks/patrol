@@ -184,7 +184,7 @@ async fn run_stream(
     state: Arc<AppState>,
     session: SseSession,
     mut events: broadcast::Receiver<CardEvent>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     tx: mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
     mut disconnect: tokio::sync::oneshot::Receiver<()>,
 ) {
@@ -207,11 +207,9 @@ async fn run_stream(
         }
         tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return;
-                }
-            }
+            // No separate `shutdown.changed()` branch: shutdown is observed by the top-of-loop
+            // check within the 200ms revalidation tick and by serve_connection closing the
+            // connection/body (disconnect signal); the select branch was redundant.
             _ = &mut disconnect => return,
             _ = revalidate.tick() => {
                 if !revalidate_async(Arc::clone(&state), &session).await {
