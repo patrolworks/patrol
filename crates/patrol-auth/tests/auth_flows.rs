@@ -2385,6 +2385,7 @@ fn operator_approve_records_self_approval_and_viewer_is_denied_with_audit() {
                     NewSelection {
                         id,
                         card_id: "approval-card".to_string(),
+                        initiator_id: "u-admin".to_string(),
                         revision: "rev-1".to_string(),
                         revision_sha256: "a".repeat(64),
                         digest: "b".repeat(64),
@@ -2436,8 +2437,8 @@ fn operator_approve_records_self_approval_and_viewer_is_denied_with_audit() {
         )
         .expect("operator approves");
     assert_eq!(approval.approver_id, "u-app");
-    assert_eq!(approval.initiator_id, "u-app");
-    assert!(approval.self_approved);
+    assert_eq!(approval.initiator_id, "u-admin");
+    assert!(!approval.self_approved);
     let audit_ok = audit_entries(&env)
         .into_iter()
         .find(|entry| entry.action == "selection.approve" && entry.result == "ok")

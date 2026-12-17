@@ -88,22 +88,109 @@ fn validate_file_meta(path: &Path, expected_uid: u32, label: &str) -> Result<u32
     Ok(meta.permissions().mode() & 0o777)
 }
 
-fn validate_backups(backups: &Path, expected_uid: u32) -> Result<(), String> {
-    validate_dir_meta(backups, expected_uid, "backups directory")?;
-    let mut entries: Vec<PathBuf> = fs::read_dir(backups)
-        .map_err(|_| "backups directory unreadable".to_string())?
+fn validate_state_subdir(
+    dir: &Path,
+    expected_uid: u32,
+    label: &str,
+    child_label: &str,
+) -> Result<(), String> {
+    validate_dir_meta(dir, expected_uid, &format!("{label} directory"))?;
+    let unreadable = format!("{label} directory unreadable");
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|_| unreadable.clone())?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "backups directory unreadable".to_string())?;
+        .map_err(|_| unreadable.clone())?;
     entries.sort();
     for entry in entries {
-        let mode = validate_file_meta(&entry, expected_uid, "backup file")?;
+        let mode = validate_file_meta(&entry, expected_uid, child_label)?;
         if mode != 0o600 {
             return Err(format!(
-                "backup file permissions must be 0600 (found {})",
+                "{child_label} permissions must be 0600 (found {})",
                 mode_text(mode)
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_fake_effects(dir: &Path, expected_uid: u32) -> Result<(), String> {
+    validate_dir_meta(dir, expected_uid, "fake-effects directory")?;
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|_| "fake-effects directory unreadable".to_string())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "fake-effects directory unreadable".to_string())?;
+    entries.sort();
+    struct EffectEntry {
+        dev: u64,
+        ino: u64,
+        nlink: u64,
+        is_tmp: bool,
+        is_final: bool,
+    }
+    let mut infos = Vec::new();
+    for entry in entries {
+        let meta =
+            fs::symlink_metadata(&entry).map_err(|_| "fake-effect file unavailable".to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err("fake-effect file must not be a symlink".to_string());
+        }
+        if !meta.is_file() {
+            return Err("fake-effect file must be a regular file".to_string());
+        }
+        if meta.uid() != expected_uid {
+            return Err("fake-effect file owner mismatch".to_string());
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "fake-effect file permissions must be 0600 (found {})",
+                mode_text(mode)
+            ));
+        }
+        let name = entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "fake-effect file name is not valid UTF-8".to_string())?;
+        let is_final = name.len() == 64
+            && name
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        infos.push(EffectEntry {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            nlink: meta.nlink(),
+            is_tmp: name.starts_with(".tmp-"),
+            is_final,
+        });
+    }
+    let mut interrupted = false;
+    for info in &infos {
+        if info.nlink == 1 {
+            continue;
+        }
+        if info.nlink == 2 {
+            let siblings: Vec<&EffectEntry> = infos
+                .iter()
+                .filter(|other| other.dev == info.dev && other.ino == info.ino)
+                .collect();
+            if siblings.len() == 2
+                && siblings.iter().any(|other| other.is_tmp)
+                && siblings.iter().any(|other| other.is_final)
+            {
+                interrupted = true;
+                continue;
+            }
+        }
+        return Err("fake-effect file must not be hard linked".to_string());
+    }
+    if interrupted {
+        return Err(
+            "fake-effects contains an interrupted publication (temp/final hard link); \
+             start patrol-server once to run boot recovery"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -145,7 +232,11 @@ fn validate_state_permissions(
             .and_then(|name| name.to_str())
             .ok_or_else(|| "state entry name is not valid UTF-8".to_string())?;
         if name == "backups" {
-            validate_backups(&entry, euid)?;
+            validate_state_subdir(&entry, euid, "backups", "backup file")?;
+            continue;
+        }
+        if name == "fake-effects" {
+            validate_fake_effects(&entry, euid)?;
             continue;
         }
         let label = match name {

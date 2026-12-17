@@ -615,6 +615,9 @@ pub struct Selection {
 pub struct NewSelection {
     pub id: String,
     pub card_id: String,
+    /// Explicit requester/initiator actor id (human who started/retried, read from the request
+    /// record; never derived from the system worker transaction actor).
+    pub initiator_id: String,
     pub revision: String,
     pub revision_sha256: String,
     pub digest: String,

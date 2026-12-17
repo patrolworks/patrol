@@ -566,36 +566,254 @@ fn show_board_dtos_access_limits_and_no_payload() {
 }
 
 #[test]
-fn payload_preserves_large_integers_negative_and_legitimate_floats() {
+fn payload_rejects_unrepresentable_numbers_and_preserves_supported_values() {
     run_async(async {
-        let dir = TestDir::new("cards-big-payload");
+        let dir = TestDir::new("cards-payload-numbers");
         let state = dir.state();
         seed_admin(&state);
         let server = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr = server.local_addr();
         let admin_pat = pat_for(addr, "admin", "admin-password-123");
-        let body = r#"{"request_id":"big-int","repo":"repo","key":"BIG","title":"Big","payload":{"big":123456789012345678901234567890,"neg":-123456789012345678901234567890,"float":1.5,"small":0.0001}}"#;
-        let response = post_card(addr, &admin_pat, body);
-        assert_eq!(response.status, 200, "{}", response.body_text());
-        let card_id = response.json()["card"]["id"].as_str().unwrap().to_string();
-        // Replay with reordered payload keys must be the same canonical intent.
+
+        // Numbers that cannot fit without loss are rejected with 400 validation (no silent f64
+        // rounding, no arbitrary_precision shared feature).
+        for (index, payload) in [
+            r#"{"big":123456789012345678901234567890}"#,
+            r#"{"neg":-123456789012345678901234567890}"#,
+            r#"{"huge":1e400}"#,
+            r#"{"huge":-1e400}"#,
+            r#"{"overflow":18446744073709551616}"#,
+            r#"{"underflow":-9223372036854775809}"#,
+            r#"{"tiny":1e-400}"#,
+            r#"{"lossy_int_decimal":9007199254740993.0}"#,
+            r#"{"lossy_fraction":0.1234567890123456789}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let body = format!(
+                r#"{{"request_id":"bad-num-{index}","repo":"repo","key":"BAD{index}","title":"Bad","payload":{payload}}}"#
+            );
+            let response = post_card(addr, &admin_pat, &body);
+            assert_eq!(response.status, 400, "{payload}: {}", response.body_text());
+            assert_eq!(response.json()["error"]["code"], "validation");
+            assert!(!response.body_text().contains("SQLite"));
+            assert!(!response.body_text().contains("constraint"));
+        }
+
+        // Supported exact integers/decimals are accepted; 1.10/1.50 canonicalize numerically and
+        // replay identically with 1.1/1.5.
+        let valid_body = r#"{"request_id":"supported","repo":"repo","key":"OK","title":"Ok","payload":{"a":1.10,"b":1.50,"c":-1234567890123,"d":18446744073709551615,"e":-9223372036854775808}}"#;
+        let valid = post_card(addr, &admin_pat, valid_body);
+        assert_eq!(valid.status, 200, "{}", valid.body_text());
+        let valid_id = valid.json()["card"]["id"].as_str().unwrap().to_string();
         let replay = post_card(
             addr,
             &admin_pat,
-            r#"{"request_id":"big-int","repo":"repo","key":"BIG","title":"Big","payload":{"small":0.0001,"float":1.5,"neg":-123456789012345678901234567890,"big":123456789012345678901234567890}}"#,
+            r#"{"request_id":"supported","repo":"repo","key":"OK","title":"Ok","payload":{"e":-9223372036854775808,"d":18446744073709551615,"c":-1234567890123,"b":1.5,"a":1.1}}"#,
         );
         assert_eq!(replay.status, 200, "{}", replay.body_text());
-        assert_eq!(replay.body_text(), response.body_text());
+        assert_eq!(replay.body_text(), valid.body_text());
+
+        // The frozen contracts' private-number sentinel object stays an ordinary JSON object.
+        let sentinel = post_card(
+            addr,
+            &admin_pat,
+            r#"{"request_id":"sentinel","repo":"repo","key":"SENT","title":"Sent","payload":{"$serde_json::private::Number":"7"}}"#,
+        );
+        assert_eq!(sentinel.status, 200, "{}", sentinel.body_text());
+        let sentinel_id = sentinel.json()["card"]["id"].as_str().unwrap().to_string();
+        server.shutdown().await;
+
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        assert_eq!(
+            view.cards_by_repo("repo").unwrap().len(),
+            2,
+            "invalid numbers create no cards"
+        );
+        let valid_card = view.card_by_id(&valid_id).unwrap().unwrap();
+        assert_eq!(
+            valid_card.payload,
+            r#"{"a":1.1,"b":1.5,"c":-1234567890123,"d":18446744073709551615,"e":-9223372036854775808}"#
+        );
+        let sentinel_card = view.card_by_id(&sentinel_id).unwrap().unwrap();
+        assert_eq!(
+            sentinel_card.payload, r#"{"$serde_json::private::Number":"7"}"#,
+            "sentinel must remain an object, not become number 7"
+        );
+        let audits = view.audit_entries().unwrap();
+        assert_eq!(
+            audits
+                .iter()
+                .filter(|entry| entry.action == "card.add" && entry.result == "ok")
+                .count(),
+            2
+        );
+        assert_eq!(
+            audits
+                .iter()
+                .filter(|entry| entry.action == "card.add" && entry.result == "denied")
+                .count(),
+            0,
+            "validation rejections happen before execute_operation"
+        );
+        drop(view);
+        drop(store);
+    });
+}
+
+#[test]
+fn same_request_id_differing_repo_key_kind_parent_payload_or_workflow_is_request_mismatch() {
+    run_async(async {
+        let dir = TestDir::new("cards-field-mismatch");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let admin_pat = pat_for(addr, "admin", "admin-password-123");
+        let original =
+            r#"{"request_id":"field-intent","repo":"repo","key":"K","title":"T","kind":"card"}"#;
+        let created = post_card(addr, &admin_pat, original);
+        assert_eq!(created.status, 200, "{}", created.body_text());
+        let created_json = created.json();
+        let card_id = created_json["card"]["id"].as_str().unwrap().to_string();
+        let variants: Vec<(&str, String)> = vec![
+            (
+                "repo",
+                r#"{"request_id":"field-intent","repo":"other-repo","key":"K","title":"T","kind":"card"}"#.to_string(),
+            ),
+            (
+                "key",
+                r#"{"request_id":"field-intent","repo":"repo","key":"OTHER","title":"T","kind":"card"}"#.to_string(),
+            ),
+            (
+                "kind",
+                r#"{"request_id":"field-intent","repo":"repo","key":"K","title":"T","kind":"wave"}"#.to_string(),
+            ),
+            (
+                "parent",
+                format!(r#"{{"request_id":"field-intent","repo":"repo","key":"K","title":"T","kind":"card","parent_id":"{card_id}"}}"#),
+            ),
+            (
+                "payload",
+                r#"{"request_id":"field-intent","repo":"repo","key":"K","title":"T","kind":"card","payload":{"x":1}}"#.to_string(),
+            ),
+            (
+                "workflow",
+                r#"{"request_id":"field-intent","repo":"repo","key":"K","title":"T","kind":"card","workflow":"other"}"#.to_string(),
+            ),
+            (
+                "title",
+                r#"{"request_id":"field-intent","repo":"repo","key":"K","title":"Different","kind":"card"}"#.to_string(),
+            ),
+        ];
+        for (field, body) in &variants {
+            let response = post_card(addr, &admin_pat, body);
+            assert_eq!(response.status, 409, "{field}: {}", response.body_text());
+            assert_eq!(
+                response.json()["error"]["code"],
+                "request_mismatch",
+                "{field}"
+            );
+            assert!(response.json().get("card").is_none(), "{field}");
+            assert!(!response.body_text().contains(&card_id), "{field}");
+        }
+        // Original intent still replays unchanged; no divergent field mutated card/audited.
+        let replay = post_card(addr, &admin_pat, original);
+        assert_eq!(replay.status, 200, "{}", replay.body_text());
+        assert_eq!(replay.body_text(), created.body_text());
+        let board_repo = get_bearer(addr, &admin_pat, "/api/board?repo=repo");
+        assert_eq!(board_repo.json()["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(board_repo.json()["cards"][0]["kind"], "card");
+        let board_other = get_bearer(addr, &admin_pat, "/api/board?repo=other-repo");
+        assert_eq!(board_other.json()["cards"].as_array().unwrap().len(), 0);
         server.shutdown().await;
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
-        let card = view.card_by_id(&card_id).unwrap().unwrap();
+        let cards = view.cards_by_repo("repo").unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, card_id);
+        assert_eq!(cards[0].kind, patrol_store::CardKind::Card);
+        assert_eq!(cards[0].title, "T");
+        assert!(cards[0].parent_id.is_none());
+        assert_eq!(cards[0].payload, "{}");
+        assert!(cards[0].workflow.is_none());
+        let audits = view.audit_entries().unwrap();
         assert_eq!(
-            card.payload,
-            r#"{"big":123456789012345678901234567890,"float":1.5,"neg":-123456789012345678901234567890,"small":0.0001}"#,
-            "large integers and floats must be preserved exactly, never rounded/scientific"
+            audits
+                .iter()
+                .filter(|entry| entry.action == "card.add" && entry.result == "ok")
+                .count(),
+            1
         );
-        assert!(!card.payload.contains("e+"));
+        assert_eq!(view.requests_by_actor("u-admin").unwrap().len(), 1);
+        drop(view);
+        drop(store);
+    });
+}
+
+#[test]
+fn extreme_exponent_and_tie_decimal_card_payloads() {
+    run_async(async {
+        let dir = TestDir::new("cards-extreme-exponents");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let admin_pat = pat_for(addr, "admin", "admin-password-123");
+        let invalid_tokens = [
+            "0.0e-2147483648",
+            "1.5e-2147483648",
+            "0e-2147483648",
+            "1.5e2147483647",
+            "0.0e2147483647",
+            "0e2147483647",
+            "1.5e-2147483647",
+            "1.5e2147483646",
+            "9007199254740993.0",
+            "0.1234567890123456789",
+        ];
+        for (index, token) in invalid_tokens.iter().enumerate() {
+            let body = format!(
+                r#"{{"request_id":"exp-bad-{index}","repo":"repo","key":"EXPBAD{index}","title":"T","payload":{{"v":{token}}}}}"#
+            );
+            let response = post_card(addr, &admin_pat, &body);
+            assert_eq!(response.status, 400, "{token}: {}", response.body_text());
+            assert_eq!(response.json()["error"]["code"], "validation");
+            assert!(!response.body_text().contains("panic"));
+            assert!(!response.body_text().contains("overflow"));
+        }
+        // Valid tie/rounded representations from Python repr are accepted.
+        for (index, payload) in [
+            r#"{"a":811212085039910.2}"#,
+            r#"{"a":2.9802322387695312e-08}"#,
+            r#"{"a":811212085039910.2,"b":2.9802322387695312e-08,"c":1.10,"d":1.50}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let body = format!(
+                r#"{{"request_id":"tie-ok-{index}","repo":"repo","key":"TIEOK{index}","title":"T","payload":{payload}}}"#
+            );
+            let response = post_card(addr, &admin_pat, &body);
+            assert_eq!(response.status, 200, "{payload}: {}", response.body_text());
+            assert_eq!(response.json()["card"]["state"], "backlog");
+        }
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        let cards = view.cards_by_repo("repo").unwrap();
+        assert_eq!(cards.len(), 3);
+        let tie_card = cards
+            .iter()
+            .find(|card| card.key == "TIEOK0")
+            .expect("tie card");
+        let stored: Value = serde_json::from_str(&tie_card.payload).unwrap();
+        assert_eq!(
+            stored["a"].as_f64().unwrap(),
+            "811212085039910.2".parse::<f64>().unwrap()
+        );
         drop(view);
         drop(store);
     });
