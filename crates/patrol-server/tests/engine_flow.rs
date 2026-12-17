@@ -3136,3 +3136,647 @@ fn recovery_valid_checksum_with_unparseable_fake_result_stays_uncertain() {
     drop(view);
     drop(store);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn seed_direct_store(
+    state: &Path,
+    now: i64,
+    card_id: &str,
+    card_state: patrol_store::CardState,
+    stage: Option<patrol_store::Stage>,
+    card_version: i64,
+    execution_id: &str,
+    exec_state: ExecState,
+    dispatch_key: &str,
+    outbox_status: OutboxStatus,
+) -> Arc<Store> {
+    use std::sync::Arc;
+    let store = Arc::new(Store::open(StoreConfig::new(state), now).unwrap());
+    let actor = patrol_store::ActorContext::new(
+        "system",
+        patrol_store::ActorKind::System,
+        patrol_store::Origin::System,
+    );
+    let card_id_owned = card_id.to_string();
+    let execution_id_owned = execution_id.to_string();
+    let dispatch_key_owned = dispatch_key.to_string();
+    let outbox_id = format!("out_{execution_id}");
+    store
+        .write(actor, now, move |txn| {
+            let mut card = patrol_store::NewCard::new(
+                card_id_owned.clone(),
+                "repo",
+                "KEYS",
+                patrol_store::CardKind::Card,
+            );
+            card.title = "T".to_string();
+            card.state = card_state;
+            card.stage = stage;
+            card.attempt = Some(0);
+            card.version = card_version;
+            let card_audit = patrol_store::AuditRecord::new(
+                format!("aud-card-{card_id_owned}"),
+                "card.seed",
+                "card",
+                "ok",
+            );
+            txn.create_card(&card_audit, card)?;
+            let exec_audit = patrol_store::AuditRecord::new(
+                format!("aud-exec-{execution_id_owned}"),
+                "engine.seed",
+                "execution",
+                "ok",
+            );
+            txn.create_execution(
+                &exec_audit,
+                patrol_store::NewExecution {
+                    id: execution_id_owned.clone(),
+                    card_id: card_id_owned.clone(),
+                    stage: patrol_store::Stage::Spec,
+                    slot: "fake".to_string(),
+                    harness: "fake".to_string(),
+                    model: "fake".to_string(),
+                    attempt: 0,
+                    infra_retry: 0,
+                    result_status: None,
+                    candidate_sha: None,
+                    state: exec_state,
+                    dispatch_key: dispatch_key_owned.clone(),
+                },
+            )?;
+            let out_audit = patrol_store::AuditRecord::new(
+                format!("aud-out-{execution_id_owned}"),
+                "engine.seed",
+                "outbox",
+                "ok",
+            );
+            txn.enqueue_outbox(
+                &out_audit,
+                patrol_store::NewOutbox {
+                    id: outbox_id.clone(),
+                    dispatch_key: dispatch_key_owned,
+                    effect_type: "fake".to_string(),
+                    payload: "{}".to_string(),
+                },
+            )?;
+            if outbox_status == OutboxStatus::Claimed {
+                let claim_audit = patrol_store::AuditRecord::new(
+                    format!("aud-claim-{execution_id_owned}"),
+                    "engine.seed",
+                    "outbox",
+                    "ok",
+                );
+                txn.claim_outbox(&claim_audit, &outbox_id, "oldinst:1", 600_000)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store
+}
+
+#[test]
+fn witness_execution_id_mismatch_recovery_is_uncertain_without_selection() {
+    use patrol_server::hooks::NoopHooks;
+    use patrol_server::witness::{EffectWitness, PublishOutcome};
+    use patrol_server::EngineCore;
+    use std::sync::Arc;
+
+    let dir = TestDir::new("witness-exec-mismatch");
+    let state = dir.state();
+    seed_admin(&state);
+    let uid = dir.uid();
+    let now = 1_700_000_000_000_i64;
+    let card_id = "card_exec_mismatch";
+    let dispatch_key = format!("{card_id}:spec:a0:fake");
+    let execution_id = "exec_expected";
+    let store = seed_direct_store(
+        &state,
+        now,
+        card_id,
+        patrol_store::CardState::Running,
+        Some(patrol_store::Stage::Spec),
+        1,
+        execution_id,
+        ExecState::Running,
+        &dispatch_key,
+        OutboxStatus::Claimed,
+    );
+    let witness = EffectWitness::new(&state, uid);
+    let result = patrol_engine::result_for(&dispatch_key, patrol_engine::FakeOutcome::Accepted);
+    let outcome = witness
+        .publish(&dispatch_key, "exec_someone_else", &result, &NoopHooks)
+        .unwrap();
+    assert!(matches!(outcome, PublishOutcome::Published(_)));
+    let engine =
+        EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 2_000).unwrap();
+    let report = engine.recover_on_boot(now + 1).unwrap();
+    assert_eq!(report.uncertain, 1, "{report:?}");
+    let view = store.read_view().unwrap();
+    let card = view.card_by_id(card_id).unwrap().unwrap();
+    assert_eq!(card.state, patrol_store::CardState::Running);
+    assert_eq!(card.version, 1);
+    let exec = view
+        .execution_by_dispatch_key(&dispatch_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec.id, execution_id);
+    assert_eq!(exec.state, ExecState::Uncertain);
+    let outbox = view.outbox_by_dispatch_key(&dispatch_key).unwrap().unwrap();
+    assert_eq!(outbox.status, OutboxStatus::Uncertain);
+    assert_eq!(outbox.result.as_deref(), Some("witness_execution_mismatch"));
+    assert!(view.selections_for_card(card_id).unwrap().is_empty());
+    drop(view);
+    drop(store);
+}
+
+#[test]
+fn live_settlement_propagates_uncertain_reason_from_origin() {
+    use patrol_server::hooks::NoopHooks;
+    use patrol_server::{EngineCore, ProcessOutcome};
+    use std::sync::Arc;
+
+    let dir = TestDir::new("live-uncertain-reason");
+    let state = dir.state();
+    seed_admin(&state);
+    let uid = dir.uid();
+    let now = 1_700_000_000_000_i64;
+    let card_id = "card_reason";
+    let dispatch_key = format!("{card_id}:spec:a0:fake");
+    let execution_id = "exec_reason";
+    // No persisted start/retry request -> accepted settlement fails at find_initiator and must
+    // return ProcessOutcome::Uncertain with that real reason, not witness_result_invalid.
+    let store = seed_direct_store(
+        &state,
+        now,
+        card_id,
+        patrol_store::CardState::Running,
+        Some(patrol_store::Stage::Spec),
+        1,
+        execution_id,
+        ExecState::Intent,
+        &dispatch_key,
+        OutboxStatus::Pending,
+    );
+    let engine =
+        EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 2_000).unwrap();
+    let outcome = engine.process_next(now + 1).unwrap();
+    match outcome {
+        ProcessOutcome::Uncertain { reason, .. } => {
+            assert_eq!(reason, "initiator_missing", "{reason}");
+        }
+        other => panic!("expected uncertain initiator_missing, got {other:?}"),
+    }
+    let view = store.read_view().unwrap();
+    let card = view.card_by_id(card_id).unwrap().unwrap();
+    assert_eq!(card.state, patrol_store::CardState::Running);
+    assert_eq!(card.version, 1);
+    let exec = view
+        .execution_by_dispatch_key(&dispatch_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec.state, ExecState::Uncertain);
+    let outbox = view.outbox_by_dispatch_key(&dispatch_key).unwrap().unwrap();
+    assert_eq!(outbox.status, OutboxStatus::Uncertain);
+    assert_eq!(outbox.result.as_deref(), Some("initiator_missing"));
+    assert!(view.selections_for_card(card_id).unwrap().is_empty());
+    drop(view);
+    drop(store);
+}
+
+#[test]
+fn failed_settlement_with_stopped_card_closes_execution_and_outbox_only() {
+    use patrol_server::hooks::NoopHooks;
+    use patrol_server::witness::{EffectWitness, PublishOutcome};
+    use patrol_server::EngineCore;
+    use std::sync::Arc;
+
+    let dir = TestDir::new("failed-stopped-card");
+    let state = dir.state();
+    seed_admin(&state);
+    let uid = dir.uid();
+    let now = 1_700_000_000_000_i64;
+    let card_id = "card_failed_stopped";
+    let dispatch_key = format!("{card_id}:spec:a0:fake");
+    let execution_id = "exec_failed_stopped";
+    let store = seed_direct_store(
+        &state,
+        now,
+        card_id,
+        patrol_store::CardState::Stopped,
+        Some(patrol_store::Stage::Spec),
+        2,
+        execution_id,
+        ExecState::Running,
+        &dispatch_key,
+        OutboxStatus::Claimed,
+    );
+    let witness = EffectWitness::new(&state, uid);
+    let result = patrol_engine::result_for(&dispatch_key, patrol_engine::FakeOutcome::Failed);
+    let outcome = witness
+        .publish(&dispatch_key, execution_id, &result, &NoopHooks)
+        .unwrap();
+    assert!(matches!(outcome, PublishOutcome::Published(_)));
+    let engine =
+        EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 2_000).unwrap();
+    let report = engine.recover_on_boot(now + 1).unwrap();
+    assert_eq!(report.settled, 1, "{report:?}");
+    let view = store.read_view().unwrap();
+    let card = view.card_by_id(card_id).unwrap().unwrap();
+    assert_eq!(card.state, patrol_store::CardState::Stopped);
+    assert_eq!(card.version, 2, "stopped card must not be updated");
+    let exec = view
+        .execution_by_dispatch_key(&dispatch_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec.state, ExecState::Failed);
+    let outbox = view.outbox_by_dispatch_key(&dispatch_key).unwrap().unwrap();
+    assert_eq!(outbox.status, OutboxStatus::Done);
+    assert_eq!(
+        outbox.result.as_deref(),
+        Some(format!("fake:failed:{dispatch_key}").as_str())
+    );
+    assert!(view.selections_for_card(card_id).unwrap().is_empty());
+    assert!(!view
+        .audit_entries()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.action == "engine.selection.create"));
+    drop(view);
+    drop(store);
+}
+
+#[test]
+fn idle_engine_does_not_open_writer_transaction_before_pending_outbox() {
+    use patrol_server::{EngineCore, ProcessOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountClaimWrites {
+        count: Arc<AtomicUsize>,
+    }
+    impl EngineHooks for CountClaimWrites {
+        fn checkpoint(&self, point: EngineCheckpoint) -> HookAction {
+            if point == EngineCheckpoint::BeforeClaimWrite {
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+            HookAction::Continue
+        }
+    }
+
+    let dir = TestDir::new("idle-no-writer");
+    let state = dir.state();
+    seed_admin(&state);
+    let now = 1_700_000_000_000_i64;
+    let store = Arc::new(Store::open(StoreConfig::new(&state), now).unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let engine = EngineCore::new_with_instance(
+        Arc::clone(&store),
+        dir.uid(),
+        Arc::new(CountClaimWrites {
+            count: Arc::clone(&count),
+        }),
+        2_000,
+    )
+    .unwrap();
+    for tick in 0..5 {
+        let outcome = engine.process_next(now + tick).unwrap();
+        assert!(matches!(outcome, ProcessOutcome::Idle), "{outcome:?}");
+    }
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "idle claim must not open a writer transaction"
+    );
+    drop(engine);
+    drop(store);
+}
+
+#[test]
+fn same_request_id_with_other_execution_id_or_digest_is_request_mismatch() {
+    run_async(async {
+        let dir = TestDir::new("request-payload-gate");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        // Stop: same request_id with a different execution_id is request_mismatch.
+        let card = add_card(addr, &admin, "add-gate-stop", "GATESTOP", None);
+        assert_eq!(
+            post_json(
+                addr,
+                &admin,
+                &format!("/api/cards/{card}/start"),
+                r#"{"request_id":"start-gate-stop","expected_version":0}"#
+            )
+            .status,
+            200
+        );
+        let awaiting = wait_card_state(addr, &admin, &card, "awaiting-approval");
+        let a0 = awaiting.json()["executions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let stop_body = format!(
+            r#"{{"request_id":"stop-payload-gate","expected_version":2,"execution_id":"{a0}"}}"#
+        );
+        let stopped = post_json(addr, &admin, &format!("/api/cards/{card}/stop"), &stop_body);
+        assert_eq!(stopped.status, 200, "{}", stopped.body_text());
+        assert_eq!(stopped.json()["card"]["state"], "stopped");
+        let replay = post_json(addr, &admin, &format!("/api/cards/{card}/stop"), &stop_body);
+        assert_eq!(replay.status, 200);
+        assert_eq!(replay.body_text(), stopped.body_text());
+        for changed in [
+            r#"{"request_id":"stop-payload-gate","expected_version":2,"execution_id":"exec_other"}"#.to_string(),
+            r#"{"request_id":"stop-payload-gate","expected_version":2}"#.to_string(),
+        ] {
+            let mismatch = post_json(addr, &admin, &format!("/api/cards/{card}/stop"), &changed);
+            assert_eq!(mismatch.status, 409, "{}", mismatch.body_text());
+            assert_eq!(mismatch.json()["error"]["code"], "request_mismatch");
+            assert!(mismatch.json().get("card").is_none());
+        }
+        let show_stop = get_json(addr, &admin, &format!("/api/cards/{card}"));
+        assert_eq!(show_stop.json()["card"]["state"], "stopped");
+        assert_eq!(show_stop.json()["card"]["version"], 3);
+
+        // Approve: same request_id with a different digest or selection_id is request_mismatch.
+        let card2 = add_card(addr, &admin, "add-gate-approve", "GATEAPPROVE", None);
+        assert_eq!(
+            post_json(
+                addr,
+                &admin,
+                &format!("/api/cards/{card2}/start"),
+                r#"{"request_id":"start-gate-approve","expected_version":0}"#
+            )
+            .status,
+            200
+        );
+        let awaiting = wait_card_state(addr, &admin, &card2, "awaiting-approval");
+        let selection = awaiting.json()["selection_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let digest = awaiting.json()["digest"].as_str().unwrap().to_string();
+        let approve_body = format!(
+            r#"{{"request_id":"approve-payload-gate","expected_version":2,"selection_id":"{selection}","digest":"{digest}"}}"#
+        );
+        let approved = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card2}/approve"),
+            &approve_body,
+        );
+        assert_eq!(approved.status, 200, "{}", approved.body_text());
+        assert_eq!(approved.json()["card"]["state"], "done");
+        for changed in [
+            format!(
+                r#"{{"request_id":"approve-payload-gate","expected_version":2,"selection_id":"{selection}","digest":"{}"}}"#,
+                "0".repeat(64)
+            ),
+            format!(
+                r#"{{"request_id":"approve-payload-gate","expected_version":2,"selection_id":"sel_other","digest":"{digest}"}}"#
+            ),
+        ] {
+            let mismatch = post_json(
+                addr,
+                &admin,
+                &format!("/api/cards/{card2}/approve"),
+                &changed,
+            );
+            assert_eq!(mismatch.status, 409, "{}", mismatch.body_text());
+            assert_eq!(mismatch.json()["error"]["code"], "request_mismatch");
+            assert!(mismatch.json().get("card").is_none());
+        }
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        assert_eq!(view.approvals_for_card(&card2).unwrap().len(), 1);
+        let audits = view.audit_entries().unwrap();
+        assert_eq!(
+            audits
+                .iter()
+                .filter(|entry| entry.action == "card.stop" && entry.result == "ok")
+                .count(),
+            1
+        );
+        assert_eq!(
+            audits
+                .iter()
+                .filter(|entry| entry.action == "card.approve" && entry.result == "ok")
+                .count(),
+            1
+        );
+        // Outbox payload exposes the full dispatch context for the fake worker/gate.
+        let key = format!("{card}:spec:a0:fake");
+        let outbox = view.outbox_by_dispatch_key(&key).unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&outbox.payload).unwrap();
+        assert_eq!(payload["attempt"], 0);
+        assert_eq!(payload["card_id"], card.as_str());
+        assert_eq!(payload["dispatch_key"], key.as_str());
+        assert_eq!(payload["execution_id"], a0.as_str());
+        assert_eq!(payload["harness"], "fake");
+        assert_eq!(payload["model"], "fake");
+        assert_eq!(payload["slot"], "fake");
+        assert_eq!(payload["stage"], "spec");
+        drop(view);
+        drop(store);
+    });
+}
+
+#[test]
+fn worker_loop_periodic_reconcile_requeues_foreign_claim_while_running() {
+    run_async(async {
+        let dir = TestDir::new("worker-periodic-wiring");
+        let state = dir.state();
+        seed_admin(&state);
+        let hooks = Arc::new(PauseHooks::new(PausePoint::Checkpoint(
+            EngineCheckpoint::BeforeEffectGate,
+        )));
+        let mut config = ServerConfig::new(&state, 0);
+        config.hooks = hooks.clone();
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let card = add_card(addr, &admin, "add-periodic-wire", "PERIODICWIRE", None);
+        assert_eq!(
+            post_json(
+                addr,
+                &admin,
+                &format!("/api/cards/{card}/start"),
+                r#"{"request_id":"start-periodic-wire","expected_version":0}"#
+            )
+            .status,
+            200
+        );
+        hooks.wait_entered();
+        let key = format!("{card}:spec:a0:fake");
+        // Simulate a claim left by another daemon instance while this worker is paused before the
+        // gate. Releasing lets the live worker loop recover it through periodic reconciliation
+        // (not boot recovery, which already ran before the server accepted HTTP).
+        let external = rusqlite::Connection::open(state.join("patrol.db")).unwrap();
+        let changed = external
+            .execute(
+                "UPDATE outbox SET claim_id = 'oldinst:99' WHERE dispatch_key = ?1",
+                [&key],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(external);
+        hooks.release();
+        let awaiting = wait_card_state(addr, &admin, &card, "awaiting-approval");
+        assert_eq!(awaiting.json()["card"]["version"], 2);
+        let awaiting_json = awaiting.json();
+        assert_eq!(awaiting_json["executions"][0]["state"], "accepted");
+        assert!(awaiting_json["selection_id"].is_string());
+        assert_eq!(awaiting_json["revision"], key.as_str());
+        assert_eq!(final_witness_entries(&state), (1, 0));
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        let exec = view.execution_by_dispatch_key(&key).unwrap().unwrap();
+        assert_eq!(exec.state, ExecState::Accepted);
+        let outbox = view.outbox_by_dispatch_key(&key).unwrap().unwrap();
+        assert_eq!(outbox.status, OutboxStatus::Done);
+        assert_eq!(
+            outbox.result.as_deref(),
+            Some(format!("fake:accepted:{key}").as_str())
+        );
+        assert_eq!(view.selections_for_card(&card).unwrap().len(), 1);
+        drop(view);
+        drop(store);
+    });
+}
+
+#[test]
+fn publication_failure_without_effect_marks_uncertain_and_blocks_commands() {
+    run_async(async {
+        let dir = TestDir::new("publish-fail-no-effect");
+        let state = dir.state();
+        seed_admin(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let effects = state.join("fake-effects");
+        DirBuilder::new().mode(0o700).create(&effects).unwrap();
+        std::fs::set_permissions(&effects, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let card = add_card(addr, &admin, "add-pub-fail", "PUBFAIL", None);
+        assert_eq!(
+            post_json(
+                addr,
+                &admin,
+                &format!("/api/cards/{card}/start"),
+                r#"{"request_id":"start-pub-fail","expected_version":0}"#
+            )
+            .status,
+            200
+        );
+        let started = Instant::now();
+        let show = loop {
+            let show = get_json(addr, &admin, &format!("/api/cards/{card}"));
+            if show.status == 200
+                && show.json()["executions"]
+                    .as_array()
+                    .is_some_and(|execs| execs.len() == 1 && execs[0]["state"] == "uncertain")
+            {
+                break show;
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                panic!(
+                    "publish failure did not become uncertain: {}",
+                    show.body_text()
+                );
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(show.json()["card"]["state"], "running");
+        assert_eq!(show.json()["card"]["version"], 1);
+        assert!(show.json()["selection_id"].is_null());
+        assert_eq!(show.json()["executions"][0]["state"], "uncertain");
+        assert_eq!(show.json()["executions"][0]["result_status"], "uncertain");
+        // Proven zero-effect directory (0500, 0 child files): no witness was published.
+        assert_eq!(std::fs::read_dir(&effects).unwrap().count(), 0);
+        let start_again = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card}/start"),
+            r#"{"request_id":"start-pub-fail-2","expected_version":1}"#,
+        );
+        assert_eq!(start_again.status, 409);
+        assert_eq!(start_again.json()["error"]["code"], "execution_uncertain");
+        let retry_again = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card}/retry"),
+            r#"{"request_id":"retry-pub-fail","expected_version":1}"#,
+        );
+        assert_eq!(retry_again.status, 409);
+        assert_eq!(retry_again.json()["error"]["code"], "execution_uncertain");
+        std::fs::set_permissions(&effects, std::fs::Permissions::from_mode(0o700)).unwrap();
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        let key = format!("{card}:spec:a0:fake");
+        let exec = view.execution_by_dispatch_key(&key).unwrap().unwrap();
+        assert_eq!(exec.state, ExecState::Uncertain);
+        let outbox = view.outbox_by_dispatch_key(&key).unwrap().unwrap();
+        assert_eq!(outbox.status, OutboxStatus::Uncertain);
+        assert_eq!(outbox.result.as_deref(), Some("witness_publish_failed"));
+        assert!(view.selections_for_card(&card).unwrap().is_empty());
+        drop(view);
+        drop(store);
+    });
+}
+
+#[test]
+fn boot_recovery_reports_invalid_tmp_entry_cause_and_recovers_after_fix() {
+    run_async(async {
+        for mode in ["directory", "symlink"] {
+            let dir = TestDir::new(&format!("tmp-entry-{mode}"));
+            let state = dir.state();
+            seed_admin(&state);
+            let effects = state.join("fake-effects");
+            DirBuilder::new().mode(0o700).create(&effects).unwrap();
+            let bad_temp = effects.join(".tmp-bad");
+            if mode == "directory" {
+                DirBuilder::new().mode(0o700).create(&bad_temp).unwrap();
+            } else {
+                let target = state.join("target");
+                std::fs::write(&target, b"x").unwrap();
+                std::os::unix::fs::symlink(&target, &bad_temp).unwrap();
+            }
+            let error = match start(ServerConfig::new(&state, 0)).await {
+                Ok(server) => {
+                    server.shutdown().await;
+                    panic!("{mode}: boot must fail-closed on invalid .tmp entry");
+                }
+                Err(error) => error,
+            };
+            let message = error.to_string();
+            assert_eq!(error_code_label(&error), "engine");
+            assert!(message.contains("engine recovery failed"), "{message}");
+            assert!(message.contains("fake-effects"), "{message}");
+            assert!(message.contains(".tmp"), "{message}");
+            assert!(message.contains("fail-closed"), "{message}");
+            assert!(!message.contains(&state.to_string_lossy().to_string()));
+            // Fixing the invalid entry lets the daemon boot normally (fail-closed, not wedged).
+            if mode == "symlink" {
+                std::fs::remove_file(&bad_temp).unwrap();
+            } else {
+                std::fs::remove_dir(&bad_temp).unwrap();
+            }
+            let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+            server.shutdown().await;
+        }
+    });
+}
+
+fn error_code_label(error: &patrol_server::ServerError) -> &'static str {
+    match error {
+        patrol_server::ServerError::Engine(_) => "engine",
+        patrol_server::ServerError::RootRefused => "root",
+        patrol_server::ServerError::Store(_) => "store",
+        patrol_server::ServerError::Bind(_) => "bind",
+        patrol_server::ServerError::AdminKey => "admin_key",
+        patrol_server::ServerError::Auth => "auth",
+    }
+}

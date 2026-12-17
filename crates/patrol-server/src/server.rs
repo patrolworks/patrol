@@ -22,8 +22,9 @@ use patrol_auth::{AdminKey, AuthService};
 use patrol_store::{Store, StoreConfig, StoreError, DEFAULT_MAX_READERS};
 
 use crate::api::{handle_sync, ApiResponse, WireRequest};
-use crate::engine_core::EngineCore;
+use crate::engine_core::{EngineCore, EngineError};
 use crate::hooks::{EngineHooks, NoopHooks};
+use crate::witness::WitnessError;
 
 /// Maximum request body accepted on any route (64 KiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -141,7 +142,7 @@ pub enum ServerError {
     Bind(std::io::Error),
     AdminKey,
     Auth,
-    Engine,
+    Engine(EngineError),
 }
 
 impl fmt::Display for ServerError {
@@ -155,7 +156,22 @@ impl fmt::Display for ServerError {
             ServerError::Bind(_) => write!(f, "cannot bind loopback HTTP listener"),
             ServerError::AdminKey => write!(f, "admin key initialization failed"),
             ServerError::Auth => write!(f, "authentication service initialization failed"),
-            ServerError::Engine => write!(f, "engine recovery failed"),
+            ServerError::Engine(error) => match error {
+                EngineError::Witness(WitnessError::InvalidTemporary) => write!(
+                    f,
+                    "engine recovery failed: fake-effects has an invalid .tmp entry (directory/symlink/wrong owner); fail-closed until removed"
+                ),
+                EngineError::Witness(WitnessError::InvalidDirectory) => write!(
+                    f,
+                    "engine recovery failed: fake-effects directory invalid (must be 0700 non-symlink owned by this user); fail-closed"
+                ),
+                EngineError::Witness(_) => write!(
+                    f,
+                    "engine recovery failed: witness error in fake-effects; fail-closed"
+                ),
+                EngineError::Store(_) => write!(f, "engine recovery failed: store error"),
+                EngineError::Invalid(_) => write!(f, "engine recovery failed: invalid engine state"),
+            },
         }
     }
 }
@@ -286,16 +302,19 @@ impl RunningServer {
         if let Some(control) = self.worker_control.take() {
             control.stop();
         }
-        if let Some(join) = self.join.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+        if let Some(mut join) = self.join.take() {
+            if tokio::time::timeout(Duration::from_secs(30), &mut join)
+                .await
+                .is_err()
+            {
+                join.abort();
+                let _ = join.await;
+            }
         }
         if let Some(worker) = self.worker.take() {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::task::spawn_blocking(move || {
-                    let _ = worker.join();
-                }),
-            )
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = worker.join();
+            })
             .await;
         }
     }
@@ -350,20 +369,20 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
             Arc::clone(&config.hooks),
             config.engine_lease_ms,
         )
-        .map_err(|_| ServerError::Engine)?,
+        .map_err(ServerError::Engine)?,
     );
     // Boot recovery runs under patrol.lock after admin/auth initialization and before worker or
     // HTTP acceptance; it cleans `.tmp-*` before classifying finals.
-    engine
-        .recover_on_boot(now)
-        .map_err(|_| ServerError::Engine)?;
+    engine.recover_on_boot(now).map_err(ServerError::Engine)?;
     let worker_control = Arc::new(WorkerControl::new());
     let worker_engine = Arc::clone(&engine);
     let worker_signal = Arc::clone(&worker_control);
     let worker = std::thread::Builder::new()
         .name("patrol-engine-worker".to_string())
         .spawn(move || worker_loop(worker_engine, worker_signal))
-        .map_err(|_| ServerError::Engine)?;
+        .map_err(|_| {
+            ServerError::Engine(EngineError::Invalid("worker spawn failed".to_string()))
+        })?;
     let state = Arc::new(AppState {
         store: Arc::clone(&store),
         auth: Arc::new(auth),

@@ -174,9 +174,14 @@ only by `patrol-cli`.
   gets one extra reader slot for the engine worker so normal operations never surface `ReaderLimit`)
   with a bounded queue wait (5 s default) that returns 503 + `Retry-After` (1 s) before the 30 s
   connection deadline and inside the CLI's 10 s request budget; `GET /api/health` is stateless and
-  not queued; validation errors return a generic `validation failed` (no SQLite constraint/trigger
-  text); explicit JSON errors map `AuthError::status_code` (401/403/404/409/429/500/503), and
-  `StoreError::Busy` 503 includes `Retry-After: 1`; only the closed 409 codes
+  not queued; the idle engine worker checks pending outbox rows read-only and opens no writer
+  transaction when empty, so an external SQLite writer lock only blocks real writes up to the 2 s
+  store busy timeout (tests validate semantic 503/Busy/timeout behavior without absolute wall-clock
+  assertions because this environment's sleeps are inflated 2–8x; nominal limits remain SQLite busy
+  2 s, admission 5 s, connection 30 s and CLI 10 s); validation errors return a generic
+  `validation failed` (no SQLite constraint/trigger text); explicit JSON errors map
+  `AuthError::status_code` (401/403/404/409/429/500/503), and `StoreError::Busy` 503 includes
+  `Retry-After: 1`; only the closed 409 codes
   `request_mismatch`/`version_mismatch`/`invalid_transition`/`execution_active`/`execution_uncertain`/
   `execution_mismatch` are emitted from typed pre-checks (no text matching on `StoreError::Conflict`).
 - Routes: `GET /api/health` (valid canonical Host only, no auth, exact `{"status":"ok"}`);
@@ -217,9 +222,11 @@ only by `patrol-cli`.
   zero-width/invisible characters (including U+00AD, U+061C, U+180E, U+FFF9 and U+E0000–U+E007F) as
   valid JSON `\uXXXX`/surrogate escapes; the response body is capped at 1 MiB via `ureq`
   `BodyExceedsLimit`; `ONLINE_REQUEST_TIMEOUT` (10 s) is applied to the `ureq` agent.
-  `serde_json` `arbitrary_precision` is not enabled: raw JSON numbers outside i64/u64 integers or
-  finite f64 decimals are rejected before parsing (HTTP 400 validation; CLI payload error) while
-  exact integers, `1.10`/`1.50` canonicalization and ordinary JSON objects (including the old
+  `serde_json` `arbitrary_precision` is not enabled: raw JSON numbers outside i64/u64 integers,
+  non-finite/underflowing decimals, or decimal/exponent literals that do not round-trip the
+  canonical shortest f64 decimal (for example `9007199254740993.0` or `0.1234567890123456789`) are
+  rejected before parsing (HTTP 400 validation; CLI payload error); exact integers, canonical
+  `1.10`/`1.50`/`0.1` decimals, ordinary scientific literals and JSON objects (including the old
   private-number sentinel shape) remain supported. `online.rs` has no storage/SQLite dependency.
   `--url` accepts only literal `http://127.0.0.1:<port>` or `http://[::1]:<port>` (no localhost, DNS,
   non-loopback, userinfo, path/query/fragment or invalid port); `ureq =3.6.0` is built with
@@ -230,9 +237,10 @@ only by `patrol-cli`.
     stage `spec`, slot `fake`, effect type `fake`; `dispatch_key = <card_id>:spec:a<attempt>:fake`;
     attempt is `max existing attempt for the card/stage + 1` (0 when none). The deterministic fake
     result is `fake:<accepted|failed>:<dispatch_key>`; revision is the dispatch key, revision digest
-    is SHA-256(revision) and selection digest is SHA-256(result). Failed branch triggers are exact
-    payload substrings `"fake_outcome":"failed"` (all attempts) or `"fake_fail_attempt":<attempt>`
-    (only that attempt, so retry succeeds).
+    is SHA-256(revision) and selection digest is SHA-256(result). Failed branch triggers are parsed
+    from the top-level card payload JSON object: string field `"fake_outcome":"failed"` (all
+    attempts) or exact integer field `"fake_fail_attempt":<attempt>` (only that attempt, so retry
+    succeeds; prefix values like `10` never match attempt `1`, and strings do not match).
   - `POST /api/cards/{id}/start` (`card.start`) and `/retry` (`card.retry`) use typed
     `deny_unknown_fields` DTOs (`request_id`, `expected_version`), `apply_intent` Start/Retry +
     `EnterStage(spec)` and one `update_card` (`running, stage=spec, version+1`) plus request row,
@@ -271,7 +279,9 @@ only by `patrol-cli`.
     under the effect gate every worker poll (50 ms) and treats foreign-instance or expired-lease claims
     as stale.
   - Witness: `state_dir/fake-effects/` is 0700, reserved for `--token-file` paths and validated by
-    `patrol doctor` like `backups` (directory no-symlink/0700, child files 0600, no hardlinks).
+    `patrol doctor` like `backups` (directory no-symlink/0700, child files 0600, no hardlinks;
+    a crash-recoverable temp+final `nlink=2` pair is reported as an interrupted publication and
+    instructs to start `patrol-server` once for boot recovery, while other hardlinks fail).
     Publication creates a unique `.tmp-*` with `create_new` 0600, writes the complete versioned JSON
     record (`magic`, `version`, `dispatch_key`, `execution_id`, `result`, `result_sha256`, `checksum`),
     fsyncs, `hard_link`s it to final `fake-effects/<sha256(dispatch_key)>` (create-only), fsyncs the
@@ -297,13 +307,22 @@ only by `patrol-cli`.
     witness -> requeue to publish once; valid witness result is parsed strictly
     (`fake:accepted:<dispatch_key>` -> full accepted settlement with selection;
     `fake:failed:<dispatch_key>` -> failed settlement: execution failed, outbox done/failed,
-    card blocked via `FinishStage(blocked)`, zero selections), while an unparseable result or
-    indeterminate witness -> `uncertain`; `collecting` valid uses the same parsed accepted/failed
-    settlement, absent/indeterminate -> `uncertain`; terminal
+    card blocked via `FinishStage(blocked)`, zero selections), while an unparseable result,
+    mismatched `record.execution_id`, or indeterminate witness -> `uncertain`; `collecting` valid
+    uses the same parsed accepted/failed settlement, absent/indeterminate -> `uncertain`; live
+    settlement propagates the real uncertain reason (`initiator_missing`, `card_transition_failed`,
+    `witness_result_invalid`, `witness_execution_mismatch`, ...); terminal
     `accepted/failed/cancelled` + claimed outbox -> close outbox done/result without effect;
     `uncertain` is never auto-claimed or retried (no resolution route in R1.6; declared R2.1 limit).
     After boot/periodic reconciliation there is zero orphan `running` and at most one witness per
     dispatch key.
+  - Declared fail-closed limits: an invalid `.tmp-*` entry (directory/symlink/wrong owner) in
+    `fake-effects` aborts boot with a clear non-path error naming the cause (`engine recovery
+    failed: fake-effects has an invalid .tmp entry ... fail-closed`) until fixed; a witness
+    publication failure with proven zero effect (for example `fake-effects` mode 0500 with zero
+    child files) marks execution/outbox `uncertain` (`witness_publish_failed`) and blocks
+    start/retry with `execution_uncertain` (no resolution route in R1.6; R2.1), requiring the
+    operator to repair permissions before R2.1 resolution.
   - Crash tests use in-process `EngineHooks` checkpoints (start/retry/stop/approve commits, every
     worker step with both accepted and failed payload sweeps, gate pause before/after, witness
     mid-write/before-link/after-link, recovery before/after step) closing/reopening Store, plus

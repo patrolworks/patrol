@@ -20,11 +20,12 @@ pub const FAKE_EFFECT_TYPE: &str = "fake";
 /// Checkpoint order after claim: each transition is its own commit; the external witness is
 /// published after `running` and before `collecting`.
 pub const FAKE_STEPS: [&str; 4] = ["creating", "provisioning", "running", "collecting"];
-/// Deterministic payload trigger selecting the failed terminal branch on every attempt.
-pub const FAILED_PAYLOAD_TRIGGER: &str = "\"fake_outcome\":\"failed\"";
-/// Deterministic payload trigger selecting the failed branch only for one attempt number,
-/// e.g. `{"fake_fail_attempt":0}` fails attempt 0 and lets retry attempt 1 succeed.
-pub const FAILED_ATTEMPT_TRIGGER: &str = "\"fake_fail_attempt\":";
+/// Deterministic payload field selecting the failed terminal branch on every attempt when its
+/// top-level JSON value is the string `"failed"`.
+pub const FAILED_PAYLOAD_FIELD: &str = "fake_outcome";
+/// Deterministic payload field selecting the failed branch only for the exact integer attempt
+/// number, e.g. `{"fake_fail_attempt":0}` fails attempt 0 and lets retry attempt 1 succeed.
+pub const FAILED_ATTEMPT_FIELD: &str = "fake_fail_attempt";
 
 /// Terminal outcome of the deterministic fake plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,11 +92,44 @@ fn dispatch_attempt(dispatch_key: &str) -> Option<i64> {
     rest.get(marker + 2..)?.parse::<i64>().ok()
 }
 
+fn payload_triggers(card_payload: &str, attempt: Option<i64>) -> (bool, bool) {
+    let Ok(value) = patrol_contracts::parse_json_value(card_payload) else {
+        return (false, false);
+    };
+    let Some(entries) = value.as_object() else {
+        return (false, false);
+    };
+    let mut outcome_failed = false;
+    let mut attempt_failed = false;
+    for (key, value) in entries {
+        if key == FAILED_PAYLOAD_FIELD {
+            if matches!(value, patrol_kernel::Value::String(text) if text == "failed") {
+                outcome_failed = true;
+            }
+        } else if key == FAILED_ATTEMPT_FIELD {
+            let matched = match value {
+                patrol_kernel::Value::Number(patrol_kernel::Number::Integer(number)) => {
+                    Some(*number) == attempt
+                }
+                patrol_kernel::Value::Number(patrol_kernel::Number::Float(number)) => {
+                    number.is_finite()
+                        && number.fract() == 0.0
+                        && attempt.is_some_and(|attempt| *number == attempt as f64)
+                }
+                _ => false,
+            };
+            if matched {
+                attempt_failed = true;
+            }
+        }
+    }
+    (outcome_failed, attempt_failed)
+}
+
 pub fn plan(dispatch_key: &str, card_payload: &str) -> FakePlan {
-    let attempt_failed = dispatch_attempt(dispatch_key)
-        .map(|attempt| card_payload.contains(&format!("{FAILED_ATTEMPT_TRIGGER}{attempt}")))
-        .unwrap_or(false);
-    let outcome = if card_payload.contains(FAILED_PAYLOAD_TRIGGER) || attempt_failed {
+    let attempt = dispatch_attempt(dispatch_key);
+    let (outcome_failed, attempt_failed) = payload_triggers(card_payload, attempt);
+    let outcome = if outcome_failed || attempt_failed {
         FakeOutcome::Failed
     } else {
         FakeOutcome::Accepted
@@ -193,15 +227,24 @@ mod tests {
             failed.digest,
             patrol_contracts::sha256_hex(failed.result.as_bytes())
         );
-        // Trigger only in a string value without exact canonical marker does not fail.
+        // Parsed top-level JSON fields: whitespace/key order are fine, strings/nested keys are not.
         assert_eq!(
             plan(&key, r#"{"fake_outcome": "failed"}"#).outcome,
-            FakeOutcome::Accepted
+            FakeOutcome::Failed
         );
         assert_eq!(
             plan(&key, r#"{"x":"fake:failed"}"#).outcome,
             FakeOutcome::Accepted
         );
+        assert_eq!(
+            plan(&key, r#"{"x":{"fake_outcome":"failed"}}"#).outcome,
+            FakeOutcome::Accepted
+        );
+        assert_eq!(
+            plan(&key, r#"{"fake_outcome":true}"#).outcome,
+            FakeOutcome::Accepted
+        );
+        assert_eq!(plan(&key, "not json").outcome, FakeOutcome::Accepted);
         assert_eq!(
             plan(&key, r#"{"fake_fail_attempt":2}"#).outcome,
             FakeOutcome::Failed
@@ -213,6 +256,25 @@ mod tests {
         );
         assert_eq!(
             plan(&retry_key, r#"{"fake_fail_attempt":3}"#).outcome,
+            FakeOutcome::Failed
+        );
+        // Exact numeric field match: attempt 1 must not match "10" by prefix; strings do not match.
+        let attempt_one_key = dispatch_key("card_abc", 1);
+        assert_eq!(
+            plan(&attempt_one_key, r#"{"fake_fail_attempt":10}"#).outcome,
+            FakeOutcome::Accepted
+        );
+        assert_eq!(
+            plan(&attempt_one_key, r#"{"fake_fail_attempt":1}"#).outcome,
+            FakeOutcome::Failed
+        );
+        assert_eq!(
+            plan(&attempt_one_key, r#"{"fake_fail_attempt":"1"}"#).outcome,
+            FakeOutcome::Accepted
+        );
+        let attempt_ten_key = dispatch_key("card_abc", 10);
+        assert_eq!(
+            plan(&attempt_ten_key, r#"{"fake_fail_attempt":10}"#).outcome,
             FakeOutcome::Failed
         );
     }

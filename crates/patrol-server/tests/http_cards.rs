@@ -585,6 +585,8 @@ fn payload_rejects_unrepresentable_numbers_and_preserves_supported_values() {
             r#"{"overflow":18446744073709551616}"#,
             r#"{"underflow":-9223372036854775809}"#,
             r#"{"tiny":1e-400}"#,
+            r#"{"lossy_int_decimal":9007199254740993.0}"#,
+            r#"{"lossy_fraction":0.1234567890123456789}"#,
         ]
         .iter()
         .enumerate()

@@ -50,6 +50,7 @@ compile_error!("unsupported target OS for witness");
 pub enum WitnessError {
     Io,
     InvalidDirectory,
+    InvalidTemporary,
     InvalidRecord,
 }
 
@@ -58,6 +59,9 @@ impl std::fmt::Display for WitnessError {
         match self {
             WitnessError::Io => write!(f, "witness I/O failed"),
             WitnessError::InvalidDirectory => write!(f, "witness directory invalid"),
+            WitnessError::InvalidTemporary => {
+                write!(f, "invalid temporary witness entry in fake-effects")
+            }
             WitnessError::InvalidRecord => write!(f, "witness record invalid"),
         }
     }
@@ -253,7 +257,7 @@ impl EffectWitness {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).map_err(|_| WitnessError::Io)?;
             if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != self.uid {
-                return Err(WitnessError::InvalidDirectory);
+                return Err(WitnessError::InvalidTemporary);
             }
             fs::remove_file(&path).map_err(|_| WitnessError::Io)?;
             removed += 1;

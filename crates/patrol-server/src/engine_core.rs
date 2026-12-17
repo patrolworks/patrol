@@ -94,7 +94,7 @@ struct ClaimWork {
 
 enum SettlementResult {
     Settled { result: String },
-    Uncertain,
+    Uncertain { reason: String },
     Stale,
 }
 
@@ -291,7 +291,9 @@ fn mark_uncertain_txn(
         Some(reason),
     )?;
     txn.mark_outbox_uncertain(&outbox_audit, dispatch_key, reason)?;
-    Ok(SettlementResult::Uncertain)
+    Ok(SettlementResult::Uncertain {
+        reason: reason.to_string(),
+    })
 }
 
 /// Settle a durable accepted witness inside the current transaction. `expected_claim_id` fences
@@ -601,6 +603,16 @@ fn settle_record_txn(
     expected_claim_id: &str,
     record: &WitnessRecord,
 ) -> Result<SettlementResult, StoreError> {
+    if record.execution_id != execution_id {
+        return mark_uncertain_txn(
+            txn,
+            execution_id,
+            expected_exec_state,
+            &record.dispatch_key,
+            Some(expected_claim_id),
+            "witness_execution_mismatch",
+        );
+    }
     match patrol_engine::outcome_from_result(&record.dispatch_key, &record.result) {
         Some(patrol_engine::FakeOutcome::Accepted) => settle_done_txn(
             txn,
@@ -899,7 +911,7 @@ impl EngineCore {
                                 &record,
                             )? {
                                 SettlementResult::Settled { .. } => Ok(RecoveryAction::Settled),
-                                SettlementResult::Uncertain => Ok(RecoveryAction::Uncertain),
+                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
                                 SettlementResult::Stale => Ok(RecoveryAction::Skipped),
                             }
                         }
@@ -912,7 +924,7 @@ impl EngineCore {
                                 Some(&claim_id),
                                 "witness_indeterminate",
                             )? {
-                                SettlementResult::Uncertain => Ok(RecoveryAction::Uncertain),
+                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
                                 _ => Ok(RecoveryAction::Skipped),
                             }
                         }
@@ -927,7 +939,7 @@ impl EngineCore {
                                 &record,
                             )? {
                                 SettlementResult::Settled { .. } => Ok(RecoveryAction::Settled),
-                                SettlementResult::Uncertain => Ok(RecoveryAction::Uncertain),
+                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
                                 SettlementResult::Stale => Ok(RecoveryAction::Skipped),
                             }
                         }
@@ -940,7 +952,7 @@ impl EngineCore {
                                 Some(&claim_id),
                                 "witness_missing",
                             )? {
-                                SettlementResult::Uncertain => Ok(RecoveryAction::Uncertain),
+                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
                                 _ => Ok(RecoveryAction::Skipped),
                             }
                         }
@@ -953,7 +965,7 @@ impl EngineCore {
                                 Some(&claim_id),
                                 "witness_indeterminate",
                             )? {
-                                SettlementResult::Uncertain => Ok(RecoveryAction::Uncertain),
+                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
                                 _ => Ok(RecoveryAction::Skipped),
                             }
                         }
@@ -1089,6 +1101,21 @@ impl EngineCore {
 
     fn claim_next(&self, now: i64) -> Result<Option<ClaimWork>, EngineError> {
         let _gate = self.lock_gate();
+        // Idle workers must not queue an empty write transaction every poll: a read-only WAL
+        // check avoids blocking the single writer behind an external SQLite writer lock while
+        // preserving `effect_gate -> Store::write` when there is actual pending outbox work.
+        let pending = self
+            .store
+            .read_view()
+            .map_err(EngineError::Store)?
+            .outbox_pending()
+            .map_err(EngineError::Store)?;
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        if !self.checkpoint(EngineCheckpoint::BeforeClaimWrite) {
+            return Ok(None);
+        }
         let claim_id = self.next_claim_id();
         let lease_ms = self.lease_ms;
         let actor = system_actor();
@@ -1301,9 +1328,9 @@ impl EngineCore {
                             .unwrap_or_else(|| "uncertain".to_string()),
                         result,
                     },
-                    SettlementResult::Uncertain => ProcessOutcome::Uncertain {
+                    SettlementResult::Uncertain { reason } => ProcessOutcome::Uncertain {
                         dispatch_key,
-                        reason: "witness_result_invalid".to_string(),
+                        reason,
                     },
                     SettlementResult::Stale => ProcessOutcome::Stopped,
                 })
@@ -1335,7 +1362,7 @@ impl EngineCore {
                     Some(&claim_id),
                     &reason,
                 )? {
-                    SettlementResult::Uncertain => Ok(true),
+                    SettlementResult::Uncertain { .. } => Ok(true),
                     _ => Ok(false),
                 }
             })

@@ -317,9 +317,24 @@ fn sigkill_after_hard_link_recovers_accepted_one_effect_and_doctor_ok() {
         .expect("final path")
         .clone();
     assert_eq!(fs::symlink_metadata(&final_path).unwrap().nlink(), 2);
+    let uid = dir.uid();
+    // Doctor recognizes the interrupted hard_link publication (temp+final nlink=2) and points the
+    // operator to start the daemon for boot recovery instead of a generic hardlink failure.
+    let mut pre_out = Vec::new();
+    let doctor_error = patrol_cli::doctor::run_doctor(&state, None, uid, &mut pre_out)
+        .expect_err("doctor must recognize interrupted publication");
+    let doctor_message = doctor_error.to_string();
+    assert!(
+        doctor_message.contains("interrupted publication"),
+        "{doctor_message}"
+    );
+    assert!(
+        doctor_message.contains("start patrol-server"),
+        "{doctor_message}"
+    );
+    assert!(doctor_message.contains("boot recovery"), "{doctor_message}");
 
     // Parent reopens store under lock, runs boot recovery, then doctor validates fake-effects.
-    let uid = dir.uid();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

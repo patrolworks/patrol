@@ -57,6 +57,58 @@ fn parse_port(text: &str) -> Result<u16, CliError> {
     Ok(port)
 }
 
+/// Normalize a JSON decimal/exponent token into canonical base-10 digits + exponent
+/// (sign, digits without leading/trailing zeros, exponent), treating all zero forms equally.
+fn canonical_decimal_parts(token: &str) -> Option<(bool, String, i32)> {
+    let (negative, rest) = match token.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, token),
+    };
+    let (mantissa, exponent_part) = match rest.find(['e', 'E']) {
+        Some(index) => (&rest[..index], Some(&rest[index + 1..])),
+        None => (rest, None),
+    };
+    let mut exponent: i32 = match exponent_part {
+        Some(text) => text.parse().ok()?,
+        None => 0,
+    };
+    let (integer_part, fraction_part) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (mantissa, ""),
+    };
+    if integer_part.is_empty() && fraction_part.is_empty() {
+        return None;
+    }
+    let digits = format!("{integer_part}{fraction_part}");
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    exponent -= i32::try_from(fraction_part.len()).ok()?;
+    let mut trimmed = digits.trim_start_matches('0').to_string();
+    if trimmed.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    while trimmed.ends_with('0') {
+        trimmed.pop();
+        exponent = exponent.checked_add(1)?;
+    }
+    Some((negative, trimmed, exponent))
+}
+
+/// A decimal/exponent literal is accepted only when its exact decimal value matches the canonical
+/// shortest decimal of its parsed finite f64 (so 1.10/1.50/0.1 round-trip, while extra precision
+/// such as 9007199254740993.0 or 0.1234567890123456789 is rejected instead of silently rounded).
+fn decimal_token_is_exact(token: &str, value: f64) -> bool {
+    let Some(token_parts) = canonical_decimal_parts(token) else {
+        return false;
+    };
+    let rendered = value.to_string();
+    let Some(value_parts) = canonical_decimal_parts(&rendered) else {
+        return false;
+    };
+    token_parts == value_parts
+}
+
 /// Reject raw JSON integer tokens outside i64/u64 and non-finite decimal/exponent numbers so the
 /// CLI never silently loses precision before sending a payload to the daemon.
 fn validate_json_numbers(input: &str) -> Result<(), ()> {
@@ -90,10 +142,8 @@ fn validate_json_numbers(input: &str) -> Result<(), ()> {
             }
             let token = std::str::from_utf8(&bytes[start..index]).map_err(|_| ())?;
             if token.contains(['.', 'e', 'E']) {
-                let mantissa = token.split(['e', 'E']).next().unwrap_or(token);
-                let mantissa_nonzero = mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'));
                 match token.parse::<f64>() {
-                    Ok(value) if value.is_finite() && !(value == 0.0 && mantissa_nonzero) => {}
+                    Ok(value) if value.is_finite() && decimal_token_is_exact(token, value) => {}
                     _ => return Err(()),
                 }
             } else if token.starts_with('-') {
@@ -861,6 +911,8 @@ mod tests {
             r#"{"a":18446744073709551616}"#,
             r#"{"a":-9223372036854775809}"#,
             r#"{"a":1e-400}"#,
+            r#"{"a":9007199254740993.0}"#,
+            r#"{"a":0.1234567890123456789}"#,
         ] {
             assert!(validate_json_numbers(invalid).is_err(), "{invalid}");
         }

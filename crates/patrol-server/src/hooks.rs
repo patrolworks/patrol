@@ -25,6 +25,7 @@ pub enum EngineCheckpoint {
     AfterProvisioningToRunning,
     BeforeEffectGate,
     AfterEffectGate,
+    BeforeClaimWrite,
     AfterRunningToCollecting,
     AfterTerminalCommit,
     BeforeRecovery,
