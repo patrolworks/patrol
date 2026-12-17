@@ -14,10 +14,10 @@ use crate::security::{DB_FILENAME, LOCK_FILENAME, WAL_FILENAME};
 use crate::{
     restore_backup, sha256_hex, ActorContext, ActorKind, Artifact, ArtifactMeta, AuditRecord, Card,
     CardKind, CardState, CardUpdate, ExecState, Execution, ExecutionUpdate, NewApproval,
-    NewArtifact, NewCard, NewExecution, NewOutbox, NewProblem, NewQuota, NewQuotaClosure,
-    NewQuotaHold, NewReceipt, NewScore, NewSelection, NewSession, NewToken, NewUser, Origin,
-    OutboxEntry, OutboxResolution, OutboxStatus, RequestInput, Session, Stage, Store, StoreConfig,
-    StoreError, Token, User, UserRole, WriteTxn, MAX_ARTIFACT_BYTES,
+    NewArtifact, NewCard, NewExecution, NewFirstAdmin, NewOutbox, NewProblem, NewQuota,
+    NewQuotaClosure, NewQuotaHold, NewReceipt, NewScore, NewSelection, NewSession, NewToken,
+    NewUser, Origin, OutboxEntry, OutboxResolution, OutboxStatus, RequestInput, Session, Stage,
+    Store, StoreConfig, StoreError, Token, User, UserRole, WriteTxn, MAX_ARTIFACT_BYTES,
 };
 use rusqlite::params;
 
@@ -5407,6 +5407,44 @@ fn every_write_method_poisoned_discarded_error_rolls_back_all_tables() {
         )
         .map(|_| ())
     });
+    // create_first_admin: users already exist -> Conflict before effect; discarded error poisons.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        let audit = new_audit("p-audit-first-admin");
+        txn.create_first_admin(
+            &audit,
+            NewFirstAdmin {
+                id: "p-admin-poison".to_string(),
+                username: "padmin".to_string(),
+                password_hash: "h".to_string(),
+            },
+        )
+        .map(|_| ())
+    });
+    // set_user_password: effect updates hash/revokes sessions/tokens then duplicate audit rolls back.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.set_user_password(&dup, "p-user", "h-poison")
+            .map(|_| ())
+    });
+    // set_user_role: effect updates role/revokes then duplicate audit rolls back.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.set_user_role(&dup, "p-user", UserRole::Admin)
+            .map(|_| ())
+    });
+    // rehash_password_hash: effect updates hash then duplicate audit rolls back.
+    let dup = dup_audit.clone();
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.rehash_password_hash(&dup, "p-user", "h", "h2")
+            .map(|_| ())
+    });
+    // touch_session/touch_token missing row errors poison without audit.
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.touch_session("missing-session").map(|_| ())
+    });
+    assert_discarded_error_rolls_back(&store, &actor, move |txn| {
+        txn.touch_token("missing-token").map(|_| ())
+    });
 }
 
 fn unique_quota_hold() -> AuditRecord {
@@ -5766,7 +5804,7 @@ fn execution_state_cas_update_transitions_active_index_and_rollback() {
     );
     drop(view);
 
-    // Active unique index blocks making exec-u2 active while exec-u1 still occupies the slot.
+    // Terminal state exit is rejected with typed Validation (accepted -> running).
     let audits_before = count_rows(&store, "audit_log");
     let audit = unique_audit("execution.update");
     let actor_clone = actor.clone();
@@ -5783,8 +5821,8 @@ fn execution_state_cas_update_transitions_active_index_and_rollback() {
         )
     });
     assert!(
-        matches!(result, Err(StoreError::Conflict(_))),
-        "active slot unique violation must be Conflict: {result:?}"
+        matches!(result, Err(StoreError::Validation(_))),
+        "terminal -> non-terminal must be Validation: {result:?}"
     );
     let view = store.read_view().unwrap();
     assert_eq!(
@@ -5800,6 +5838,33 @@ fn execution_state_cas_update_transitions_active_index_and_rollback() {
     );
     drop(view);
     assert_eq!(count_rows(&store, "audit_log"), audits_before);
+
+    // Active unique index blocks creating a second active execution in the same slot.
+    let audit = unique_audit("execution.create");
+    let actor_clone = actor.clone();
+    let result = store.write(actor_clone, LATER + 1, move |txn| {
+        txn.create_execution(
+            &audit,
+            NewExecution {
+                id: "exec-u3".to_string(),
+                card_id: "exec-cas-card".to_string(),
+                stage: Stage::Spec,
+                slot: "A".to_string(),
+                harness: "h".to_string(),
+                model: "m".to_string(),
+                attempt: 0,
+                infra_retry: 0,
+                result_status: None,
+                candidate_sha: None,
+                state: ExecState::Intent,
+                dispatch_key: "dp-u3".to_string(),
+            },
+        )
+    });
+    assert!(
+        matches!(result, Err(StoreError::Conflict(_))),
+        "active slot unique violation must be Conflict: {result:?}"
+    );
 
     // Transition exec-u1 running -> accepted frees the slot and sets result fields.
     let audit = unique_audit("execution.update");
@@ -5833,33 +5898,100 @@ fn execution_state_cas_update_transitions_active_index_and_rollback() {
         .is_empty());
     drop(view);
 
-    // Once the slot is free, exec-u2 can transition accepted -> running.
+    // Once the slot is free, a new intent execution can occupy it and run.
+    let audit = unique_audit("execution.create");
+    let actor_clone = actor.clone();
+    let created_u3 = store
+        .write(actor_clone, LATER + 3, move |txn| {
+            txn.create_execution(
+                &audit,
+                NewExecution {
+                    id: "exec-u3".to_string(),
+                    card_id: "exec-cas-card".to_string(),
+                    stage: Stage::Spec,
+                    slot: "A".to_string(),
+                    harness: "h".to_string(),
+                    model: "m".to_string(),
+                    attempt: 0,
+                    infra_retry: 0,
+                    result_status: None,
+                    candidate_sha: None,
+                    state: ExecState::Intent,
+                    dispatch_key: "dp-u3".to_string(),
+                },
+            )
+        })
+        .expect("slot freed allows new active execution");
+    assert_eq!(created_u3.state, ExecState::Intent);
     let audit = unique_audit("execution.update");
     let actor_clone = actor.clone();
-    let running_u2 = store
+    let running_u3 = store
         .write(actor_clone, LATER + 3, move |txn| {
             txn.update_execution(
                 &audit,
                 ExecutionUpdate {
-                    id: "exec-u2".to_string(),
-                    expected_state: ExecState::Accepted,
+                    id: "exec-u3".to_string(),
+                    expected_state: ExecState::Intent,
                     state: ExecState::Running,
                     result_status: None,
                     candidate_sha: None,
                 },
             )
         })
-        .expect("accepted to running after slot freed");
-    assert_eq!(running_u2.state, ExecState::Running);
+        .expect("intent to running");
+    assert_eq!(running_u3.state, ExecState::Running);
     let view = store.read_view().unwrap();
     assert_eq!(
         view.active_execution("exec-cas-card", Stage::Spec, 0, "A")
             .unwrap()
             .unwrap()
             .id,
-        "exec-u2"
+        "exec-u3"
     );
     drop(view);
+
+    // candidate_sha None on update preserves the stored candidate_sha.
+    let audit = unique_audit("execution.create");
+    let actor_clone = actor.clone();
+    store
+        .write(actor_clone, LATER + 4, move |txn| {
+            txn.create_execution(
+                &audit,
+                NewExecution {
+                    id: "exec-u4".to_string(),
+                    card_id: "exec-cas-card".to_string(),
+                    stage: Stage::Plan,
+                    slot: "C".to_string(),
+                    harness: "h".to_string(),
+                    model: "m".to_string(),
+                    attempt: 0,
+                    infra_retry: 0,
+                    result_status: Some("partial".to_string()),
+                    candidate_sha: Some("sha-old".to_string()),
+                    state: ExecState::Running,
+                    dispatch_key: "dp-u4".to_string(),
+                },
+            )
+        })
+        .expect("create candidate execution");
+    let audit = unique_audit("execution.update");
+    let actor_clone = actor.clone();
+    let preserved = store
+        .write(actor_clone, LATER + 4, move |txn| {
+            txn.update_execution(
+                &audit,
+                ExecutionUpdate {
+                    id: "exec-u4".to_string(),
+                    expected_state: ExecState::Running,
+                    state: ExecState::Accepted,
+                    result_status: Some("succeeded".to_string()),
+                    candidate_sha: None,
+                },
+            )
+        })
+        .expect("candidate_sha None preserves stored value");
+    assert_eq!(preserved.candidate_sha.as_deref(), Some("sha-old"));
+    assert_eq!(preserved.result_status.as_deref(), Some("succeeded"));
 
     // Stale expected state -> Conflict; missing execution -> NotFound.
     let audit = unique_audit("execution.update");
@@ -6364,6 +6496,26 @@ fn every_public_write_method_records_exactly_one_audit_row_with_actor_action_tar
     let temp = TestDir::new();
     let store = open_store(&temp.state_path());
     let actor = human_actor("alice");
+    let first_admin = with_method_audit(
+        &store,
+        &actor,
+        NOW,
+        "bootstrap.first_admin",
+        |audit, actor| {
+            store.write(actor, NOW, move |txn| {
+                txn.create_first_admin(
+                    &audit,
+                    NewFirstAdmin {
+                        id: "a-first-admin".to_string(),
+                        username: "root".to_string(),
+                        password_hash: "opaque-first-admin-phc".to_string(),
+                    },
+                )
+            })
+        },
+    );
+    assert_eq!(first_admin.role, UserRole::Admin);
+    assert!(!format!("{first_admin:?}").contains("opaque-first-admin-phc"));
     create_card(&store, &actor, "a-card", "repo", "AC", CardKind::Wave);
     create_user(&store, &actor, "a-user", "auser", "h", UserRole::Operator).expect("user");
 
@@ -6816,6 +6968,26 @@ fn every_public_write_method_records_exactly_one_audit_row_with_actor_action_tar
         },
     );
     assert_eq!(closure.id, "a-closure");
+
+    // Auth atomic methods: password change, role change, conditional rehash.
+    let password_user = with_method_audit(&store, &actor, NOW, "user.password", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.set_user_password(&audit, "a-user", "h-new-password")
+        })
+    });
+    assert_eq!(password_user.password_hash(), "h-new-password");
+    let rehashed = with_method_audit(&store, &actor, NOW, "user.rehash", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.rehash_password_hash(&audit, "a-user", "h-new-password", "h-rehashed")
+        })
+    });
+    assert_eq!(rehashed.password_hash(), "h-rehashed");
+    let role_user = with_method_audit(&store, &actor, NOW, "user.role", |audit, actor| {
+        store.write(actor, NOW, move |txn| {
+            txn.set_user_role(&audit, "a-user", UserRole::Admin)
+        })
+    });
+    assert_eq!(role_user.role, UserRole::Admin);
 
     // record_denial audit-only commit.
     with_method_audit(&store, &actor, NOW, "audit.denial", |audit, actor| {
