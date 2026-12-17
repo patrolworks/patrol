@@ -698,5 +698,42 @@ fn admin_cli_full_lifecycle_black_box_with_daemon_lock_and_secret_hygiene() {
         let _ = Instant::now();
 
         server.shutdown().await;
+        // Audit persisted DB/audit/requests after shutdown: no admin key/PAT, password or
+        // issued PAT secrets (or raw DB file bytes) were stored by admin CLI flows.
+        let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+        let view = store.read_view().unwrap();
+        let requests_text = format!("{:?}", view.requests_by_actor("u-admin").unwrap());
+        let audits_text = format!("{:?}", view.audit_entries().unwrap());
+        for haystack in [&requests_text, &audits_text] {
+            for needle in [
+                admin_pat.as_str(),
+                key_hex.as_str(),
+                "operator2-password-123",
+                new_token.as_str(),
+                raw2.as_str(),
+            ] {
+                assert!(
+                    !haystack.contains(needle),
+                    "admin CLI store leaked {needle}"
+                );
+            }
+        }
+        drop(view);
+        drop(store);
+        for name in ["patrol.db", "patrol.db-wal", "patrol.db-shm"] {
+            let path = state.join(name);
+            if let Ok(bytes) = fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                for needle in [
+                    admin_pat.as_str(),
+                    key_hex.as_str(),
+                    "operator2-password-123",
+                    new_token.as_str(),
+                    raw2.as_str(),
+                ] {
+                    assert!(!text.contains(needle), "admin CLI DB file leaked {needle}");
+                }
+            }
+        }
     });
 }

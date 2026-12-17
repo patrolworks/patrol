@@ -1213,10 +1213,6 @@ fn handle_admin_user_create(state: &AppState, request: &WireRequest, now: i64) -
         Ok(role) => role,
         Err(response) => return response,
     };
-    let password_hash = match patrol_auth::hash_password(&body.password) {
-        Ok(hash) => hash,
-        Err(error) => return map_auth_error(error),
-    };
     let user_id = match new_api_id("u") {
         Ok(id) => id,
         Err(error) => return map_auth_error(AuthError::Store(error)),
@@ -1225,11 +1221,10 @@ fn handle_admin_user_create(state: &AppState, request: &WireRequest, now: i64) -
         Ok(id) => id,
         Err(error) => return map_auth_error(AuthError::Store(error)),
     };
-    // Never store the raw password in the idempotency row: canonical intent carries a
-    // domain-separated digest solely to detect same-request_id/different-password mismatches.
-    let password_digest = patrol_store::sha256_hex(
-        format!("patrol-admin-create-user-v1\0{}", body.password).as_bytes(),
-    );
+    // Canonical intent NEVER contains the password or any fast derivative (SHA-256/HMAC
+    // prefixed or not). The password is only handled in memory, hashed with Argon2id outside the
+    // writer for a fresh create, and on replay verified via Argon2id against the target user's
+    // stored PHC to keep 409 request_mismatch for a different password.
     let canonical = match canonical_admin(
         "POST",
         "/api/admin/users".to_string(),
@@ -1237,7 +1232,6 @@ fn handle_admin_user_create(state: &AppState, request: &WireRequest, now: i64) -
             ("request_id", body.request_id.clone()),
             ("username", body.username.clone()),
             ("role", body.role.clone()),
-            ("password_sha256", password_digest),
         ],
     ) {
         Ok(text) => text,
@@ -1247,6 +1241,67 @@ fn handle_admin_user_create(state: &AppState, request: &WireRequest, now: i64) -
     let username = body.username.clone();
     let action_name = "admin.user.create";
     let target_id = user_id.clone();
+    let password = patrol_auth::SecretString::new(body.password);
+    let actor_id = principal.actor_id().to_string();
+    // Precheck any existing idempotency row read-only so the common replay path verifies the
+    // supplied password with Argon2id against the stored PHC WITHOUT holding the writer lock.
+    let mut prechecked_password_ok: Option<bool> = None;
+    let mut need_fresh_hash = true;
+    {
+        let view = match state.store.read_view() {
+            Ok(view) => view,
+            Err(error) => return map_auth_error(AuthError::Store(error)),
+        };
+        match view.request_by_actor_request(&actor_id, &request_id) {
+            Ok(Some(existing)) => {
+                let same_intent = existing.action == action_name
+                    && existing.card_id.is_none()
+                    && existing.expected_version.is_none()
+                    && existing.payload_sha256 == patrol_store::sha256_hex(canonical.as_bytes());
+                need_fresh_hash = false;
+                if same_intent {
+                    let stored = existing.result.unwrap_or_default();
+                    let stored_user_id =
+                        serde_json::from_str::<Value>(&stored)
+                            .ok()
+                            .and_then(|value| {
+                                value
+                                    .get("user")
+                                    .and_then(|user| user.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            });
+                    let verified = match stored_user_id {
+                        Some(stored_user_id) => match view.user_by_id(&stored_user_id) {
+                            Ok(Some(user)) => match patrol_auth::verify_password(
+                                password.expose(),
+                                user.password_hash(),
+                            ) {
+                                Ok(ok) => ok,
+                                Err(error) => return map_auth_error(error),
+                            },
+                            Ok(None) => false,
+                            Err(error) => return map_auth_error(AuthError::Store(error)),
+                        },
+                        None => false,
+                    };
+                    prechecked_password_ok = Some(verified);
+                } else {
+                    prechecked_password_ok = Some(false);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return map_auth_error(AuthError::Store(error)),
+        }
+    }
+    let password_hash = if need_fresh_hash {
+        match patrol_auth::hash_password(password.expose()) {
+            Ok(hash) => Some(hash),
+            Err(error) => return map_auth_error(error),
+        }
+    } else {
+        None
+    };
     let (context, _) = admin_context();
     let operation = patrol_auth::OperationRequest {
         action: Action::AdminUsers,
@@ -1265,12 +1320,46 @@ fn handle_admin_user_create(state: &AppState, request: &WireRequest, now: i64) -
         now,
         move |txn, audit| {
             match check_request_gate(txn, &request_id, action_name, None, None, &canonical)? {
-                GateState::Replay(body) => return Ok(AdminOutcome::Replayed { body }),
+                GateState::Replay(body) => {
+                    let password_ok = match prechecked_password_ok {
+                        Some(ok) => ok,
+                        None => {
+                            // Fresh race: another request committed the same idempotency row
+                            // between precheck and writer. Verify with Argon2id against the
+                            // current stored PHC (rare path; no fast derivative is stored).
+                            let stored_user_id =
+                                serde_json::from_str::<Value>(&body).ok().and_then(|value| {
+                                    value
+                                        .get("user")
+                                        .and_then(|user| user.get("id"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                });
+                            let Some(stored_user_id) = stored_user_id else {
+                                return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch));
+                            };
+                            let Some(user) = txn.user_by_id(&stored_user_id)? else {
+                                return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch));
+                            };
+                            patrol_auth::verify_password(password.expose(), user.password_hash())
+                                .map_err(|_| {
+                                    StoreError::Database("password verify failed".to_string())
+                                })?
+                        }
+                    };
+                    if password_ok {
+                        return Ok(AdminOutcome::Replayed { body });
+                    }
+                    return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch));
+                }
                 GateState::Mismatch => {
                     return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch))
                 }
                 GateState::Fresh => {}
             }
+            let Some(password_hash) = password_hash else {
+                return Ok(AdminOutcome::Conflict(ConflictCode::RequestMismatch));
+            };
             let user = txn.create_user(
                 audit,
                 NewUser {

@@ -207,12 +207,19 @@ only by `patrol-cli`.
   user PATs/sessions remain). Every route goes through `AuthService::execute_operation` with
   `Action::AdminUsers`/`AdminSessions`/`AdminTokens`, revalidating admin role + `AdminProof`
   fingerprint inside the `WriteTxn`; denials are audited in a separate commit. All mutations take a
-  `request_id` and deterministic canonical intent (raw password is never stored in the request row:
-  only a domain-separated SHA-256 digest for mismatch detection; raw PAT is never stored or replayed),
-  replay the stored result 200 with no duplicate effect/audit, return 409 `request_mismatch` on
-  divergent intent, 400 validation for typed DTO/role/password/expiry errors and 403 for last-active-
-  admin protection; responses/audits/errors never contain admin.key, admin PAT, target password or
-  PAT hashes. Routes/DTOs (JSON, `deny_unknown_fields`):
+  `request_id` and deterministic canonical intent that excludes the password and every fast
+  derivative (no raw password, SHA-256/HMAC/prefix hash is persisted in requests/audit/DB/errors;
+  only Argon2id PHC in `users.password_hash`). Admin user creation hashes the password with
+  Argon2id outside the writer; replay verifies the supplied password via Argon2id against the
+  user's stored PHC (common path read-only outside the writer; rare fresh-race inside txn) so same
+  request_id + same password replays the stored result 200 and a different password returns 409
+  `request_mismatch` without any password derivative storage. If the user's password is changed
+  later, replay with the old password returns 409; the new current password matches the stored
+  PHC and replays stored metadata with no effect (documented). Raw PAT is never stored/replayed;
+  replay returns stored result 200 with no duplicate effect/audit, 409 `request_mismatch` on
+  divergent intent, 400 validation for typed DTO/role/password/expiry errors and 403 for
+  last-active-admin protection; responses/audits/errors never contain admin.key, admin PAT,
+  target password or password/PAT hashes. Routes/DTOs (JSON, `deny_unknown_fields`):
   - `GET /api/admin/users` -> `{"users":[{id,username,role,disabled_at,created_at}]}`;
     `POST /api/admin/users` `{request_id,username,role,password}` -> `{"user":{...}}`;
   - `POST /api/admin/user/{id}/role` `{request_id,role}` -> `{"user":{...}}`;

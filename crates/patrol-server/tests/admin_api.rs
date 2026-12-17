@@ -1017,3 +1017,261 @@ fn admin_key_rotation_on_restart_keeps_pats_and_invalidates_old_key() {
         server2.shutdown().await;
     });
 }
+
+#[test]
+fn admin_create_user_never_persists_password_or_fast_derivative_and_replay_uses_argon2id() {
+    run_async(async {
+        let dir = TestDir::new("admin-create-no-password-digest");
+        let state = dir.state();
+        seed_default_users(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let key = admin_key_hex(&state);
+        let admin_pat = pat_for(addr, "admin", "admin-password-123");
+        let password = "summer-holiday-2026";
+        let raw_sha = patrol_store::sha256_hex(password.as_bytes());
+        let domain_sha =
+            patrol_store::sha256_hex(format!("patrol-admin-create-user-v1\0{password}").as_bytes());
+        let create_body = format!(
+            r#"{{"request_id":"summer-create","username":"summer","role":"operator","password":"{password}"}}"#
+        );
+        let created = admin_post(addr, "/api/admin/users", &admin_pat, &key, &create_body);
+        assert_eq!(created.status, 200, "{}", created.body_text());
+        let created_json = created.json();
+        let user_id = created_json["user"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created_json["user"]["username"], "summer");
+        assert_eq!(created_json["user"]["role"], "operator");
+        let created_text = created.body_text();
+        for needle in [
+            password,
+            raw_sha.as_str(),
+            domain_sha.as_str(),
+            "patrol-admin-create-user-v1",
+            "password_sha256",
+            admin_pat.as_str(),
+            key.as_str(),
+        ] {
+            assert!(
+                !created_text.contains(needle),
+                "create response leaked {needle}"
+            );
+        }
+        // Same request_id + same password replays stored result; no second user/audit.
+        let replay = admin_post(addr, "/api/admin/users", &admin_pat, &key, &create_body);
+        assert_eq!(replay.status, 200, "{}", replay.body_text());
+        assert_eq!(replay.body_text(), created_text);
+        // Divergent password/username/role are 409 request_mismatch without effect.
+        for changed in [
+            format!(
+                r#"{{"request_id":"summer-create","username":"summer","role":"operator","password":"winter-holiday-2026"}}"#
+            ),
+            format!(
+                r#"{{"request_id":"summer-create","username":"summer2","role":"operator","password":"{password}"}}"#
+            ),
+            format!(
+                r#"{{"request_id":"summer-create","username":"summer","role":"viewer","password":"{password}"}}"#
+            ),
+        ] {
+            let mismatch = admin_post(addr, "/api/admin/users", &admin_pat, &key, &changed);
+            assert_eq!(mismatch.status, 409, "{changed}: {}", mismatch.body_text());
+            assert_eq!(mismatch.json()["error"]["code"], "request_mismatch");
+            assert!(!mismatch.body_text().contains(password));
+            assert!(!mismatch.body_text().contains(&raw_sha));
+            assert!(!mismatch.body_text().contains(&domain_sha));
+        }
+        // Disable the user; the persisted request row continues to exist and must not contain
+        // the password or any fast derivative before or after disabling.
+        let disabled = admin_post(
+            addr,
+            &format!("/api/admin/user/{user_id}/disable"),
+            &admin_pat,
+            &key,
+            r#"{"request_id":"summer-disable"}"#,
+        );
+        assert_eq!(disabled.status, 200, "{}", disabled.body_text());
+        // Replay after disable with the correct current password still replays stored metadata
+        // (no new create/audit); wrong password remains 409.
+        let replay_disabled = admin_post(addr, "/api/admin/users", &admin_pat, &key, &create_body);
+        assert_eq!(
+            replay_disabled.status,
+            200,
+            "{}",
+            replay_disabled.body_text()
+        );
+        assert_eq!(replay_disabled.body_text(), created_text);
+        let wrong_after_disable = admin_post(
+            addr,
+            "/api/admin/users",
+            &admin_pat,
+            &key,
+            r#"{"request_id":"summer-create","username":"summer","role":"operator","password":"not-the-password-999"}"#,
+        );
+        assert_eq!(wrong_after_disable.status, 409);
+
+        // Read the live DB via an external read connection (as the reviewer did): requests and
+        // audit_log contain no password, raw SHA-256, domain-prefixed SHA-256 or any fast tag.
+        {
+            let external = rusqlite::Connection::open(state.join("patrol.db")).unwrap();
+            external
+                .busy_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let mut statement = external
+                .prepare("SELECT request_id, action, payload, result FROM requests")
+                .unwrap();
+            let rows: Vec<(String, String, String, String)> = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            let all_requests = format!("{rows:?}");
+            let create_row = rows
+                .iter()
+                .find(|(request_id, action, _, _)| {
+                    request_id == "summer-create" && action == "admin.user.create"
+                })
+                .expect("create request row persists after disable");
+            assert!(!create_row.2.contains("password"));
+            assert!(!create_row.2.contains(password));
+            assert!(!create_row.2.contains(&raw_sha));
+            assert!(!create_row.2.contains(&domain_sha));
+            assert!(!create_row.2.contains("patrol-admin-create-user-v1"));
+            let mut audit_stmt = external
+                .prepare("SELECT actor_id, action, target_id, result, reason FROM audit_log")
+                .unwrap();
+            let audits: Vec<(String, String, Option<String>, String, Option<String>)> = audit_stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            let all_audits = format!("{audits:?}");
+            for haystack in [&all_requests, &all_audits] {
+                for needle in [
+                    password,
+                    raw_sha.as_str(),
+                    domain_sha.as_str(),
+                    "patrol-admin-create-user-v1",
+                    "password_sha256",
+                    admin_pat.as_str(),
+                    key.as_str(),
+                ] {
+                    assert!(!haystack.contains(needle), "DB text leaked {needle}");
+                }
+            }
+            let phc: String = external
+                .query_row(
+                    "SELECT password_hash FROM users WHERE id = ?1",
+                    rusqlite::params![user_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(phc.starts_with("$argon2id$"), "{phc}");
+            assert_ne!(phc, raw_sha);
+            assert_ne!(phc, domain_sha);
+        }
+
+        // Documented password-change behavior: change the stored Argon2id PHC externally (as an
+        // admin password reset would); replay with old password is 409 request_mismatch, while
+        // current new password replays stored metadata with no new effect/audit.
+        let new_password = "changed-pass-2027";
+        let new_phc = patrol_auth::hash_password(new_password).unwrap();
+        {
+            let external = rusqlite::Connection::open(state.join("patrol.db")).unwrap();
+            external
+                .busy_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let changed = external
+                .execute(
+                    "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                    rusqlite::params![new_phc, user_id],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+        let old_replay = admin_post(addr, "/api/admin/users", &admin_pat, &key, &create_body);
+        assert_eq!(old_replay.status, 409, "{}", old_replay.body_text());
+        let new_body = format!(
+            r#"{{"request_id":"summer-create","username":"summer","role":"operator","password":"{new_password}"}}"#
+        );
+        let new_replay = admin_post(addr, "/api/admin/users", &admin_pat, &key, &new_body);
+        assert_eq!(new_replay.status, 200, "{}", new_replay.body_text());
+        assert_eq!(new_replay.body_text(), created_text);
+        server.shutdown().await;
+
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        let users = view.users().unwrap();
+        let summer = users.iter().find(|u| u.id == user_id).expect("summer user");
+        assert!(summer.disabled_at.is_some());
+        assert!(summer.password_hash().starts_with("$argon2id$"));
+        let request_rows = view.requests_by_actor("u-admin").unwrap();
+        let create_rows: Vec<_> = request_rows
+            .iter()
+            .filter(|r| r.action == "admin.user.create")
+            .collect();
+        assert_eq!(create_rows.len(), 1);
+        assert_eq!(create_rows[0].request_id, "summer-create");
+        let audit_ok = view
+            .audit_entries()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.action == "admin.user.create" && entry.result == "ok")
+            .count();
+        assert_eq!(audit_ok, 1);
+        let rendered_requests = format!("{request_rows:?}");
+        let rendered_audits = format!("{:?}", view.audit_entries().unwrap());
+        for haystack in [&rendered_requests, &rendered_audits] {
+            for needle in [
+                password,
+                new_password,
+                raw_sha.as_str(),
+                domain_sha.as_str(),
+                "patrol-admin-create-user-v1",
+                "password_sha256",
+                admin_pat.as_str(),
+                key.as_str(),
+            ] {
+                assert!(!haystack.contains(needle), "store view leaked {needle}");
+            }
+        }
+        drop(view);
+        drop(store);
+        // Raw database files/sidecars must not contain the secrets or fast derivatives either.
+        for name in ["patrol.db", "patrol.db-wal", "patrol.db-shm"] {
+            let path = state.join(name);
+            if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                for needle in [
+                    password,
+                    new_password,
+                    raw_sha.as_str(),
+                    domain_sha.as_str(),
+                    "patrol-admin-create-user-v1",
+                    "password_sha256",
+                    admin_pat.as_str(),
+                    key.as_str(),
+                ] {
+                    assert!(
+                        !text.contains(needle),
+                        "database file {} leaked {needle}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    });
+}

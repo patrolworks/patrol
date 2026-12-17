@@ -823,6 +823,35 @@ fn sse_closes_on_logout_revoke_role_disable_and_expiry_without_affecting_others(
         }
         drop(view);
         drop(store);
+        // No SSE/admin flow persisted raw cookies, admin PAT/key or PAT secrets in DB/audit.
+        let secrets = vec![
+            admin_pat.clone(),
+            key.clone(),
+            operator_pat.clone(),
+            cookie_op1.split_once('=').unwrap().1.to_string(),
+            cookie_op2.split_once('=').unwrap().1.to_string(),
+            cookie_viewer.split_once('=').unwrap().1.to_string(),
+        ];
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        let requests_text = format!("{:?}", view.requests_by_actor("u-admin").unwrap());
+        let audits_text = format!("{:?}", view.audit_entries().unwrap());
+        for haystack in [&requests_text, &audits_text] {
+            for secret in &secrets {
+                assert!(!haystack.contains(secret), "SSE DB text leaked secret");
+            }
+        }
+        drop(view);
+        drop(store);
+        for name in ["patrol.db", "patrol.db-wal", "patrol.db-shm"] {
+            let path = state.join(name);
+            if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                for secret in &secrets {
+                    assert!(!text.contains(secret), "SSE DB file leaked secret");
+                }
+            }
+        }
     });
 }
 
