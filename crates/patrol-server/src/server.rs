@@ -3,16 +3,16 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
@@ -23,7 +23,9 @@ use patrol_store::{Store, StoreConfig, StoreError, DEFAULT_MAX_READERS};
 
 use crate::api::{handle_sync, ApiResponse, WireRequest};
 use crate::engine_core::{EngineCore, EngineError};
+use crate::events::EventHub;
 use crate::hooks::{EngineHooks, NoopHooks};
+use crate::sse;
 use crate::witness::WitnessError;
 
 /// Maximum request body accepted on any route (64 KiB).
@@ -203,6 +205,9 @@ pub(crate) struct AppState {
     pub admission_timeout: Duration,
     pub engine: Arc<EngineCore>,
     pub worker: Arc<WorkerControl>,
+    pub events: Arc<EventHub>,
+    pub sse_semaphore: Arc<Semaphore>,
+    pub sse_users: Arc<sse::SseUserLimits>,
 }
 
 #[derive(Default)]
@@ -217,7 +222,7 @@ pub(crate) struct WorkerControl {
 }
 
 impl WorkerControl {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(WorkerState::default()),
             condvar: Condvar::new(),
@@ -362,6 +367,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
     let admin_key =
         AdminKey::generate_in_state_dir(store.state_dir()).map_err(|_| ServerError::AdminKey)?;
     let auth = AuthService::new(admin_key).map_err(|_| ServerError::Auth)?;
+    let events = Arc::new(EventHub::new());
     let engine = Arc::new(
         EngineCore::new_with_instance(
             Arc::clone(&store),
@@ -369,7 +375,8 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
             Arc::clone(&config.hooks),
             config.engine_lease_ms,
         )
-        .map_err(ServerError::Engine)?,
+        .map_err(ServerError::Engine)?
+        .with_events(Arc::clone(&events)),
     );
     // Boot recovery runs under patrol.lock after admin/auth initialization and before worker or
     // HTTP acceptance; it cleans `.tmp-*` before classifying finals.
@@ -394,6 +401,9 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         admission_timeout: config.admission_timeout,
         engine,
         worker: Arc::clone(&worker_control),
+        events,
+        sse_semaphore: Arc::new(Semaphore::new(sse::MAX_CONCURRENT_SSE_CONNECTIONS)),
+        sse_users: Arc::new(sse::SseUserLimits::new()),
     });
     let connection_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -497,9 +507,21 @@ async fn serve_connection(
 ) {
     let io = TokioIo::new(stream);
     let service_state = state.clone();
+    let service_shutdown = shutdown.clone();
+    let sse_active = Arc::new(AtomicBool::new(false));
+    let service_sse_active = Arc::clone(&sse_active);
+    let (sse_ended_tx, mut sse_ended_rx) = watch::channel(false);
+    let service_sse_ended = sse_ended_tx.clone();
     let service = service_fn(move |request: Request<Incoming>| {
         let state = service_state.clone();
-        async move { Ok::<_, std::convert::Infallible>(handle_http(state, request).await) }
+        let shutdown = service_shutdown.clone();
+        let sse_active = Arc::clone(&service_sse_active);
+        let sse_ended = service_sse_ended.clone();
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                handle_http(state, request, shutdown, sse_active, sse_ended).await,
+            )
+        }
     });
     let mut builder = http1::Builder::new();
     builder
@@ -510,7 +532,16 @@ async fn serve_connection(
         .max_buf_size(32 * 1024);
     let conn = builder.serve_connection(io, service);
     tokio::pin!(conn);
-    let connection_deadline = tokio::time::sleep(state.connection_timeout);
+    let connection_timeout = state.connection_timeout;
+    let deadline_sse_active = Arc::clone(&sse_active);
+    let connection_deadline = async move {
+        tokio::time::sleep(connection_timeout).await;
+        if deadline_sse_active.load(Ordering::SeqCst) {
+            // SSE streams are long-lived; shutdown/revocation/body drop close them, not the
+            // ordinary HTTP connection deadline.
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::pin!(connection_deadline);
     loop {
         if *shutdown.borrow() {
@@ -530,6 +561,23 @@ async fn serve_connection(
                     return;
                 }
             }
+            _ = async {
+                loop {
+                    if *sse_ended_rx.borrow() {
+                        break;
+                    }
+                    if sse_ended_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                // The SSE stream ended (queue full/Lagged/logout/revocation/expiry/shutdown).
+                // Give hyper a short bounded window to flush/close; if the client stopped
+                // reading and the socket write is blocked, drop the connection/body here so the
+                // connection slot and held SSE slot are released promptly.
+                let _ = tokio::time::timeout(sse::SSE_FLUSH_TIMEOUT, conn.as_mut()).await;
+                return;
+            }
             _ = &mut connection_deadline => {
                 // Slow/stalled client (including a peer that stops reading the response): drop.
                 return;
@@ -542,7 +590,10 @@ async fn serve_connection(
 pub(crate) async fn handle_http(
     state: Arc<AppState>,
     request: Request<Incoming>,
-) -> Response<Full<Bytes>> {
+    shutdown: watch::Receiver<bool>,
+    sse_active: Arc<AtomicBool>,
+    sse_ended: watch::Sender<bool>,
+) -> Response<sse::HttpResponseBody> {
     // Reject oversized header blocks/quantities before touching routing/auth.
     let header_count = request.headers().len();
     let header_bytes: usize = request
@@ -587,6 +638,9 @@ pub(crate) async fn handle_http(
         headers: parts.headers,
         body: body_bytes.to_vec(),
     };
+    if wire.method == "GET" && wire.path == "/api/events" {
+        return sse::handle_sse(state, wire, shutdown, sse_active, sse_ended).await;
+    }
     // Admission semaphore before spawn_blocking for every route that can touch the store/auth
     // service (all except stateless health). Permits equal the server's `max_readers`; the store
     // adds one extra reader for the background engine worker, so normal operations never exhaust
@@ -629,26 +683,8 @@ pub(crate) async fn handle_http(
     }
 }
 
-pub(crate) fn to_hyper_response(response: ApiResponse) -> Response<Full<Bytes>> {
-    let mut builder = Response::builder()
-        .status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .header("content-type", "application/json")
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff");
-    for (name, value) in &response.headers {
-        builder = builder.header(name.as_str(), value.as_str());
-    }
-    builder
-        .body(Full::new(Bytes::from(response.body)))
-        .unwrap_or_else(|_| {
-            Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .header("content-type", "application/json")
-                .body(Full::new(Bytes::from_static(
-                    b"{\"error\":{\"code\":\"internal\",\"message\":\"internal error\"}}",
-                )))
-                .expect("static response")
-        })
+pub(crate) fn to_hyper_response(response: ApiResponse) -> Response<sse::HttpResponseBody> {
+    sse::json_response(response)
 }
 
 pub(crate) fn api_error_response(

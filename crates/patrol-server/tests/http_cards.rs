@@ -788,6 +788,7 @@ fn extreme_exponent_and_tie_decimal_card_payloads() {
         for (index, payload) in [
             r#"{"a":811212085039910.2}"#,
             r#"{"a":2.9802322387695312e-08}"#,
+            r#"{"a":7.120236347223045e-307}"#,
             r#"{"a":811212085039910.2,"b":2.9802322387695312e-08,"c":1.10,"d":1.50}"#,
         ]
         .iter()
@@ -804,7 +805,7 @@ fn extreme_exponent_and_tie_decimal_card_payloads() {
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let cards = view.cards_by_repo("repo").unwrap();
-        assert_eq!(cards.len(), 3);
+        assert_eq!(cards.len(), 4);
         let tie_card = cards
             .iter()
             .find(|card| card.key == "TIEOK0")

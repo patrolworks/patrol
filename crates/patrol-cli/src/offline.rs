@@ -31,14 +31,14 @@ const RESERVED_STATE_NAMES: [&str; 9] = [
 ];
 
 #[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
+pub(crate) const O_NOFOLLOW: i32 = 0x0100;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
 ))]
-const O_NOFOLLOW: i32 = 0o400000;
+pub(crate) const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0x8000;
+pub(crate) const O_NOFOLLOW: i32 = 0x8000;
 #[cfg(all(
     target_os = "linux",
     not(any(
@@ -374,7 +374,7 @@ fn flush_out(out: &mut dyn Write) -> Result<(), CliError> {
         .map_err(|_| CliError::Failed("cannot write output".to_string()))
 }
 
-fn prompt_passwords(
+pub(crate) fn prompt_passwords(
     ctx: &mut CliContext<'_>,
     first_label: &str,
     second_label: &str,

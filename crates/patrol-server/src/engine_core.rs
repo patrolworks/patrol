@@ -23,6 +23,7 @@ use patrol_store::{
     StoreError, WriteTxn,
 };
 
+use crate::events::{CardEvent, EventHub};
 use crate::hooks::{EngineCheckpoint, EngineHooks, HookAction};
 use crate::witness::{EffectWitness, PublishOutcome, WitnessError, WitnessRecord, WitnessState};
 
@@ -93,14 +94,19 @@ struct ClaimWork {
 }
 
 enum SettlementResult {
-    Settled { result: String },
-    Uncertain { reason: String },
+    Settled {
+        result: String,
+        card: Option<CardEvent>,
+    },
+    Uncertain {
+        reason: String,
+    },
     Stale,
 }
 
 enum RecoveryAction {
     Requeued,
-    Settled,
+    Settled(Option<CardEvent>),
     Uncertain,
     Closed,
     Skipped,
@@ -347,6 +353,7 @@ fn settle_done_txn(
             )?;
             Ok(SettlementResult::Settled {
                 result: record.result.clone(),
+                card: None,
             })
         }
         patrol_store::CardState::Running => {
@@ -402,7 +409,7 @@ fn settle_done_txn(
                 "awaiting-approval",
                 None,
             )?;
-            let _updated_card = txn.update_card(
+            let updated_card = txn.update_card(
                 &card_audit,
                 CardUpdate {
                     id: card.id.clone(),
@@ -459,6 +466,7 @@ fn settle_done_txn(
             )?;
             Ok(SettlementResult::Settled {
                 result: record.result.clone(),
+                card: Some(CardEvent::new(updated_card.id, updated_card.version)),
             })
         }
         _ => mark_uncertain_txn(
@@ -522,6 +530,7 @@ fn settle_failed_txn(
             )?;
             Ok(SettlementResult::Settled {
                 result: record.result.clone(),
+                card: None,
             })
         }
         patrol_store::CardState::Running => {
@@ -545,7 +554,7 @@ fn settle_failed_txn(
                 }
             };
             let card_audit = new_audit("engine.settle", "card", Some(&card.id), "blocked", None)?;
-            let _updated_card = txn.update_card(
+            let updated_card = txn.update_card(
                 &card_audit,
                 CardUpdate {
                     id: card.id.clone(),
@@ -580,6 +589,7 @@ fn settle_failed_txn(
             )?;
             Ok(SettlementResult::Settled {
                 result: record.result.clone(),
+                card: Some(CardEvent::new(updated_card.id, updated_card.version)),
             })
         }
         _ => mark_uncertain_txn(
@@ -647,6 +657,7 @@ pub struct EngineCore {
     lease_ms: i64,
     effect_gate: Arc<Mutex<()>>,
     claim_seq: AtomicU64,
+    events: Option<Arc<EventHub>>,
 }
 
 impl EngineCore {
@@ -666,6 +677,19 @@ impl EngineCore {
             lease_ms: lease_ms.max(1),
             effect_gate: Arc::new(Mutex::new(())),
             claim_seq: AtomicU64::new(0),
+            events: None,
+        }
+    }
+
+    /// Attach the server card-change broadcast hub (optional; direct engine tests stay silent).
+    pub fn with_events(mut self, events: Arc<EventHub>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    fn publish_event(&self, event: CardEvent) {
+        if let Some(events) = &self.events {
+            events.publish(event);
         }
     }
 
@@ -790,7 +814,7 @@ impl EngineCore {
             let action = self.process_recovery_entry(&entry, now)?;
             match action {
                 RecoveryAction::Requeued => report.requeued += 1,
-                RecoveryAction::Settled => report.settled += 1,
+                RecoveryAction::Settled(_) => report.settled += 1,
                 RecoveryAction::Uncertain => report.uncertain += 1,
                 RecoveryAction::Closed => report.closed += 1,
                 RecoveryAction::Skipped => {}
@@ -910,7 +934,9 @@ impl EngineCore {
                                 &claim_id,
                                 &record,
                             )? {
-                                SettlementResult::Settled { .. } => Ok(RecoveryAction::Settled),
+                                SettlementResult::Settled { card, .. } => {
+                                    Ok(RecoveryAction::Settled(card))
+                                }
                                 SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
                                 SettlementResult::Stale => Ok(RecoveryAction::Skipped),
                             }
@@ -938,7 +964,9 @@ impl EngineCore {
                                 &claim_id,
                                 &record,
                             )? {
-                                SettlementResult::Settled { .. } => Ok(RecoveryAction::Settled),
+                                SettlementResult::Settled { card, .. } => {
+                                    Ok(RecoveryAction::Settled(card))
+                                }
                                 SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
                                 SettlementResult::Stale => Ok(RecoveryAction::Skipped),
                             }
@@ -996,6 +1024,9 @@ impl EngineCore {
                 }
             })
             .map_err(EngineError::Store)?;
+        if let RecoveryAction::Settled(Some(event)) = &action {
+            self.publish_event(event.clone());
+        }
         Ok(action)
     }
 
@@ -1320,23 +1351,32 @@ impl EngineCore {
                 let outcome =
                     patrol_engine::outcome_from_result(&record.dispatch_key, &record.result);
                 Ok(match settled {
-                    SettlementResult::Settled { result, .. } => ProcessOutcome::Completed {
-                        dispatch_key,
-                        execution_id,
-                        state: outcome
-                            .map(|value| value.as_str().to_string())
-                            .unwrap_or_else(|| "uncertain".to_string()),
-                        result,
-                    },
-                    SettlementResult::Uncertain { reason } => ProcessOutcome::Uncertain {
-                        dispatch_key,
-                        reason,
-                    },
-                    SettlementResult::Stale => ProcessOutcome::Stopped,
+                    SettlementResult::Settled { result, card } => (
+                        ProcessOutcome::Completed {
+                            dispatch_key,
+                            execution_id,
+                            state: outcome
+                                .map(|value| value.as_str().to_string())
+                                .unwrap_or_else(|| "uncertain".to_string()),
+                            result,
+                        },
+                        card,
+                    ),
+                    SettlementResult::Uncertain { reason } => (
+                        ProcessOutcome::Uncertain {
+                            dispatch_key,
+                            reason,
+                        },
+                        None,
+                    ),
+                    SettlementResult::Stale => (ProcessOutcome::Stopped, None),
                 })
             })
             .map_err(EngineError::Store)?;
-        Ok(result)
+        if let Some(event) = result.1 {
+            self.publish_event(event);
+        }
+        Ok(result.0)
     }
 
     fn mark_live_uncertain(

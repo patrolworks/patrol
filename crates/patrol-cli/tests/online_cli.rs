@@ -1411,7 +1411,7 @@ fn online_cli_payload_rejects_unrepresentable_and_preserves_supported() {
                 "--title",
                 "Tie CLI",
                 "--payload",
-                r#"{"a":811212085039910.2,"b":2.9802322387695312e-08}"#,
+                r#"{"a":811212085039910.2,"b":2.9802322387695312e-08,"c":7.120236347223045e-307}"#,
             ],
             &[],
         );

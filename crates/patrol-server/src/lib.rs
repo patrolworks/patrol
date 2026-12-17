@@ -9,15 +9,22 @@
 pub mod admin;
 mod api;
 mod engine_core;
+pub mod events;
 pub mod hooks;
 mod server;
+mod sse;
 mod wire;
 pub mod witness;
 
 pub use engine_core::{EngineCore, EngineError, ProcessOutcome, RecoveryReport, ENGINE_LEASE_MS};
+pub use events::CardEvent;
 pub use hooks::{EngineCheckpoint, EngineHooks, HookAction, NoopHooks};
 pub use server::{
     start, BindAddr, RunningServer, ServerConfig, ServerError, DEFAULT_ADMISSION_TIMEOUT,
     DEFAULT_BODY_TIMEOUT, DEFAULT_CONNECTION_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, MAX_BOARD_LIMIT,
     MAX_BODY_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_HEADERS, MAX_HEADER_BYTES,
+};
+pub use sse::{
+    MAX_CONCURRENT_SSE_CONNECTIONS, MAX_CONCURRENT_SSE_PER_USER, SSE_CHANNEL_CAPACITY,
+    SSE_FLUSH_TIMEOUT, SSE_HEARTBEAT_INTERVAL, SSE_REVALIDATION_INTERVAL,
 };
