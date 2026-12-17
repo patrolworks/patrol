@@ -2379,3 +2379,31 @@ fn sigterm_tty_bootstrap_login_admin_roles_doctor_writer_and_recovery() {
     let status = daemon2.terminate_graceful();
     assert!(status.success());
 }
+
+#[test]
+fn server_build_spec_derives_target_dir_profile_and_rejects_custom_profile() {
+    let debug = server_build_spec_for(Path::new("alt-target/debug/patrol")).unwrap();
+    assert_eq!(debug.target_dir, std::path::PathBuf::from("alt-target"));
+    assert_eq!(debug.profile_arg, None);
+    assert_eq!(
+        debug.expected_bin,
+        std::path::PathBuf::from("alt-target/debug/patrol-server")
+    );
+    let release = server_build_spec_for(Path::new("alt-target/release/patrol")).unwrap();
+    assert_eq!(release.target_dir, std::path::PathBuf::from("alt-target"));
+    assert_eq!(release.profile_arg, Some("--release"));
+    assert_eq!(
+        release.expected_bin,
+        std::path::PathBuf::from("alt-target/release/patrol-server")
+    );
+    let custom = server_build_spec_for(Path::new("alt-target/custom-prof/patrol"))
+        .expect_err("custom profile must fail clearly");
+    assert!(
+        custom.contains("unsupported cargo profile directory")
+            && custom.contains("custom-prof")
+            && custom.contains("debug or release"),
+        "{custom}"
+    );
+    let cargo = cargo_executable_for_test().expect("cargo executable must resolve");
+    assert!(!cargo.as_os_str().is_empty());
+}

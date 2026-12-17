@@ -184,12 +184,75 @@ pub fn patrol_bin() -> &'static str {
     env!("CARGO_BIN_EXE_patrol")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerBuildSpec {
+    pub target_dir: PathBuf,
+    pub profile_arg: Option<&'static str>,
+    pub expected_bin: PathBuf,
+}
+
+/// Derive the cargo target dir, profile flag and expected server binary path from the path of
+/// the compiled `patrol` binary (`<target-dir>/<debug|release>/patrol`). Custom profiles are
+/// rejected explicitly rather than silently building/using a different profile binary.
+pub fn server_build_spec_for(cli_bin: &Path) -> Result<ServerBuildSpec, String> {
+    let profile_dir = cli_bin
+        .parent()
+        .ok_or_else(|| format!("CARGO_BIN_EXE_patrol has no parent: {}", cli_bin.display()))?;
+    let profile_name = profile_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("cannot read profile dir for {}", cli_bin.display()))?;
+    let profile_arg = match profile_name {
+        "debug" => None,
+        "release" => Some("--release"),
+        other => {
+            return Err(format!(
+                "unsupported cargo profile directory {other:?} for E2E server helper (expected debug or release); build tests with dev/debug or --release"
+            ));
+        }
+    };
+    let target_dir = profile_dir.parent().ok_or_else(|| {
+        format!(
+            "cannot derive workspace target dir from CLI binary path {}",
+            cli_bin.display()
+        )
+    })?;
+    let expected_bin = profile_dir.join("patrol-server");
+    Ok(ServerBuildSpec {
+        target_dir: target_dir.to_path_buf(),
+        profile_arg,
+        expected_bin,
+    })
+}
+
+/// Resolve cargo from the runtime `CARGO` env (set by cargo for tests), then compile-time
+/// `CARGO`; never fall back to an arbitrary `cargo` discovered on PATH.
+pub fn cargo_executable_for_test() -> Result<PathBuf, String> {
+    if let Some(value) = std::env::var_os("CARGO") {
+        if !value.is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    if let Some(value) = option_env!("CARGO") {
+        if !value.is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    Err("cannot resolve cargo executable for E2E server build: CARGO is unset".to_string())
+}
+
 static SERVER_BIN: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
-/// Build the real `patrol-server` binary once per test process from the workspace root.
+/// Build the real `patrol-server` binary once per test process from the workspace root, using
+/// the exact target dir/profile derived from `CARGO_BIN_EXE_patrol` and the cargo executable
+/// running this test suite.
 pub fn server_bin() -> PathBuf {
     SERVER_BIN
         .get_or_init(|| {
+            let cli_raw = Path::new(env!("CARGO_BIN_EXE_patrol"));
+            let cli_resolved = fs::canonicalize(cli_raw).unwrap_or_else(|_| cli_raw.to_path_buf());
+            let spec = server_build_spec_for(&cli_resolved)?;
+            let cargo = cargo_executable_for_test()?;
             let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
                 .join("..")
@@ -199,7 +262,8 @@ pub fn server_bin() -> PathBuf {
             let manifest_text = manifest
                 .to_str()
                 .ok_or_else(|| "workspace manifest path is not UTF-8".to_string())?;
-            let output = Command::new("cargo")
+            let mut command = Command::new(&cargo);
+            command
                 .args([
                     "build",
                     "--locked",
@@ -210,29 +274,38 @@ pub fn server_bin() -> PathBuf {
                     "--bin",
                     "patrol-server",
                 ])
-                .output()
-                .map_err(|e| format!("failed to run cargo build for patrol-server: {e}"))?;
+                .arg("--target-dir")
+                .arg(&spec.target_dir);
+            if let Some(profile_arg) = spec.profile_arg {
+                command.arg(profile_arg);
+            }
+            let output = command.output().map_err(|e| {
+                format!(
+                    "failed to run cargo build for patrol-server (cargo={}, target_dir={}, profile={:?}): {e}",
+                    cargo.display(),
+                    spec.target_dir.display(),
+                    spec.profile_arg
+                )
+            })?;
             if !output.status.success() {
                 return Err(format!(
-                    "cargo build patrol-server failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+                    "cargo build patrol-server failed (status {:?}, target_dir={}, profile={:?})\nstdout:\n{}\nstderr:\n{}",
                     output.status.code(),
+                    spec.target_dir.display(),
+                    spec.profile_arg,
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }
-            let cli = Path::new(env!("CARGO_BIN_EXE_patrol"));
-            let sibling = cli
-                .parent()
-                .ok_or_else(|| "CARGO_BIN_EXE_patrol has no parent".to_string())?
-                .join("patrol-server");
-            if sibling.is_file() {
-                Ok(sibling)
-            } else {
-                Err(format!(
-                    "patrol-server binary not found next to patrol at {}",
-                    sibling.display()
-                ))
+            if !spec.expected_bin.is_file() {
+                return Err(format!(
+                    "expected patrol-server binary was not produced at {} (target_dir={}, profile={:?})",
+                    spec.expected_bin.display(),
+                    spec.target_dir.display(),
+                    spec.profile_arg
+                ));
             }
+            Ok(spec.expected_bin)
         })
         .clone()
         .unwrap_or_else(|error| panic!("{error}"))
