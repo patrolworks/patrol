@@ -1,25 +1,32 @@
 //! Typed write transactions: structural ActorContext + AuditRecord, CAS, requests, outbox,
 //! artifacts, selections/approvals, credentials and audit-only denial commits.
 
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
 
 use crate::error::map_sqlite;
 use crate::model::{
     is_sha256_hex, ActorContext, Approval, ArtifactMeta, AuditRecord, Card, CardUpdate, Execution,
-    ExecutionUpdate, NewApproval, NewArtifact, NewCard, NewExecution, NewOutbox, NewProblem,
-    NewQuota, NewQuotaClosure, NewQuotaHold, NewReceipt, NewScore, NewSelection, NewSession,
-    NewToken, NewUser, OutboxEntry, OutboxResolution, OutboxStatus, Problem, Quota, QuotaClosure,
-    QuotaHold, Receipt, RequestInput, RequestOutcome, RequestRecord, Score, Selection, Session,
-    Token, User,
+    ExecutionUpdate, NewApproval, NewArtifact, NewCard, NewExecution, NewFirstAdmin, NewOutbox,
+    NewProblem, NewQuota, NewQuotaClosure, NewQuotaHold, NewReceipt, NewScore, NewSelection,
+    NewSession, NewToken, NewUser, OutboxEntry, OutboxResolution, OutboxStatus, Problem, Quota,
+    QuotaClosure, QuotaHold, Receipt, RequestInput, RequestOutcome, RequestRecord, Score,
+    Selection, Session, Token, User, UserRole,
 };
 use crate::read::{
-    approval_from_row, card_from_row, execution_from_row, outbox_from_row, quota_hold_from_row,
-    request_from_row, selection_from_row, session_from_row, token_from_row, user_from_row,
-    APPROVAL_COLUMNS, CARD_COLUMNS, EXECUTION_COLUMNS, OUTBOX_COLUMNS, QUOTA_HOLD_COLUMNS,
-    REQUEST_COLUMNS, SELECTION_COLUMNS, SESSION_COLUMNS, TOKEN_COLUMNS, USER_COLUMNS,
+    approval_from_row, card_from_row, execution_from_row, fetch_active_admin_count,
+    fetch_active_admin_count_excluding, fetch_session_active_by_hash, fetch_session_active_by_id,
+    fetch_session_by_hash, fetch_session_by_id, fetch_sessions_for_user,
+    fetch_token_active_by_hash, fetch_token_active_by_id, fetch_token_by_hash, fetch_token_by_id,
+    fetch_tokens_for_user, fetch_user_by_id, fetch_user_by_username, fetch_users_by_disabled,
+    outbox_from_row, quota_hold_from_row, request_from_row, selection_from_row, session_from_row,
+    token_from_row, user_from_row, validate_hash_lookup, APPROVAL_COLUMNS, CARD_COLUMNS,
+    EXECUTION_COLUMNS, OUTBOX_COLUMNS, QUOTA_HOLD_COLUMNS, REQUEST_COLUMNS, SELECTION_COLUMNS,
+    SESSION_COLUMNS, TOKEN_COLUMNS, USER_COLUMNS,
 };
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, TOUCH_INTERVAL_MS};
 
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
@@ -276,19 +283,150 @@ impl WriteTxn<'_> {
         if self.failed {
             return Err(StoreError::TransactionFailed);
         }
-        match operation(self) {
-            Ok(value) => {
+        let outcome = catch_unwind(AssertUnwindSafe(|| operation(self)));
+        match outcome {
+            Ok(Ok(value)) => {
                 if self.failed {
                     Err(StoreError::TransactionFailed)
                 } else {
                     Ok(value)
                 }
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 self.failed = true;
                 Err(error)
             }
+            Err(payload) => {
+                self.failed = true;
+                resume_unwind(payload);
+            }
         }
+    }
+
+    fn run_effect(
+        &mut self,
+        effect: impl FnOnce(&mut WriteTxn<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(StoreError::TransactionFailed);
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| effect(self)));
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.failed = true;
+                Err(error)
+            }
+            Err(payload) => {
+                self.failed = true;
+                resume_unwind(payload);
+            }
+        }
+    }
+
+    fn ensure_readable(&self) -> Result<(), StoreError> {
+        if self.failed {
+            Err(StoreError::TransactionFailed)
+        } else {
+            Ok(())
+        }
+    }
+
+    // ---------------- typed reads inside the write transaction ----------------
+
+    pub fn user_by_id(&self, id: &str) -> Result<Option<User>, StoreError> {
+        self.ensure_readable()?;
+        fetch_user_by_id(self.conn, id)
+    }
+
+    pub fn user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
+        self.ensure_readable()?;
+        fetch_user_by_username(self.conn, username)
+    }
+
+    pub fn users_by_disabled(&self, disabled: bool) -> Result<Vec<User>, StoreError> {
+        self.ensure_readable()?;
+        fetch_users_by_disabled(self.conn, disabled)
+    }
+
+    pub fn active_admin_count(&self) -> Result<i64, StoreError> {
+        self.ensure_readable()?;
+        fetch_active_admin_count(self.conn)
+    }
+
+    pub fn active_admin_count_excluding(&self, user_id: &str) -> Result<i64, StoreError> {
+        self.ensure_readable()?;
+        fetch_active_admin_count_excluding(self.conn, user_id)
+    }
+
+    pub fn session_by_id(&self, id: &str) -> Result<Option<Session>, StoreError> {
+        self.ensure_readable()?;
+        fetch_session_by_id(self.conn, id)
+    }
+
+    pub fn session_by_hash(&self, session_hash: &str) -> Result<Option<Session>, StoreError> {
+        self.ensure_readable()?;
+        validate_hash_lookup(session_hash)?;
+        fetch_session_by_hash(self.conn, session_hash)
+    }
+
+    pub fn session_active_by_id(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Option<Session>, StoreError> {
+        self.ensure_readable()?;
+        fetch_session_active_by_id(self.conn, session_id, now)
+    }
+
+    pub fn session_active_by_hash(
+        &self,
+        session_hash: &str,
+        now: i64,
+    ) -> Result<Option<Session>, StoreError> {
+        self.ensure_readable()?;
+        validate_hash_lookup(session_hash)?;
+        fetch_session_active_by_hash(self.conn, session_hash, now)
+    }
+
+    pub fn sessions_for_user(&self, user_id: &str) -> Result<Vec<Session>, StoreError> {
+        self.ensure_readable()?;
+        fetch_sessions_for_user(self.conn, user_id)
+    }
+
+    pub fn token_by_id(&self, id: &str) -> Result<Option<Token>, StoreError> {
+        self.ensure_readable()?;
+        fetch_token_by_id(self.conn, id)
+    }
+
+    pub fn token_by_hash(&self, token_hash: &str) -> Result<Option<Token>, StoreError> {
+        self.ensure_readable()?;
+        validate_hash_lookup(token_hash)?;
+        fetch_token_by_hash(self.conn, token_hash)
+    }
+
+    pub fn token_active_by_id(
+        &self,
+        token_id: &str,
+        now: i64,
+    ) -> Result<Option<Token>, StoreError> {
+        self.ensure_readable()?;
+        fetch_token_active_by_id(self.conn, token_id, now)
+    }
+
+    pub fn token_active_by_hash(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<Token>, StoreError> {
+        self.ensure_readable()?;
+        validate_hash_lookup(token_hash)?;
+        fetch_token_active_by_hash(self.conn, token_hash, now)
+    }
+
+    pub fn tokens_for_user(&self, user_id: &str) -> Result<Vec<Token>, StoreError> {
+        self.ensure_readable()?;
+        fetch_tokens_for_user(self.conn, user_id)
     }
 
     // ---------------- cards ----------------
@@ -302,6 +440,8 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         card: NewCard,
     ) -> Result<Card, StoreError> {
+        validate_non_empty("card.id", &card.id)?;
+        validate_non_empty("card.repo", &card.repo)?;
         validate_card_key(&card.key)?;
         validate_attempt_and_retry(card.attempt, None)?;
         if card.version < 0 {
@@ -568,7 +708,7 @@ impl WriteTxn<'_> {
                 ],
             )
             .map_err(sql_error)?;
-        effect(self)?;
+        self.run_effect(effect)?;
         if self.failed {
             return Err(StoreError::TransactionFailed);
         }
@@ -1048,6 +1188,141 @@ impl WriteTxn<'_> {
     }
     // ---------------- users / sessions / tokens ----------------
 
+    pub fn create_first_admin(
+        &mut self,
+        audit: &AuditRecord,
+        admin: NewFirstAdmin,
+    ) -> Result<User, StoreError> {
+        self.run_op(|txn| txn.create_first_admin_inner(audit, admin))
+    }
+
+    fn create_first_admin_inner(
+        &mut self,
+        audit: &AuditRecord,
+        admin: NewFirstAdmin,
+    ) -> Result<User, StoreError> {
+        validate_non_empty("admin.id", &admin.id)?;
+        validate_non_empty("admin.username", &admin.username)?;
+        validate_non_empty("admin.password_hash", &admin.password_hash)?;
+        let existing_users: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM users", [], |row| row.get(0))
+            .map_err(map_sqlite)?;
+        if existing_users != 0 {
+            return Err(StoreError::Conflict(
+                "first admin already exists".to_string(),
+            ));
+        }
+        self.conn
+            .execute(
+                "INSERT INTO users (id, username, password_hash, role, disabled_at, created_at) VALUES (?1,?2,?3,'admin',NULL,?4)",
+                params![
+                    admin.id,
+                    admin.username,
+                    admin.password_hash,
+                    self.now
+                ],
+            )
+            .map_err(sql_error)?;
+        insert_audit(self.conn, self.actor, self.now, audit)?;
+        Ok(User {
+            id: admin.id,
+            username: admin.username,
+            password_hash: admin.password_hash,
+            role: UserRole::Admin,
+            disabled_at: None,
+            created_at: self.now,
+        })
+    }
+
+    pub fn set_user_password(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+        new_password_hash: &str,
+    ) -> Result<User, StoreError> {
+        self.run_op(|txn| txn.set_user_password_inner(audit, user_id, new_password_hash))
+    }
+
+    fn set_user_password_inner(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+        new_password_hash: &str,
+    ) -> Result<User, StoreError> {
+        validate_non_empty("user.id", user_id)?;
+        validate_non_empty("user.password_hash", new_password_hash)?;
+        let existing = fetch_user(self.conn, user_id)?
+            .ok_or_else(|| StoreError::NotFound("user".to_string()))?;
+        self.conn
+            .execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                params![new_password_hash, user_id],
+            )
+            .map_err(sql_error)?;
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![self.now, user_id],
+            )
+            .map_err(sql_error)?;
+        self.conn
+            .execute(
+                "UPDATE tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![self.now, user_id],
+            )
+            .map_err(sql_error)?;
+        insert_audit(self.conn, self.actor, self.now, audit)?;
+        Ok(User {
+            password_hash: new_password_hash.to_string(),
+            ..existing
+        })
+    }
+
+    pub fn rehash_password_hash(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+        expected_old_phc: &str,
+        new_phc: &str,
+    ) -> Result<User, StoreError> {
+        self.run_op(|txn| txn.rehash_password_hash_inner(audit, user_id, expected_old_phc, new_phc))
+    }
+
+    fn rehash_password_hash_inner(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+        expected_old_phc: &str,
+        new_phc: &str,
+    ) -> Result<User, StoreError> {
+        validate_non_empty("user.id", user_id)?;
+        validate_non_empty("user.password_hash", new_phc)?;
+        let existing = fetch_user(self.conn, user_id)?
+            .ok_or_else(|| StoreError::NotFound("user".to_string()))?;
+        if existing.disabled_at.is_some() {
+            return Err(StoreError::Denied("user is disabled".to_string()));
+        }
+        if existing.password_hash != expected_old_phc {
+            return Err(StoreError::Conflict("password hash mismatch".to_string()));
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2 AND password_hash = ?3 AND disabled_at IS NULL",
+                params![new_phc, user_id, expected_old_phc],
+            )
+            .map_err(sql_error)?;
+        if changed != 1 {
+            return Err(StoreError::Conflict("password hash changed".to_string()));
+        }
+        insert_audit(self.conn, self.actor, self.now, audit)?;
+        Ok(User {
+            password_hash: new_phc.to_string(),
+            ..existing
+        })
+    }
+
     pub fn create_user(&mut self, audit: &AuditRecord, user: NewUser) -> Result<User, StoreError> {
         self.run_op(|txn| txn.create_user_inner(audit, user))
     }
@@ -1101,6 +1376,15 @@ impl WriteTxn<'_> {
     ) -> Result<User, StoreError> {
         let existing = fetch_user(self.conn, user_id)?
             .ok_or_else(|| StoreError::NotFound("user".to_string()))?;
+        if disabled_at.is_some()
+            && existing.role == UserRole::Admin
+            && existing.disabled_at.is_none()
+            && fetch_active_admin_count_excluding(self.conn, user_id)? == 0
+        {
+            return Err(StoreError::Denied(
+                "cannot disable the last active admin".to_string(),
+            ));
+        }
         self.conn
             .execute(
                 "UPDATE users SET disabled_at = ?1 WHERE id = ?2",
@@ -1132,6 +1416,58 @@ impl WriteTxn<'_> {
         self.run_op(|txn| {
             let disabled_at = Some(txn.now);
             txn.set_user_disabled_inner(audit, user_id, disabled_at)
+        })
+    }
+
+    pub fn set_user_role(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+        new_role: UserRole,
+    ) -> Result<User, StoreError> {
+        self.run_op(|txn| txn.set_user_role_inner(audit, user_id, new_role))
+    }
+
+    fn set_user_role_inner(
+        &mut self,
+        audit: &AuditRecord,
+        user_id: &str,
+        new_role: UserRole,
+    ) -> Result<User, StoreError> {
+        validate_non_empty("user.id", user_id)?;
+        let existing = fetch_user(self.conn, user_id)?
+            .ok_or_else(|| StoreError::NotFound("user".to_string()))?;
+        if existing.role == UserRole::Admin
+            && existing.disabled_at.is_none()
+            && new_role != UserRole::Admin
+            && fetch_active_admin_count_excluding(self.conn, user_id)? == 0
+        {
+            return Err(StoreError::Denied(
+                "cannot remove the last active admin".to_string(),
+            ));
+        }
+        self.conn
+            .execute(
+                "UPDATE users SET role = ?1 WHERE id = ?2",
+                params![new_role.as_str(), user_id],
+            )
+            .map_err(sql_error)?;
+        self.conn
+            .execute(
+                "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![self.now, user_id],
+            )
+            .map_err(sql_error)?;
+        self.conn
+            .execute(
+                "UPDATE tokens SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+                params![self.now, user_id],
+            )
+            .map_err(sql_error)?;
+        insert_audit(self.conn, self.actor, self.now, audit)?;
+        Ok(User {
+            role: new_role,
+            ..existing
         })
     }
 
@@ -1353,6 +1689,72 @@ impl WriteTxn<'_> {
             .map_err(sql_error)
     }
 
+    /// Update `last_seen_at` at most once per `TOUCH_INTERVAL_MS`, only forward in time
+    /// (`now` must be greater than the previous timestamp); intentionally NOT audited.
+    pub fn touch_session(&mut self, session_id: &str) -> Result<Session, StoreError> {
+        self.run_op(|txn| txn.touch_session_inner(session_id))
+    }
+
+    fn touch_session_inner(&mut self, session_id: &str) -> Result<Session, StoreError> {
+        validate_non_empty("session.id", session_id)?;
+        let existing = fetch_session(self.conn, session_id)?
+            .ok_or_else(|| StoreError::NotFound("session".to_string()))?;
+        let base = existing.last_seen_at.unwrap_or(existing.created_at);
+        if self.now > base
+            && self
+                .now
+                .checked_sub(base)
+                .is_some_and(|elapsed| elapsed >= TOUCH_INTERVAL_MS)
+        {
+            let changed = self
+                .conn
+                .execute(
+                    "UPDATE sessions SET last_seen_at = ?1 WHERE id = ?2 AND (last_seen_at IS NULL OR last_seen_at < ?1)",
+                    params![self.now, session_id],
+                )
+                .map_err(sql_error)?;
+            if changed == 1 {
+                let mut touched = existing;
+                touched.last_seen_at = Some(self.now);
+                return Ok(touched);
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Update `last_used_at` at most once per `TOUCH_INTERVAL_MS`, only forward in time
+    /// (`now` must be greater than the previous timestamp); intentionally NOT audited.
+    pub fn touch_token(&mut self, token_id: &str) -> Result<Token, StoreError> {
+        self.run_op(|txn| txn.touch_token_inner(token_id))
+    }
+
+    fn touch_token_inner(&mut self, token_id: &str) -> Result<Token, StoreError> {
+        validate_non_empty("token.id", token_id)?;
+        let existing = fetch_token(self.conn, token_id)?
+            .ok_or_else(|| StoreError::NotFound("token".to_string()))?;
+        let base = existing.last_used_at.unwrap_or(existing.created_at);
+        if self.now > base
+            && self
+                .now
+                .checked_sub(base)
+                .is_some_and(|elapsed| elapsed >= TOUCH_INTERVAL_MS)
+        {
+            let changed = self
+                .conn
+                .execute(
+                    "UPDATE tokens SET last_used_at = ?1 WHERE id = ?2 AND (last_used_at IS NULL OR last_used_at < ?1)",
+                    params![self.now, token_id],
+                )
+                .map_err(sql_error)?;
+            if changed == 1 {
+                let mut touched = existing;
+                touched.last_used_at = Some(self.now);
+                return Ok(touched);
+            }
+        }
+        Ok(existing)
+    }
+
     // ---------------- executions / receipts / scores / problems / quotas ----------------
 
     pub fn create_execution(
@@ -1428,10 +1830,13 @@ impl WriteTxn<'_> {
         update: ExecutionUpdate,
     ) -> Result<Execution, StoreError> {
         validate_non_empty("execution.id", &update.id)?;
+        if update.expected_state.is_terminal() && !update.state.is_terminal() {
+            return Err(validation("execution cannot leave a terminal state"));
+        }
         let changed = self
             .conn
             .execute(
-                "UPDATE executions SET state = ?1, result_status = ?2, candidate_sha = ?3, updated_at = ?4 WHERE id = ?5 AND state = ?6",
+                "UPDATE executions SET state = ?1, result_status = ?2, candidate_sha = COALESCE(?3, candidate_sha), updated_at = ?4 WHERE id = ?5 AND state = ?6",
                 params![
                     update.state.as_str(),
                     update.result_status,
@@ -1572,6 +1977,15 @@ impl WriteTxn<'_> {
         validate_non_empty("problem.kind", &problem.kind)?;
         validate_non_empty("problem.signature", &problem.signature)?;
         validate_non_empty("problem.summary", &problem.summary)?;
+        if let Some(execution_id) = &problem.execution_id {
+            let execution = fetch_execution(self.conn, execution_id)?
+                .ok_or_else(|| StoreError::NotFound("execution".to_string()))?;
+            if problem.card_id.as_deref() != Some(execution.card_id.as_str()) {
+                return Err(StoreError::Conflict(
+                    "problem execution_id does not belong to card".to_string(),
+                ));
+            }
+        }
         insert_audit(self.conn, self.actor, self.now, audit)?;
         self.conn
             .execute(
@@ -1858,5 +2272,69 @@ impl Store {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::model::{ActorKind, Origin};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn dummy_connection() -> Connection {
+        Connection::open_in_memory().expect("in-memory sqlite")
+    }
+
+    #[test]
+    fn run_op_marks_failed_before_resuming_panic() {
+        let mut conn = dummy_connection();
+        let actor = ActorContext::new("unit-actor", ActorKind::Human, Origin::Cli);
+        let mut txn = WriteTxn {
+            conn: &mut conn,
+            actor: &actor,
+            now: 0,
+            failed: false,
+        };
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _ = txn.run_op::<()>(|_| panic!("operation panic"));
+        }));
+        assert!(caught.is_err());
+        assert!(txn.is_failed());
+        let after: Result<(), StoreError> =
+            txn.run_op(|_| panic!("must not execute after failure"));
+        assert!(matches!(after, Err(StoreError::TransactionFailed)));
+    }
+
+    #[test]
+    fn run_effect_marks_failed_before_resuming_panic() {
+        let mut conn = dummy_connection();
+        let actor = ActorContext::new("unit-actor", ActorKind::Human, Origin::Cli);
+        let mut txn = WriteTxn {
+            conn: &mut conn,
+            actor: &actor,
+            now: 0,
+            failed: false,
+        };
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _ = txn.run_effect(|_| panic!("effect panic"));
+        }));
+        assert!(caught.is_err());
+        assert!(txn.is_failed());
+        let after = txn.run_effect(|_| Ok(()));
+        assert!(matches!(after, Err(StoreError::TransactionFailed)));
+    }
+
+    #[test]
+    fn sql_error_maps_not_null_constraint_to_validation() {
+        let conn = dummy_connection();
+        conn.execute_batch("CREATE TABLE t (v TEXT NOT NULL) STRICT;")
+            .expect("create table");
+        let error = conn
+            .execute(
+                "INSERT INTO t (v) VALUES (?1)",
+                params![Option::<String>::None],
+            )
+            .expect_err("NOT NULL must fail");
+        assert!(matches!(sql_error(error), StoreError::Validation(_)));
     }
 }

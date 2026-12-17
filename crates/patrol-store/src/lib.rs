@@ -38,6 +38,8 @@ pub const MAX_AUDIT_REASON_BYTES: i64 = 500;
 pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 2000;
 /// Default small reader cap for one `Store`.
 pub const DEFAULT_MAX_READERS: usize = 4;
+/// Minimum interval between session/token touch writes (milliseconds).
+pub const TOUCH_INTERVAL_MS: i64 = 60_000;
 
 /// Store runtime configuration. The state directory is the only filesystem path accepted; the
 /// database, lock file, WAL sidecars and backups live at fixed names inside it.

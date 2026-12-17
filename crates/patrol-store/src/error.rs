@@ -40,6 +40,7 @@ pub enum StoreError {
     WriterTransactionOpen,
     WriterClosed,
     TransactionFailed,
+    Denied(String),
     Conflict(String),
     NotFound(String),
     Validation(String),
@@ -157,6 +158,7 @@ impl fmt::Display for StoreError {
             StoreError::TransactionFailed => {
                 write!(f, "write transaction has failed and cannot commit")
             }
+            StoreError::Denied(message) => write!(f, "denied: {message}"),
             StoreError::Conflict(message) => write!(f, "conflict: {message}"),
             StoreError::NotFound(message) => write!(f, "not found: {message}"),
             StoreError::Validation(message) => write!(f, "validation failed: {message}"),

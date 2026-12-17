@@ -1015,68 +1015,44 @@ impl Reader<'_> {
     // ---------------- users / sessions / tokens ----------------
 
     pub fn user_by_id(&self, id: &str) -> Result<Option<User>, StoreError> {
-        self.with_read(|conn| {
-            query_optional(
-                conn,
-                &format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1"),
-                params![id],
-                user_from_row,
-            )
-        })
+        self.with_read(|conn| fetch_user_by_id(conn, id))
     }
 
     pub fn user_by_username(&self, username: &str) -> Result<Option<User>, StoreError> {
-        self.with_read(|conn| {
-            query_optional(
-                conn,
-                &format!("SELECT {USER_COLUMNS} FROM users WHERE username = ?1 COLLATE NOCASE"),
-                params![username],
-                user_from_row,
-            )
-        })
+        self.with_read(|conn| fetch_user_by_username(conn, username))
     }
 
     pub fn users(&self) -> Result<Vec<User>, StoreError> {
-        self.with_read(|conn| {
-            query_all(
-                conn,
-                &format!("SELECT {USER_COLUMNS} FROM users ORDER BY username COLLATE NOCASE, id"),
-                [],
-                user_from_row,
-            )
-        })
+        self.with_read(fetch_users)
     }
 
-    fn validate_hash_lookup(hash: &str) -> Result<(), StoreError> {
-        if !is_sha256_hex(hash) {
-            return Err(StoreError::Validation(
-                "hash must be lowercase SHA-256 hex".to_string(),
-            ));
-        }
-        Ok(())
+    pub fn users_by_disabled(&self, disabled: bool) -> Result<Vec<User>, StoreError> {
+        self.with_read(|conn| fetch_users_by_disabled(conn, disabled))
+    }
+
+    pub fn active_admin_count(&self) -> Result<i64, StoreError> {
+        self.with_read(fetch_active_admin_count)
+    }
+
+    pub fn active_admin_count_excluding(&self, user_id: &str) -> Result<i64, StoreError> {
+        self.with_read(|conn| fetch_active_admin_count_excluding(conn, user_id))
     }
 
     pub fn session_by_id(&self, id: &str) -> Result<Option<Session>, StoreError> {
-        self.with_read(|conn| {
-            query_optional(
-                conn,
-                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
-                params![id],
-                session_from_row,
-            )
-        })
+        self.with_read(|conn| fetch_session_by_id(conn, id))
     }
 
     pub fn session_by_hash(&self, session_hash: &str) -> Result<Option<Session>, StoreError> {
-        Self::validate_hash_lookup(session_hash)?;
-        self.with_read(|conn| {
-            query_optional(
-                conn,
-                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE session_hash = ?1"),
-                params![session_hash],
-                session_from_row,
-            )
-        })
+        validate_hash_lookup(session_hash)?;
+        self.with_read(|conn| fetch_session_by_hash(conn, session_hash))
+    }
+
+    pub fn session_active_by_id(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Option<Session>, StoreError> {
+        self.with_read(|conn| fetch_session_active_by_id(conn, session_id, now))
     }
 
     pub fn session_active_by_hash(
@@ -1084,51 +1060,29 @@ impl Reader<'_> {
         session_hash: &str,
         now: i64,
     ) -> Result<Option<Session>, StoreError> {
-        Self::validate_hash_lookup(session_hash)?;
-        self.with_read(|conn| {
-            query_optional(
-                conn,
-                "SELECT s.id, s.user_id, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.session_hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2 AND u.disabled_at IS NULL",
-                params![session_hash, now],
-                session_from_row,
-            )
-        })
+        validate_hash_lookup(session_hash)?;
+        self.with_read(|conn| fetch_session_active_by_hash(conn, session_hash, now))
     }
 
     pub fn sessions_for_user(&self, user_id: &str) -> Result<Vec<Session>, StoreError> {
-        self.with_read(|conn| {
-            query_all(
-                conn,
-                &format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE user_id = ?1 ORDER BY created_at, id"
-                ),
-                params![user_id],
-                session_from_row,
-            )
-        })
+        self.with_read(|conn| fetch_sessions_for_user(conn, user_id))
     }
 
     pub fn token_by_id(&self, id: &str) -> Result<Option<Token>, StoreError> {
-        self.with_read(|conn| {
-            query_optional(
-                conn,
-                &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?1"),
-                params![id],
-                token_from_row,
-            )
-        })
+        self.with_read(|conn| fetch_token_by_id(conn, id))
     }
 
     pub fn token_by_hash(&self, token_hash: &str) -> Result<Option<Token>, StoreError> {
-        Self::validate_hash_lookup(token_hash)?;
-        self.with_read(|conn| {
-            query_optional(
-                conn,
-                &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE token_hash = ?1"),
-                params![token_hash],
-                token_from_row,
-            )
-        })
+        validate_hash_lookup(token_hash)?;
+        self.with_read(|conn| fetch_token_by_hash(conn, token_hash))
+    }
+
+    pub fn token_active_by_id(
+        &self,
+        token_id: &str,
+        now: i64,
+    ) -> Result<Option<Token>, StoreError> {
+        self.with_read(|conn| fetch_token_active_by_id(conn, token_id, now))
     }
 
     pub fn token_active_by_hash(
@@ -1136,28 +1090,12 @@ impl Reader<'_> {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<Token>, StoreError> {
-        Self::validate_hash_lookup(token_hash)?;
-        self.with_read(|conn| {
-            query_optional(
-                conn,
-                "SELECT t.id, t.user_id, t.label, t.created_at, t.expires_at, t.revoked_at, t.last_used_at FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?2) AND u.disabled_at IS NULL",
-                params![token_hash, now],
-                token_from_row,
-            )
-        })
+        validate_hash_lookup(token_hash)?;
+        self.with_read(|conn| fetch_token_active_by_hash(conn, token_hash, now))
     }
 
     pub fn tokens_for_user(&self, user_id: &str) -> Result<Vec<Token>, StoreError> {
-        self.with_read(|conn| {
-            query_all(
-                conn,
-                &format!(
-                    "SELECT {TOKEN_COLUMNS} FROM tokens WHERE user_id = ?1 ORDER BY created_at, id"
-                ),
-                params![user_id],
-                token_from_row,
-            )
-        })
+        self.with_read(|conn| fetch_tokens_for_user(conn, user_id))
     }
 
     // ---------------- audit ----------------
@@ -1213,4 +1151,203 @@ impl Reader<'_> {
             )
         })
     }
+}
+
+pub(crate) fn validate_hash_lookup(hash: &str) -> Result<(), StoreError> {
+    if !is_sha256_hex(hash) {
+        return Err(StoreError::Validation(
+            "hash must be lowercase SHA-256 hex".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn fetch_user_by_id(conn: &Connection, id: &str) -> Result<Option<User>, StoreError> {
+    query_optional(
+        conn,
+        &format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1"),
+        params![id],
+        user_from_row,
+    )
+}
+
+pub(crate) fn fetch_user_by_username(
+    conn: &Connection,
+    username: &str,
+) -> Result<Option<User>, StoreError> {
+    query_optional(
+        conn,
+        &format!("SELECT {USER_COLUMNS} FROM users WHERE username = ?1 COLLATE NOCASE"),
+        params![username],
+        user_from_row,
+    )
+}
+
+pub(crate) fn fetch_users(conn: &Connection) -> Result<Vec<User>, StoreError> {
+    query_all(
+        conn,
+        &format!("SELECT {USER_COLUMNS} FROM users ORDER BY username COLLATE NOCASE, id"),
+        [],
+        user_from_row,
+    )
+}
+
+pub(crate) fn fetch_users_by_disabled(
+    conn: &Connection,
+    disabled: bool,
+) -> Result<Vec<User>, StoreError> {
+    let sql = if disabled {
+        format!(
+            "SELECT {USER_COLUMNS} FROM users WHERE disabled_at IS NOT NULL ORDER BY username COLLATE NOCASE, id"
+        )
+    } else {
+        format!(
+            "SELECT {USER_COLUMNS} FROM users WHERE disabled_at IS NULL ORDER BY username COLLATE NOCASE, id"
+        )
+    };
+    query_all(conn, &sql, [], user_from_row)
+}
+
+pub(crate) fn fetch_active_admin_count(conn: &Connection) -> Result<i64, StoreError> {
+    conn.query_row(
+        "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(map_sqlite)
+}
+
+pub(crate) fn fetch_active_admin_count_excluding(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<i64, StoreError> {
+    conn.query_row(
+        "SELECT count(*) FROM users WHERE role = 'admin' AND disabled_at IS NULL AND id <> ?1",
+        params![user_id],
+        |row| row.get(0),
+    )
+    .map_err(map_sqlite)
+}
+
+pub(crate) fn fetch_session_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<Session>, StoreError> {
+    query_optional(
+        conn,
+        &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+        params![id],
+        session_from_row,
+    )
+}
+
+pub(crate) fn fetch_session_by_hash(
+    conn: &Connection,
+    session_hash: &str,
+) -> Result<Option<Session>, StoreError> {
+    query_optional(
+        conn,
+        &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE session_hash = ?1"),
+        params![session_hash],
+        session_from_row,
+    )
+}
+
+pub(crate) fn fetch_session_active_by_id(
+    conn: &Connection,
+    session_id: &str,
+    now: i64,
+) -> Result<Option<Session>, StoreError> {
+    query_optional(
+        conn,
+        "SELECT s.id, s.user_id, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2 AND u.disabled_at IS NULL",
+        params![session_id, now],
+        session_from_row,
+    )
+}
+
+pub(crate) fn fetch_session_active_by_hash(
+    conn: &Connection,
+    session_hash: &str,
+    now: i64,
+) -> Result<Option<Session>, StoreError> {
+    query_optional(
+        conn,
+        "SELECT s.id, s.user_id, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.session_hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2 AND u.disabled_at IS NULL",
+        params![session_hash, now],
+        session_from_row,
+    )
+}
+
+pub(crate) fn fetch_sessions_for_user(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Vec<Session>, StoreError> {
+    query_all(
+        conn,
+        &format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE user_id = ?1 ORDER BY created_at, id"
+        ),
+        params![user_id],
+        session_from_row,
+    )
+}
+
+pub(crate) fn fetch_token_by_id(conn: &Connection, id: &str) -> Result<Option<Token>, StoreError> {
+    query_optional(
+        conn,
+        &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?1"),
+        params![id],
+        token_from_row,
+    )
+}
+
+pub(crate) fn fetch_token_by_hash(
+    conn: &Connection,
+    token_hash: &str,
+) -> Result<Option<Token>, StoreError> {
+    query_optional(
+        conn,
+        &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE token_hash = ?1"),
+        params![token_hash],
+        token_from_row,
+    )
+}
+
+pub(crate) fn fetch_token_active_by_id(
+    conn: &Connection,
+    token_id: &str,
+    now: i64,
+) -> Result<Option<Token>, StoreError> {
+    query_optional(
+        conn,
+        "SELECT t.id, t.user_id, t.label, t.created_at, t.expires_at, t.revoked_at, t.last_used_at FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.id = ?1 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?2) AND u.disabled_at IS NULL",
+        params![token_id, now],
+        token_from_row,
+    )
+}
+
+pub(crate) fn fetch_token_active_by_hash(
+    conn: &Connection,
+    token_hash: &str,
+    now: i64,
+) -> Result<Option<Token>, StoreError> {
+    query_optional(
+        conn,
+        "SELECT t.id, t.user_id, t.label, t.created_at, t.expires_at, t.revoked_at, t.last_used_at FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?2) AND u.disabled_at IS NULL",
+        params![token_hash, now],
+        token_from_row,
+    )
+}
+
+pub(crate) fn fetch_tokens_for_user(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Vec<Token>, StoreError> {
+    query_all(
+        conn,
+        &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE user_id = ?1 ORDER BY created_at, id"),
+        params![user_id],
+        token_from_row,
+    )
 }

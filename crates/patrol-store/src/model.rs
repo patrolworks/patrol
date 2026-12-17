@@ -681,6 +681,23 @@ impl fmt::Debug for NewUser {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewFirstAdmin {
+    pub id: String,
+    pub username: String,
+    pub password_hash: String,
+}
+
+impl fmt::Debug for NewFirstAdmin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewFirstAdmin")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("password_hash", &"<redacted>")
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub id: String,

@@ -95,6 +95,14 @@ across separate method calls. Session/token creation requires strictly future ex
 when a deadline is supplied; updating `last_seen_at`/`last_used_at` belongs to the R1.5 auth
 handlers. `reconcile_outbox` only writes an audit row when it actually changes expired claims.
 
+Auth helper commits: `create_first_admin` succeeds only while there are zero users;
+`set_user_password`, `set_user_role` and `disable_user` revoke active sessions/tokens in the same
+transaction and refuse removing/disabling the last active admin with `StoreError::Denied`;
+`rehash_password_hash` is conditional on the exact previous PHC and user activity and updates only
+the hash (it does not revoke sessions/tokens). `touch_session`/`touch_token` update timestamps at
+most once per `TOUCH_INTERVAL_MS`, only forward in time, and are intentionally not audited.
+`WriteTxn` exposes typed auth reads for same-transaction revalidation without raw SQL/Connection.
+
 ### Store restore hardening debt
 
 `patrol-store` restores only autonomous backups produced by the backup API (adjacent SQLite sidecars are rejected), checks migration history/integrity/FKs and revokes sessions/tokens before publishing. Comparing `sqlite_master` audit triggers against the frozen migration content during restore remains documented hardening debt for a future migration/reinforcement card.
