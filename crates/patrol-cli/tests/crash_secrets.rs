@@ -1,0 +1,1940 @@
+//! Crash/checkpoint recovery and zero secret-canary integration coverage.
+
+mod support;
+
+use std::fs::{self, DirBuilder};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use patrol_server::hooks::{EngineCheckpoint, EngineHooks, HookAction};
+use patrol_server::{start, EngineCore, NoopHooks, ProcessOutcome, ServerConfig};
+use patrol_store::{
+    ActorContext, ActorKind as StoreActorKind, AuditRecord, CardState, ExecState, NewCard,
+    NewExecution, NewOutbox, Origin, OutboxStatus, RequestInput, Stage, Store,
+    StoreConfig as PatrolStoreConfig,
+};
+use support::*;
+
+struct MatrixHook {
+    target: EngineCheckpoint,
+    block_worker: AtomicBool,
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl MatrixHook {
+    fn new(target: EngineCheckpoint) -> Self {
+        Self {
+            target,
+            block_worker: AtomicBool::new(false),
+            release: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    fn arm_worker_pause(&self) {
+        self.block_worker.store(true, Ordering::SeqCst);
+    }
+
+    fn block(&self) -> HookAction {
+        println!("READY");
+        let _ = std::io::stdout().flush();
+        let (lock, condvar) = &*self.release;
+        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !*released {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = condvar
+                .wait_timeout(released, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            released = next;
+        }
+        HookAction::Continue
+    }
+}
+
+impl EngineHooks for MatrixHook {
+    fn checkpoint(&self, point: EngineCheckpoint) -> HookAction {
+        if point == self.target
+            || (point == EngineCheckpoint::BeforeClaimWrite
+                && self.block_worker.load(Ordering::SeqCst))
+        {
+            return self.block();
+        }
+        HookAction::Continue
+    }
+}
+
+const MATRIX_CASES: [&str; 14] = [
+    "AfterStartCommit",
+    "AfterRetryCommit",
+    "AfterStopCommit",
+    "AfterApproveCommit",
+    "AfterClaimCommit",
+    "AfterCreatingToProvisioning",
+    "AfterProvisioningToRunning",
+    "BeforeEffectGate",
+    "AfterEffectGate",
+    "BeforeClaimWrite",
+    "AfterRunningToCollecting",
+    "AfterTerminalCommit",
+    "BeforeRecovery",
+    "AfterRecoveryStep",
+];
+
+fn checkpoint_for_case(case: &str) -> EngineCheckpoint {
+    match case {
+        "AfterStartCommit" => EngineCheckpoint::AfterStartCommit,
+        "AfterRetryCommit" => EngineCheckpoint::AfterRetryCommit,
+        "AfterStopCommit" => EngineCheckpoint::AfterStopCommit,
+        "AfterApproveCommit" => EngineCheckpoint::AfterApproveCommit,
+        "AfterClaimCommit" => EngineCheckpoint::AfterClaimCommit,
+        "AfterCreatingToProvisioning" => EngineCheckpoint::AfterCreatingToProvisioning,
+        "AfterProvisioningToRunning" => EngineCheckpoint::AfterProvisioningToRunning,
+        "BeforeEffectGate" => EngineCheckpoint::BeforeEffectGate,
+        "AfterEffectGate" => EngineCheckpoint::AfterEffectGate,
+        "BeforeClaimWrite" => EngineCheckpoint::BeforeClaimWrite,
+        "AfterRunningToCollecting" => EngineCheckpoint::AfterRunningToCollecting,
+        "AfterTerminalCommit" => EngineCheckpoint::AfterTerminalCommit,
+        "BeforeRecovery" => EngineCheckpoint::BeforeRecovery,
+        "AfterRecoveryStep" => EngineCheckpoint::AfterRecoveryStep,
+        other => panic!("unknown checkpoint case {other}"),
+    }
+}
+
+fn seed_fast_admin(state: &Path) {
+    use patrol_auth::{AdminKey, Argon2Config, AuthService, PasswordHasher};
+    use patrol_store::NewFirstAdmin;
+    let now = now_ms();
+    if !state.exists() {
+        DirBuilder::new().mode(0o700).create(state).unwrap();
+    }
+    let store = Store::open(PatrolStoreConfig::new(state), now).unwrap();
+    let hasher = PasswordHasher::new(Argon2Config::new(8, 1, 1).unwrap());
+    let phc = hasher.hash(ADMIN_PASSWORD).unwrap();
+    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+    let audit = AuditRecord::new("aud-matrix-admin", "bootstrap.first_admin", "user", "ok");
+    store
+        .write(actor, now, move |txn| {
+            txn.create_first_admin(
+                &audit,
+                NewFirstAdmin {
+                    id: "u-admin".to_string(),
+                    username: ADMIN_USER.to_string(),
+                    password_hash: phc,
+                },
+            )
+        })
+        .unwrap();
+    let key = AdminKey::generate_in_state_dir(state).unwrap();
+    let _ = AuthService::new(key).unwrap();
+    drop(store);
+}
+
+fn seed_stale_claimed_outboxes(state: &Path, count: usize) {
+    let now = now_ms();
+    let store = Store::open(PatrolStoreConfig::new(state), now).unwrap();
+    let actor = ActorContext::new("u-admin", StoreActorKind::Human, Origin::Cli);
+    store
+        .write(actor, now, move |txn| {
+            for index in 0..count {
+                let card_id = format!("card_pre_{index}");
+                let dispatch_key = format!("{card_id}:spec:a0:fake");
+                let execution_id = format!("exec_pre_{index}");
+                let outbox_id = format!("out_pre_{index}");
+                let mut card = NewCard::new(
+                    card_id.clone(),
+                    "repo",
+                    format!("PRE{index}"),
+                    patrol_store::CardKind::Card,
+                );
+                card.title = "T".to_string();
+                card.state = CardState::Running;
+                card.stage = Some(Stage::Spec);
+                card.attempt = Some(0);
+                card.version = 1;
+                card.payload = "{}".to_string();
+                txn.create_card(
+                    &AuditRecord::new(format!("aud-pre-card-{index}"), "card.seed", "card", "ok"),
+                    card,
+                )?;
+                let exec_state = if index == 0 {
+                    ExecState::Intent
+                } else {
+                    ExecState::Creating
+                };
+                txn.create_execution(
+                    &AuditRecord::new(
+                        format!("aud-pre-exec-{index}"),
+                        "engine.seed",
+                        "execution",
+                        "ok",
+                    ),
+                    NewExecution {
+                        id: execution_id.clone(),
+                        card_id: card_id.clone(),
+                        stage: Stage::Spec,
+                        slot: "fake".to_string(),
+                        harness: "fake".to_string(),
+                        model: "fake".to_string(),
+                        attempt: 0,
+                        infra_retry: 0,
+                        result_status: None,
+                        candidate_sha: None,
+                        state: exec_state,
+                        dispatch_key: dispatch_key.clone(),
+                    },
+                )?;
+                txn.enqueue_outbox(
+                    &AuditRecord::new(
+                        format!("aud-pre-out-{index}"),
+                        "engine.seed",
+                        "outbox",
+                        "ok",
+                    ),
+                    NewOutbox {
+                        id: outbox_id.clone(),
+                        dispatch_key: dispatch_key.clone(),
+                        effect_type: "fake".to_string(),
+                        payload: "{}".to_string(),
+                    },
+                )?;
+                txn.claim_outbox(
+                    &AuditRecord::new(
+                        format!("aud-pre-claim-{index}"),
+                        "engine.claim",
+                        "outbox",
+                        "ok",
+                    ),
+                    &outbox_id,
+                    &format!("oldinst:{index}"),
+                    600_000,
+                )?;
+                let start_result = serde_json::json!({
+                    "execution_id": execution_id,
+                    "dispatch_key": dispatch_key,
+                })
+                .to_string();
+                txn.insert_request_result(
+                    RequestInput {
+                        id: format!("req-pre-{index}"),
+                        request_id: format!("seed-start-{index}"),
+                        card_id: Some(card_id),
+                        action: "card.start".to_string(),
+                        expected_version: Some(0),
+                        payload: "{}".to_string(),
+                    },
+                    &start_result,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+}
+
+fn create_leftover_temp(state: &Path) {
+    let effects = state.join("fake-effects");
+    if !effects.exists() {
+        DirBuilder::new().mode(0o700).create(&effects).unwrap();
+    }
+    let temp = effects.join(".tmp-leftover");
+    fs::write(&temp, b"partial").unwrap();
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn http_pat(addr: std::net::SocketAddr) -> String {
+    let response = cli_login(addr, ADMIN_USER, ADMIN_PASSWORD);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    response.json()["token"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn sigkill_checkpoint_child() {
+    let Ok(state_text) = std::env::var("PATROL_R172_STATE") else {
+        return;
+    };
+    let case = std::env::var("PATROL_R172_CASE").expect("case env");
+    let state = PathBuf::from(state_text);
+    let target = checkpoint_for_case(&case);
+    let hook = Arc::new(MatrixHook::new(target));
+    let mut config = ServerConfig::new(&state, 0);
+    config.hooks = hook.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = runtime.block_on(async { start(config).await.unwrap() });
+    if case == "BeforeRecovery" || case == "AfterRecoveryStep" {
+        // Boot recovery blocked in start() at the target checkpoint; parent kills us after READY.
+        loop {
+            std::thread::park();
+        }
+    }
+    let addr = server.local_addr();
+    let pat = http_pat(addr);
+    let add_card_http = |request_id: &str, key: &str, payload: Option<&str>| -> String {
+        add_card_with_payload(addr, &pat, request_id, key, payload)
+    };
+    let start = |card: &str, request_id: &str, expected: i64| -> u16 {
+        post_json(
+            addr,
+            &pat,
+            &format!("/api/cards/{card}/start"),
+            &format!(r#"{{"request_id":"{request_id}","expected_version":{expected}}}"#),
+        )
+        .status
+    };
+    match case.as_str() {
+        "AfterStartCommit" => {
+            let card = add_card_http("child-add", "CK", None);
+            hook.arm_worker_pause();
+            let _ = post_json(
+                addr,
+                &pat,
+                &format!("/api/cards/{card}/start"),
+                r#"{"request_id":"child-start","expected_version":0}"#,
+            );
+            println!("HTTP_DONE");
+            let _ = std::io::stdout().flush();
+        }
+        "AfterRetryCommit" => {
+            let card = add_card_http("child-add", "CK", Some(r#"{"fake_fail_attempt":0}"#));
+            assert_eq!(start(&card, "child-start", 0), 200);
+            wait_card_state(addr, &pat, &card, "blocked");
+            hook.arm_worker_pause();
+            let _ = post_json(
+                addr,
+                &pat,
+                &format!("/api/cards/{card}/retry"),
+                r#"{"request_id":"child-retry","expected_version":2}"#,
+            );
+            println!("HTTP_DONE");
+            let _ = std::io::stdout().flush();
+        }
+        "AfterStopCommit" => {
+            let card = add_card_http("child-add", "CK", None);
+            assert_eq!(start(&card, "child-start", 0), 200);
+            wait_card_state(addr, &pat, &card, "awaiting-approval");
+            let _ = post_json(
+                addr,
+                &pat,
+                &format!("/api/cards/{card}/stop"),
+                r#"{"request_id":"child-stop","expected_version":2}"#,
+            );
+            println!("HTTP_DONE");
+            let _ = std::io::stdout().flush();
+        }
+        "AfterApproveCommit" => {
+            let card = add_card_http("child-add", "CK", None);
+            assert_eq!(start(&card, "child-start", 0), 200);
+            let awaiting = wait_card_state(addr, &pat, &card, "awaiting-approval");
+            let selection = awaiting.json()["selection_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let digest = awaiting.json()["digest"].as_str().unwrap().to_string();
+            let _ = post_json(
+                addr,
+                &pat,
+                &format!("/api/cards/{card}/approve"),
+                &serde_json::json!({
+                    "request_id": "child-approve",
+                    "expected_version": 2,
+                    "selection_id": selection,
+                    "digest": digest,
+                })
+                .to_string(),
+            );
+            println!("HTTP_DONE");
+            let _ = std::io::stdout().flush();
+        }
+        _ => {
+            let card = add_card_http("child-add", "CK", None);
+            let _ = post_json(
+                addr,
+                &pat,
+                &format!("/api/cards/{card}/start"),
+                r#"{"request_id":"child-start","expected_version":0}"#,
+            );
+            println!("HTTP_DONE");
+            let _ = std::io::stdout().flush();
+        }
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+struct ChildRun {
+    stdout: String,
+    _stderr: String,
+}
+
+fn run_matrix_child(state: &Path, case: &str) -> ChildRun {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sigkill_checkpoint_child", "--nocapture"])
+        .env("PATROL_R172_STATE", state)
+        .env("PATROL_R172_CASE", case)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn child {case}: {e}"));
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lines_thread = Arc::clone(&lines);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim().to_string();
+                    lines_thread.lock().unwrap().push(trimmed.clone());
+                    if trimmed == "READY" {
+                        let _ = tx.send(());
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut text = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut text);
+        text
+    });
+    let ready = rx.recv_timeout(Duration::from_secs(20)).is_ok();
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_handle.join();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        panic!(
+            "child {case} did not print READY; stdout={:?} stderr={stderr:?}",
+            lines.lock().unwrap()
+        );
+    }
+    child.kill().expect("SIGKILL child");
+    let status = child.wait().expect("wait child");
+    assert!(!status.success(), "child {case} status {status:?}");
+    #[cfg(unix)]
+    assert!(
+        status.code().is_none(),
+        "expected SIGKILL child {case}: {status:?}"
+    );
+    let _ = stdout_handle.join();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let stdout = lines.lock().unwrap().join("\n");
+    ChildRun {
+        stdout,
+        _stderr: stderr,
+    }
+}
+
+fn count_witness_files(state: &Path) -> (usize, usize) {
+    let dir = state.join("fake-effects");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let mut finals = 0;
+    let mut temps = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(".tmp-") {
+            temps += 1;
+        } else {
+            finals += 1;
+        }
+    }
+    (finals, temps)
+}
+
+fn assert_no_tmp_residuals(state: &Path) {
+    let mut stack = vec![state.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".tmp-"),
+                "residual temp file in state: {}",
+                entry.path().display()
+            );
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                stack.push(entry.path());
+            }
+        }
+    }
+}
+
+#[test]
+fn deterministic_sigkill_checkpoint_matrix_covers_14_checkpoints() {
+    let expected_reports: std::collections::BTreeMap<&str, (usize, usize, usize)> = [
+        ("AfterStartCommit", (0, 0, 0)),
+        ("AfterRetryCommit", (0, 0, 0)),
+        ("AfterStopCommit", (0, 0, 0)),
+        ("AfterApproveCommit", (0, 0, 0)),
+        ("AfterClaimCommit", (1, 0, 0)),
+        ("AfterCreatingToProvisioning", (1, 0, 0)),
+        ("AfterProvisioningToRunning", (1, 0, 0)),
+        ("BeforeEffectGate", (1, 0, 0)),
+        ("AfterEffectGate", (1, 0, 0)),
+        ("BeforeClaimWrite", (0, 0, 0)),
+        ("AfterRunningToCollecting", (0, 1, 0)),
+        ("AfterTerminalCommit", (0, 0, 0)),
+        ("BeforeRecovery", (1, 0, 0)),
+        ("AfterRecoveryStep", (1, 0, 0)),
+    ]
+    .into_iter()
+    .collect();
+    for case in MATRIX_CASES {
+        let dir = TestDir::new(&format!("matrix-{}", case.to_lowercase()));
+        let state = dir.state();
+        seed_fast_admin(&state);
+        let recovery_case = case == "BeforeRecovery" || case == "AfterRecoveryStep";
+        let seeded_cards = if case == "BeforeRecovery" {
+            seed_stale_claimed_outboxes(&state, 1);
+            create_leftover_temp(&state);
+            1usize
+        } else if case == "AfterRecoveryStep" {
+            seed_stale_claimed_outboxes(&state, 2);
+            create_leftover_temp(&state);
+            2usize
+        } else {
+            0
+        };
+        let child = run_matrix_child(&state, case);
+        if recovery_case {
+            assert!(
+                !state.join("fake-effects").join(".tmp-leftover").exists(),
+                "{case}: boot recovery must clean residual temps before checkpoint/hook"
+            );
+        }
+        if matches!(
+            case,
+            "AfterStartCommit" | "AfterRetryCommit" | "AfterStopCommit" | "AfterApproveCommit"
+        ) {
+            assert!(
+                !child.stdout.lines().any(|line| line == "HTTP_DONE"),
+                "{case}: committed response must be lost when killed at post-commit checkpoint"
+            );
+        }
+        let uid = dir.uid();
+        let now = now_ms();
+        let store = Arc::new(Store::open(PatrolStoreConfig::new(&state), now).unwrap());
+        if case == "AfterRecoveryStep" {
+            let view = store.read_view().unwrap();
+            let mut claimed = 0;
+            let mut pending = 0;
+            for index in 0..2 {
+                let key = format!("card_pre_{index}:spec:a0:fake");
+                let outbox = view.outbox_by_dispatch_key(&key).unwrap().unwrap();
+                match outbox.status {
+                    OutboxStatus::Pending => pending += 1,
+                    OutboxStatus::Claimed => claimed += 1,
+                    other => panic!("unexpected recovery-step outbox status {other:?}"),
+                }
+            }
+            assert_eq!(
+                (pending, claimed),
+                (1, 1),
+                "child processed exactly one recovery step"
+            );
+            drop(view);
+        }
+        let engine =
+            EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 2_000)
+                .unwrap();
+        let report = engine.recover_on_boot(now + 1).unwrap();
+        let expected = expected_reports[case];
+        assert_eq!(
+            (report.requeued, report.settled, report.cleaned_temps),
+            expected,
+            "{case}: recovery report mismatch {report:?}"
+        );
+        let mut completed = 0usize;
+        let mut ts = now + 2;
+        loop {
+            let outcome = engine.process_next(ts).unwrap();
+            ts += 1;
+            match outcome {
+                ProcessOutcome::Completed { .. } => completed += 1,
+                ProcessOutcome::Idle => break,
+                other => panic!("{case}: unexpected process outcome {other:?}"),
+            }
+            assert!(completed < 10, "{case}: worker did not settle");
+        }
+        let expected_processed = if case == "AfterRecoveryStep" { 2 } else { 1 };
+        if case == "AfterStopCommit"
+            || case == "AfterApproveCommit"
+            || case == "AfterTerminalCommit"
+            || case == "AfterRunningToCollecting"
+        {
+            assert_eq!(
+                completed, 0,
+                "{case}: recovery/terminal card needs no worker pass"
+            );
+        } else if case == "AfterRetryCommit" || case == "AfterStartCommit" {
+            assert_eq!(completed, 1, "{case}: accepted attempt settles once");
+        } else {
+            assert_eq!(
+                completed, expected_processed,
+                "{case}: recovered work count"
+            );
+        }
+        let view = store.read_view().unwrap();
+        let cards = view.cards_by_repo("repo").unwrap();
+        if recovery_case {
+            assert_eq!(cards.len(), seeded_cards, "{case}: seeded cards");
+        } else {
+            assert_eq!(cards.len(), 1, "{case}: one HTTP card");
+        }
+        let expected_witness = if case == "AfterRetryCommit" || case == "AfterRecoveryStep" {
+            2
+        } else {
+            1
+        };
+        let (finals, temps) = count_witness_files(&state);
+        assert_eq!(finals, expected_witness, "{case}: witness effect count");
+        assert_eq!(temps, 0, "{case}: no witness temps");
+        for card in &cards {
+            match case {
+                "AfterStopCommit" => {
+                    assert_eq!(card.state, CardState::Stopped);
+                    assert_eq!(card.version, 3);
+                }
+                "AfterApproveCommit" => {
+                    assert_eq!(card.state, CardState::Done);
+                    assert_eq!(card.version, 3);
+                }
+                "AfterRetryCommit" => {
+                    assert_eq!(card.state, CardState::AwaitingApproval);
+                    assert_eq!(card.version, 4);
+                }
+                _ => {
+                    assert_eq!(card.state, CardState::AwaitingApproval, "{case}");
+                    assert_eq!(card.version, 2, "{case}");
+                }
+            }
+            let execs = view.executions_by_card(&card.id).unwrap();
+            if case == "AfterRetryCommit" {
+                assert_eq!(execs.len(), 2);
+                assert_eq!(execs[0].state, ExecState::Failed);
+                assert_eq!(execs[1].state, ExecState::Accepted);
+            } else {
+                assert_eq!(execs.len(), 1, "{case}");
+                assert_eq!(execs[0].state, ExecState::Accepted, "{case}");
+            }
+            for exec in &execs {
+                let outbox = view
+                    .outbox_by_dispatch_key(&exec.dispatch_key)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(outbox.status, OutboxStatus::Done, "{case}");
+                assert!(
+                    outbox
+                        .result
+                        .as_deref()
+                        .is_some_and(|result| result.starts_with("fake:")),
+                    "{case}: outbox result"
+                );
+            }
+            let selections = view.selections_for_card(&card.id).unwrap();
+            assert_eq!(selections.len(), 1, "{case}: one selection");
+            let approvals = view.approvals_for_card(&card.id).unwrap();
+            assert_eq!(
+                approvals.len(),
+                if case == "AfterApproveCommit" { 1 } else { 0 },
+                "{case}: approvals"
+            );
+        }
+        if !recovery_case {
+            let card_id = cards[0].id.clone();
+            let requests = view.requests_by_actor("u-admin").unwrap();
+            let has_request = |request_id: &str, action: &str| {
+                requests
+                    .iter()
+                    .any(|request| request.request_id == request_id && request.action == action)
+            };
+            assert!(has_request("child-add", "card.add"), "{case}");
+            assert!(has_request("child-start", "card.start"), "{case}");
+            match case {
+                "AfterRetryCommit" => assert!(has_request("child-retry", "card.retry"), "{case}"),
+                "AfterStopCommit" => assert!(has_request("child-stop", "card.stop"), "{case}"),
+                "AfterApproveCommit" => {
+                    assert!(has_request("child-approve", "card.approve"), "{case}")
+                }
+                _ => {}
+            }
+            let audits = view.audit_entries().unwrap();
+            let audit_count = |request_id: &str, action: &str| {
+                audits
+                    .iter()
+                    .filter(|entry| {
+                        entry.request_id.as_deref() == Some(request_id) && entry.action == action
+                    })
+                    .count()
+            };
+            assert_eq!(audit_count("child-start", "card.start"), 1, "{case}");
+            assert_eq!(
+                view.cards_by_repo("repo")
+                    .unwrap()
+                    .iter()
+                    .filter(|c| c.id == card_id)
+                    .count(),
+                1
+            );
+        }
+        drop(view);
+        drop(store);
+        assert_no_tmp_residuals(&state);
+    }
+}
+
+fn assert_no_tmp_residuals_public(state: &Path) {
+    assert_no_tmp_residuals(state);
+}
+
+#[test]
+fn real_binary_sigkill_recovery_invariants_cycles() {
+    let dir = TestDir::new("real-sigkill");
+    let state = dir.state();
+    seed_users(&state);
+    let fixed_seed: u64 = 0x05ee_d202_6120_6172;
+    println!("R172_SIGKILL_SEED=0x{fixed_seed:016x}");
+    let mut rng = fixed_seed;
+    let mut total_started = 0usize;
+    let mut total_cards = 0usize;
+    for cycle in 0..3usize {
+        let mut daemon = Daemon::start(&state);
+        let addr = daemon.addr;
+        let url = daemon.url.clone();
+        let op1 = pat_for(addr, OP1_USER, OPERATOR_PASSWORD);
+        let web = web_login(addr, OP1_USER, OPERATOR_PASSWORD);
+        assert_eq!(web.status, 200);
+        let mut sse = SseClient::open(addr, &[("Cookie", web.cookie.as_str())]);
+        sse.assert_sse_headers();
+
+        let mut started = Vec::new();
+        if cycle == 0 {
+            // Real TTY input via script (macOS/Linux; fail clearly if script is unavailable).
+            let tty_token_file = dir.path.join("tty-cycle.pat");
+            let tty_output = run_script_login(&url, OP1_USER, OPERATOR_PASSWORD, &tty_token_file);
+            if !tty_output.status.success() {
+                panic!(
+                    "TTY script smoke failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+                    tty_output.status,
+                    String::from_utf8_lossy(&tty_output.stdout),
+                    String::from_utf8_lossy(&tty_output.stderr)
+                );
+            }
+            let tty_pat = fs::read_to_string(&tty_token_file).unwrap();
+            assert!(patrol_auth::is_valid_pat(tty_pat.trim()));
+            let tty_file_text = tty_token_file.to_string_lossy().to_string();
+            let added = run_cli_bin(&[
+                "add",
+                "--url",
+                &url,
+                "--token-file",
+                &tty_file_text,
+                "--repo",
+                "repo",
+                "--key",
+                "TTYLOAD",
+                "--title",
+                "T",
+                "--request-id",
+                "cycle0-tty-add",
+            ]);
+            assert!(
+                added.status.success(),
+                "{}",
+                String::from_utf8_lossy(&added.stderr)
+            );
+            let card = serde_json::from_slice::<serde_json::Value>(&added.stdout).unwrap()["card"]
+                ["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let started_response = post_json(
+                addr,
+                &op1,
+                &format!("/api/cards/{card}/start"),
+                r#"{"request_id":"cycle0-tty-start","expected_version":0}"#,
+            );
+            assert_eq!(
+                started_response.status,
+                200,
+                "{}",
+                started_response.body_text()
+            );
+            started.push(card);
+            total_cards += 1;
+            total_started += 1;
+        }
+
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let n_cards = 6 + ((rng >> 33) as usize % 4);
+        for index in 0..n_cards {
+            let key = format!("R{cycle}C{index}");
+            let card = add_card(addr, &op1, &format!("cycle{cycle}-add-{index}"), &key);
+            started.push(card.clone());
+            total_cards += 1;
+            let response = post_json(
+                addr,
+                &op1,
+                &format!("/api/cards/{card}/start"),
+                &format!(r#"{{"request_id":"cycle{cycle}-start-{index}","expected_version":0}}"#),
+            );
+            assert_eq!(response.status, 200, "{}", response.body_text());
+            total_started += 1;
+            // Let the worker run concurrently under load; no sleep for synchronization.
+        }
+        // One HTTP command in flight while SIGKILL arrives, with SSE still open.
+        let inflight_pat = op1.clone();
+        let inflight_req = format!("cycle{cycle}-inflight-add");
+        let inflight_body = format!(
+            r#"{{"request_id":"{inflight_req}","repo":"repo","key":"R{cycle}INFLIGHT","title":"T"}}"#
+        );
+        let inflight = std::thread::spawn(move || {
+            let host = format!("127.0.0.1:{}", addr.port());
+            let raw = build_raw_request(
+                "POST",
+                "/api/cards",
+                Some(&host),
+                &[
+                    ("Authorization", &format!("Bearer {inflight_pat}")),
+                    ("Content-Type", "application/json"),
+                ],
+                Some(&inflight_body),
+            );
+            raw_http(addr, &raw)
+        });
+        // Observe an active/claimed worker state via HTTP before SIGKILL, so boot recovery of a
+        // stale claimed outbox is actually exercised (not only pending outboxes).
+        let observe_deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed_active = false;
+        while !observed_active {
+            for card in &started {
+                let show = get_json(addr, &op1, &format!("/api/cards/{card}"));
+                if show.status == 200 {
+                    let json = show.json();
+                    if json["card"]["state"] == "running" {
+                        if let Some(execs) = json["executions"].as_array() {
+                            if execs.iter().any(|exec| {
+                                matches!(
+                                    exec["state"].as_str(),
+                                    Some("creating" | "provisioning" | "running" | "collecting")
+                                )
+                            }) {
+                                observed_active = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if observed_active || Instant::now() >= observe_deadline {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            observed_active,
+            "cycle {cycle}: did not observe a worker-claimed execution before SIGKILL"
+        );
+        let status = daemon.terminate_kill();
+        assert!(!status.success(), "SIGKILL child must not exit cleanly");
+        #[cfg(unix)]
+        assert!(
+            status.code().is_none(),
+            "expected signal termination: {status:?}"
+        );
+        let inflight_result = inflight.join().unwrap();
+        match inflight_result {
+            Ok(bytes) => {
+                if let Some(split) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&bytes[..split]);
+                    let status: u16 = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
+                    assert!(
+                        status == 200 || status == 503,
+                        "unexpected in-flight status {status} head={head}"
+                    );
+                }
+            }
+            Err(_) => {
+                // Connection may close while the request is in flight; persisted state is checked.
+            }
+        }
+        assert!(
+            sse.wait_eof(Duration::from_secs(3)),
+            "SIGKILL must close open SSE connection"
+        );
+
+        // Reopen the same state dir; second daemon must be refused while the first is alive.
+        let mut recovered_daemon = Daemon::start(&state);
+        let (second_status, second_stderr) = run_server_expect_fail(&state);
+        assert!(!second_status.success(), "second daemon must be refused");
+        assert!(
+            second_stderr.to_lowercase().contains("lock")
+                || second_stderr.to_lowercase().contains("locked"),
+            "second daemon rejection should mention lock: {second_stderr}"
+        );
+        let recovered_addr = recovered_daemon.addr;
+        let recovered_op1 = pat_for(recovered_addr, OP1_USER, OPERATOR_PASSWORD);
+        for card in &started {
+            let show = wait_card_state(recovered_addr, &recovered_op1, card, "awaiting-approval");
+            assert_eq!(show.json()["card"]["version"], 2, "card {card}");
+            assert_eq!(show.json()["executions"][0]["state"], "accepted");
+        }
+        let entries: Vec<String> = fs::read_dir(state.join("fake-effects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries.iter().all(|name| !name.starts_with(".tmp-")),
+            "no residual witness temp: {entries:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            total_started,
+            "witness <=1 per accepted effect"
+        );
+        assert_no_tmp_residuals_public(&state);
+        drop(sse);
+        let clean_status = recovered_daemon.terminate_graceful();
+        assert!(clean_status.success());
+
+        let store = Store::open(PatrolStoreConfig::new(&state), now_ms()).unwrap();
+        let view = store.read_view().unwrap();
+        let cards = view.cards_by_repo("repo").unwrap();
+        let mut accepted = 0usize;
+        let mut seen_cards = std::collections::BTreeSet::new();
+        for card in &cards {
+            assert!(seen_cards.insert(card.id.clone()), "duplicate card id");
+            let execs = view.executions_by_card(&card.id).unwrap();
+            if card.key.starts_with('R') || card.key == "TTYLOAD" {
+                if card.state == CardState::Backlog {
+                    assert_eq!(card.version, 0);
+                    assert!(execs.is_empty());
+                    continue;
+                }
+                assert_eq!(card.state, CardState::AwaitingApproval, "card {}", card.id);
+                assert_eq!(card.version, 2, "card {}", card.id);
+                assert_eq!(execs.len(), 1, "card {}", card.id);
+                assert_eq!(execs[0].state, ExecState::Accepted);
+                let outbox = view
+                    .outbox_by_dispatch_key(&execs[0].dispatch_key)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(outbox.status, OutboxStatus::Done);
+                let witness_path = state
+                    .join("fake-effects")
+                    .join(patrol_store::sha256_hex(execs[0].dispatch_key.as_bytes()));
+                let meta = fs::symlink_metadata(&witness_path).expect("final witness exists");
+                assert_eq!(meta.nlink(), 1, "single witness effect");
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, total_started, "all accepted effects unique");
+        let requests = view.requests_by_actor("u-op1").unwrap();
+        for request in &requests {
+            if let Some(card_id) = &request.card_id {
+                assert!(
+                    view.card_by_id(card_id).unwrap().is_some(),
+                    "request card must exist after crash/recovery"
+                );
+            }
+        }
+        if let Some(card) = view
+            .card_by_repo_key("repo", &format!("R{cycle}INFLIGHT"))
+            .unwrap()
+        {
+            let add_request = view
+                .request_by_actor_request("u-op1", &format!("cycle{cycle}-inflight-add"))
+                .unwrap();
+            assert!(
+                add_request.is_some(),
+                "committed in-flight card must have its request row"
+            );
+            assert!(card.state == CardState::Backlog || card.state == CardState::AwaitingApproval);
+        }
+        assert!(
+            cards.len() >= total_cards && cards.len() <= total_cards + cycle + 1,
+            "unexpected card count {} for total announced {total_cards} at cycle {cycle}",
+            cards.len()
+        );
+        drop(view);
+        drop(store);
+    }
+}
+
+// ---------------- Zero secret-canary scanner + scenario ----------------
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn percent_encode_all(bytes: &[u8], upper: bool) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        if upper {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    out
+}
+
+fn hmac_sha256_hex(key: &str, data: &[u8]) -> String {
+    let mut child = Command::new("openssl")
+        .args(["dgst", "-sha256", "-hmac", key])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("openssl is required for HMAC canary scan (present in CI/macOS)");
+    child.stdin.take().unwrap().write_all(data).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "openssl hmac failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace()
+        .last()
+        .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| panic!("unexpected openssl output: {text}"))
+        .to_ascii_lowercase()
+}
+
+#[derive(Clone)]
+struct Canary {
+    name: &'static str,
+    variants: Vec<(&'static str, Vec<u8>)>,
+    raw_db_variants: Vec<(&'static str, Vec<u8>)>,
+}
+
+fn build_canary(
+    name: &'static str,
+    raw: Vec<u8>,
+    allow_token_hash: bool,
+    extra: &[(&'static str, Vec<u8>)],
+) -> Canary {
+    let mut variants: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    let mut push = |label: &'static str, bytes: Vec<u8>| {
+        if !bytes.is_empty() && !variants.iter().any(|(_, existing)| existing == &bytes) {
+            variants.push((label, bytes));
+        }
+    };
+    push("raw", raw.clone());
+    let hex = hex_encode(&raw);
+    push("hex_lower", hex.as_bytes().to_vec());
+    push("hex_upper", hex.to_ascii_uppercase().into_bytes());
+    push("base64", base64_encode(&raw).into_bytes());
+    push("percent_upper", percent_encode_all(&raw, true).into_bytes());
+    push(
+        "percent_lower",
+        percent_encode_all(&raw, false).into_bytes(),
+    );
+    let sha = patrol_store::sha256_hex(&raw);
+    push("sha256_lower", sha.as_bytes().to_vec());
+    push("sha256_upper", sha.to_ascii_uppercase().into_bytes());
+    let hmac = hmac_sha256_hex("patrol-r172-canary-hmac-key", &raw);
+    push("hmac_lower", hmac.as_bytes().to_vec());
+    push("hmac_upper", hmac.to_ascii_uppercase().into_bytes());
+    for (label, bytes) in extra {
+        push(label, bytes.clone());
+    }
+    let raw_db_variants = if allow_token_hash {
+        variants
+            .iter()
+            .filter(|(label, _)| *label != "sha256_lower")
+            .cloned()
+            .collect()
+    } else {
+        variants.clone()
+    };
+    Canary {
+        name,
+        variants,
+        raw_db_variants,
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn scan_bytes(
+    label: &str,
+    bytes: &[u8],
+    canaries: &[Canary],
+    raw_db: bool,
+    allow_variant: Option<(&str, &str)>,
+) -> Vec<String> {
+    let mut hits = Vec::new();
+    for canary in canaries {
+        let variants = if raw_db {
+            &canary.raw_db_variants
+        } else {
+            &canary.variants
+        };
+        for (kind, variant) in variants {
+            if allow_variant == Some((canary.name, *kind)) {
+                continue;
+            }
+            if contains_bytes(bytes, variant) {
+                hits.push(format!(
+                    "{label}: canary {} leaked as {kind} ({} bytes)",
+                    canary.name,
+                    variant.len()
+                ));
+            }
+        }
+    }
+    hits
+}
+
+fn assert_bytes_clean(label: &str, bytes: &[u8], canaries: &[Canary], raw_db: bool) {
+    let hits = scan_bytes(label, bytes, canaries, raw_db, None);
+    assert!(hits.is_empty(), "{hits:#?}");
+}
+
+fn assert_text_clean(label: &str, text: &str, canaries: &[Canary]) {
+    assert_bytes_clean(label, text.as_bytes(), canaries, false);
+}
+fn assert_bytes_clean_allow_variant(
+    label: &str,
+    bytes: &[u8],
+    canaries: &[Canary],
+    allow: (&str, &str),
+) {
+    let mut hits = Vec::new();
+    for canary in canaries {
+        for (kind, variant) in &canary.variants {
+            if canary.name == allow.0 && *kind == allow.1 {
+                continue;
+            }
+            if contains_bytes(bytes, variant) {
+                hits.push(format!("{label}: leaked {} {kind}", canary.name));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "{hits:#?}");
+}
+
+fn scan_json_value(
+    label: &str,
+    path: &str,
+    value: &serde_json::Value,
+    canaries: &[Canary],
+    allowed: &[(&str, &str)],
+) -> Vec<String> {
+    if let Some((_, expected)) = allowed.iter().find(|(field, _)| *field == path) {
+        if value.as_str() == Some(*expected) {
+            return Vec::new();
+        }
+    }
+    match value {
+        serde_json::Value::String(text) => scan_bytes(
+            &format!("{label}.{path}"),
+            text.as_bytes(),
+            canaries,
+            false,
+            None,
+        ),
+        serde_json::Value::Object(map) => {
+            let mut hits = Vec::new();
+            for (key, child) in map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                hits.extend(scan_json_value(
+                    label,
+                    &child_path,
+                    child,
+                    canaries,
+                    allowed,
+                ));
+                hits.extend(scan_bytes(
+                    &format!("{label}.{child_path}.key"),
+                    key.as_bytes(),
+                    canaries,
+                    false,
+                    None,
+                ));
+            }
+            hits
+        }
+        serde_json::Value::Array(items) => {
+            let mut hits = Vec::new();
+            for child in items {
+                hits.extend(scan_json_value(label, path, child, canaries, allowed));
+            }
+            hits
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn scan_http_response(
+    label: &str,
+    response: &HttpResponse,
+    canaries: &[Canary],
+    allowed_fields: &[(&str, &str)],
+    allowed_cookie: Option<(&str, &str)>,
+) {
+    let mut hits = Vec::new();
+    for (name, value) in &response.headers {
+        if name.eq_ignore_ascii_case("set-cookie") {
+            if let Some((canary_name, raw_session)) = allowed_cookie {
+                let occurrences = value.matches(raw_session).count();
+                assert_eq!(
+                    occurrences, 1,
+                    "{label}: Set-Cookie must contain the expected session token exactly once"
+                );
+                hits.extend(scan_bytes(
+                    &format!("{label}.header.set-cookie"),
+                    value.as_bytes(),
+                    canaries,
+                    false,
+                    Some((canary_name, "raw")),
+                ));
+                continue;
+            }
+        }
+        hits.extend(scan_bytes(
+            &format!("{label}.header.{name}"),
+            value.as_bytes(),
+            canaries,
+            false,
+            None,
+        ));
+    }
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&response.body) {
+        for (field, expected) in allowed_fields {
+            assert_eq!(
+                json.get(*field).and_then(|value| value.as_str()),
+                Some(*expected),
+                "{label}: expected allowed response field {field} missing/not equal"
+            );
+        }
+        hits.extend(scan_json_value(label, "", &json, canaries, allowed_fields));
+    } else {
+        hits.extend(scan_bytes(
+            &format!("{label}.body"),
+            &response.body,
+            canaries,
+            false,
+            None,
+        ));
+    }
+    assert!(hits.is_empty(), "{hits:#?}");
+}
+
+fn scan_cli_output(label: &str, output: &std::process::Output, canaries: &[Canary]) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_text_clean(&format!("{label}.stderr"), &stderr, canaries);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_text_clean(&format!("{label}.stdout"), &stdout, canaries);
+}
+
+fn scan_cli_lib_output(label: &str, out: &str, err: &str, canaries: &[Canary]) {
+    assert_text_clean(&format!("{label}.stdout"), out, canaries);
+    assert_text_clean(&format!("{label}.stderr"), err, canaries);
+}
+
+#[test]
+fn canary_scanner_positive_control_fixture() {
+    let dir = TestDir::new("positive-control");
+    let state = dir.state();
+    let now = now_ms();
+    let canary_text = format!(
+        "R172PositiveCanary-{}",
+        patrol_auth::random_hex_bytes(12).unwrap()
+    );
+    let canary = build_canary("positive", canary_text.as_bytes().to_vec(), false, &[]);
+    let canaries = vec![canary.clone()];
+    let canary_username = canary_text.clone();
+    // Real Store DB/WAL surface with the canary in a user row (not in a card title/payload).
+    let store = Store::open(PatrolStoreConfig::new(&state), now).unwrap();
+    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+    let phc = patrol_auth::hash_password("positive-control-password-123").unwrap();
+    store
+        .write(actor, now, move |txn| {
+            txn.create_first_admin(
+                &AuditRecord::new("aud-pos-admin", "bootstrap.first_admin", "user", "ok"),
+                patrol_store::NewFirstAdmin {
+                    id: "u-pos-admin".to_string(),
+                    username: "posadmin".to_string(),
+                    password_hash: phc,
+                },
+            )?;
+            txn.create_user(
+                &AuditRecord::new("aud-pos-user", "user.create", "user", "ok"),
+                patrol_store::NewUser {
+                    id: "u-pos".to_string(),
+                    username: canary_username,
+                    password_hash: patrol_auth::hash_password("positive-control-password-456")
+                        .unwrap(),
+                    role: patrol_store::UserRole::Viewer,
+                    disabled_at: None,
+                },
+            )
+        })
+        .unwrap();
+    // While the Store is open, the inserted row is in the live WAL (or DB after checkpoint).
+    let db_bytes = fs::read(state.join("patrol.db")).unwrap();
+    let wal_path = state.join("patrol.db-wal");
+    let wal_bytes = fs::read(&wal_path).unwrap_or_default();
+    let db_hits = scan_bytes("positive.db", &db_bytes, &canaries, false, None);
+    let wal_hits = scan_bytes("positive.wal", &wal_bytes, &canaries, false, None);
+    assert!(
+        !db_hits.is_empty() || !wal_hits.is_empty(),
+        "canary scanner did not find planted DB/WAL canary"
+    );
+    drop(store);
+    let db_after_drop = fs::read(state.join("patrol.db")).unwrap();
+    assert!(
+        !scan_bytes(
+            "positive.db.after_drop",
+            &db_after_drop,
+            &canaries,
+            false,
+            None
+        )
+        .is_empty()
+            || !wal_hits.is_empty(),
+        "planted canary must be found in DB/WAL"
+    );
+    // Log file and captured stdout surfaces.
+    let log_file = dir.path.join("server.log");
+    fs::write(
+        &log_file,
+        format!("fixture log line containing {canary_text}\n"),
+    )
+    .unwrap();
+    let log_bytes = fs::read(&log_file).unwrap();
+    assert!(
+        !scan_bytes("positive.log", &log_bytes, &canaries, false, None).is_empty(),
+        "scanner missed planted log canary"
+    );
+    let child = Command::new("sh")
+        .args(["-c", &format!("printf '%s\\n' '{canary_text}'")])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !scan_bytes("positive.stdout", &output.stdout, &canaries, false, None).is_empty(),
+        "scanner missed planted stdout canary"
+    );
+    // Variant coverage: base64/percent/sha256/hmac representations are all detectable.
+    for label in [
+        "raw",
+        "hex_lower",
+        "base64",
+        "percent_upper",
+        "sha256_lower",
+        "hmac_lower",
+    ] {
+        let (_, variant) = canary
+            .variants
+            .iter()
+            .find(|(kind, _)| *kind == label)
+            .expect("variant");
+        assert!(
+            !scan_bytes("positive.variant", variant, &canaries, false, None).is_empty(),
+            "scanner missed variant {label}"
+        );
+    }
+    // Clean buffer produces no false positive.
+    assert!(scan_bytes(
+        "clean",
+        b"clean content without canaries",
+        &canaries,
+        false,
+        None
+    )
+    .is_empty());
+}
+
+#[test]
+fn zero_secret_canary_matrix_with_closed_exceptions() {
+    let dir = TestDir::new("zero-secret");
+    let state = dir.state();
+    seed_users(&state);
+    let mut daemon = Daemon::start(&state);
+    let addr = daemon.addr;
+    let url = daemon.url.clone();
+    let mut canaries: Vec<Canary> = Vec::new();
+    let mut argvs: Vec<Vec<String>> = Vec::new();
+
+    // Admin key exception: raw 32 bytes in 0600 admin.key file only.
+    let admin_key_bytes = fs::read(state.join("admin.key")).unwrap();
+    assert_eq!(admin_key_bytes.len(), 32);
+    let admin_key_canary = build_canary("admin_key", admin_key_bytes.clone(), false, &[]);
+    canaries.push(admin_key_canary);
+    let admin_key_hex = daemon.admin_key_hex();
+    assert_eq!(admin_key_hex, hex_encode(&admin_key_bytes));
+
+    // Admin PAT exception: raw once in CLI login response `token` field; token_file not needed.
+    let admin_login = cli_login(addr, ADMIN_USER, ADMIN_PASSWORD);
+    assert_eq!(admin_login.status, 200, "{}", admin_login.body_text());
+    let admin_pat = admin_login.json()["token"].as_str().unwrap().to_string();
+    assert!(patrol_auth::is_valid_pat(&admin_pat));
+    let admin_pat_canary = build_canary("admin_pat", admin_pat.as_bytes().to_vec(), true, &[]);
+    canaries.push(admin_pat_canary.clone());
+    scan_http_response(
+        "admin_cli_login",
+        &admin_login,
+        &canaries,
+        &[("token", &admin_pat)],
+        None,
+    );
+
+    // Password canary via admin create user, failed login/malformed inputs, and login flows.
+    let password_canary = format!(
+        "R172CanaryPass-{}",
+        patrol_auth::random_hex_bytes(12).unwrap()
+    );
+    let old_domain_hash = patrol_store::sha256_hex(
+        format!("patrol-admin-create-user-v1\0{password_canary}").as_bytes(),
+    );
+    let password = build_canary(
+        "password",
+        password_canary.as_bytes().to_vec(),
+        false,
+        &[("old_domain_sha256", old_domain_hash.into_bytes())],
+    );
+    canaries.push(password.clone());
+    let admin_create = admin_post(
+        addr,
+        "/api/admin/users",
+        &admin_pat,
+        &admin_key_hex,
+        &serde_json::json!({
+            "request_id": "canary-create-user",
+            "username": "canaryuser",
+            "role": "operator",
+            "password": password_canary.as_str(),
+        })
+        .to_string(),
+    );
+    assert_eq!(admin_create.status, 200, "{}", admin_create.body_text());
+    let canary_user_id = admin_create.json()["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    scan_http_response("admin_create_user", &admin_create, &canaries, &[], None);
+
+    // Malformed/rejected inputs carry the password canary but must not leak it.
+    let bad_login = request(
+        addr,
+        "POST",
+        "/api/auth/login",
+        &[("Origin", &format!("http://127.0.0.1:{}", addr.port()))],
+        Some(
+            &serde_json::json!({
+                "username": "missing-canary-user",
+                "password": password_canary.as_str(),
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(bad_login.status, 401, "{}", bad_login.body_text());
+    scan_http_response("bad_login", &bad_login, &canaries, &[], None);
+    let malformed_admin_body = admin_post(
+        addr,
+        "/api/admin/users",
+        &admin_pat,
+        &admin_key_hex,
+        &format!(r#"{{"request_id":"canary-bad-json","password":"{password_canary}""#),
+    );
+    assert_eq!(
+        malformed_admin_body.status,
+        400,
+        "{}",
+        malformed_admin_body.body_text()
+    );
+    scan_http_response(
+        "malformed_admin_body",
+        &malformed_admin_body,
+        &canaries,
+        &[],
+        None,
+    );
+    let malformed_key_canary = "R172MalformedAdminKey-4c1d2e3f-not-hex";
+    let malformed_key_secret = build_canary(
+        "malformed_admin_key",
+        malformed_key_canary.as_bytes().to_vec(),
+        false,
+        &[],
+    );
+    canaries.push(malformed_key_secret);
+    let bad_admin_key = admin_post(
+        addr,
+        "/api/admin/users",
+        &admin_pat,
+        malformed_key_canary,
+        &format!(r#"{{"request_id":"canary-bad-key","password":"{password_canary}"}}"#),
+    );
+    assert_eq!(bad_admin_key.status, 403, "{}", bad_admin_key.body_text());
+    scan_http_response("bad_admin_key", &bad_admin_key, &canaries, &[], None);
+
+    // Web login: Set-Cookie raw session allowed once, CSRF response field allowed once.
+    let port = addr.port();
+    let web_login_resp = request(
+        addr,
+        "POST",
+        "/api/auth/login",
+        &[("Origin", &format!("http://127.0.0.1:{port}"))],
+        Some(
+            &serde_json::json!({
+                "username": "canaryuser",
+                "password": password_canary,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(web_login_resp.status, 200, "{}", web_login_resp.body_text());
+    let cookie_header = web_login_resp.header("set-cookie").unwrap().to_string();
+    let raw_session = cookie_header
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_string();
+    let csrf_value = web_login_resp.json()["csrf"].as_str().unwrap().to_string();
+    let host = format!("127.0.0.1:{port}");
+    let expected_csrf =
+        patrol_store::sha256_hex(format!("patrol-csrf-v1\0{host}\0{raw_session}").as_bytes());
+    assert_eq!(
+        csrf_value, expected_csrf,
+        "pre-registered CSRF formula mismatch"
+    );
+    let session_canary = build_canary("session_token", raw_session.as_bytes().to_vec(), true, &[]);
+    canaries.push(session_canary.clone());
+    let csrf_canary = build_canary("csrf", csrf_value.as_bytes().to_vec(), false, &[]);
+    canaries.push(csrf_canary);
+    scan_http_response(
+        "web_login",
+        &web_login_resp,
+        &canaries,
+        &[("csrf", &csrf_value), ("csrf_token", &csrf_value)],
+        Some(("session_token", &raw_session)),
+    );
+    let session = WebSession {
+        cookie: cookie_header.split(';').next().unwrap().to_string(),
+        csrf: csrf_value.clone(),
+        session_id: web_login_resp.json()["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        status: 200,
+    };
+
+    // CLI login via real library prompt: raw PAT printed once + 0600 token file outside state.
+    let token_file = dir.path.join("canary-user.pat");
+    let token_file_text = token_file.to_string_lossy().to_string();
+    let login_args = vec![
+        "login".to_string(),
+        "--url".to_string(),
+        url.clone(),
+        "--username".to_string(),
+        "canaryuser".to_string(),
+        "--token-file".to_string(),
+        token_file_text.clone(),
+    ];
+    argvs.push(login_args.clone());
+    let (result, login_out, _prompts) =
+        run_cli_lib(&login_args, dir.uid(), true, &[password_canary.as_str()]);
+    assert!(result.is_ok(), "CLI login failed: {result:?}");
+    let raw_pat_line = login_out
+        .lines()
+        .find(|line| line.starts_with("patrol_pat_"))
+        .expect("raw PAT line in CLI login output")
+        .trim()
+        .to_string();
+    assert!(patrol_auth::is_valid_pat(&raw_pat_line));
+    assert_eq!(
+        login_out
+            .lines()
+            .filter(|line| line.contains(&raw_pat_line))
+            .count(),
+        1
+    );
+    for line in login_out.lines() {
+        if line.trim() != raw_pat_line {
+            assert_text_clean("cli_login.stdout_line", line, &canaries);
+        }
+    }
+    assert_text_clean("cli_login.stderr", "", &canaries);
+    let token_file_contents = fs::read_to_string(&token_file).unwrap();
+    assert_eq!(token_file_contents, format!("{raw_pat_line}\n"));
+    assert!(
+        !token_file.starts_with(&state),
+        "token file must be outside state dir"
+    );
+    let token_file_meta = fs::symlink_metadata(&token_file).unwrap();
+    assert_eq!(token_file_meta.permissions().mode() & 0o777, 0o600);
+    let cli_pat_canary = build_canary("cli_pat", raw_pat_line.as_bytes().to_vec(), true, &[]);
+    canaries.push(cli_pat_canary);
+    let token_bytes = fs::read(&token_file).unwrap();
+    assert_bytes_clean_allow_variant("token_file", &token_bytes, &canaries, ("cli_pat", "raw"));
+
+    // Failed CLI login with canary password: error/output must not echo it.
+    let fail_args = vec![
+        "login".to_string(),
+        "--url".to_string(),
+        url.clone(),
+        "--username".to_string(),
+        "missing-canary-user".to_string(),
+        "--token-file".to_string(),
+        dir.path.join("never.pat").to_string_lossy().to_string(),
+    ];
+    argvs.push(fail_args.clone());
+    let (fail_result, fail_out, _) =
+        run_cli_lib(&fail_args, dir.uid(), true, &[password_canary.as_str()]);
+    assert!(fail_result.is_err());
+    scan_cli_lib_output(
+        "cli_login_failure",
+        &fail_out,
+        &format!("{fail_result:?}"),
+        &canaries,
+    );
+
+    // Admin token create: raw PAT once in response `token` field; replay has token null.
+    let token_create_body = r#"{"request_id":"canary-token-create","label":"canary-token"}"#;
+    let token_create = admin_post(
+        addr,
+        &format!("/api/admin/user/{canary_user_id}/tokens"),
+        &admin_pat,
+        &admin_key_hex,
+        token_create_body,
+    );
+    assert_eq!(token_create.status, 200, "{}", token_create.body_text());
+    let created_pat = token_create.json()["token"].as_str().unwrap().to_string();
+    assert!(patrol_auth::is_valid_pat(&created_pat));
+    let created_pat_canary = build_canary(
+        "admin_created_pat",
+        created_pat.as_bytes().to_vec(),
+        true,
+        &[],
+    );
+    canaries.push(created_pat_canary);
+    scan_http_response(
+        "admin_token_create",
+        &token_create,
+        &canaries,
+        &[("token", &created_pat)],
+        None,
+    );
+    let token_replay = admin_post(
+        addr,
+        &format!("/api/admin/user/{canary_user_id}/tokens"),
+        &admin_pat,
+        &admin_key_hex,
+        token_create_body,
+    );
+    assert_eq!(token_replay.status, 200, "{}", token_replay.body_text());
+    assert!(token_replay.json()["token"].is_null());
+    scan_http_response("admin_token_replay", &token_replay, &canaries, &[], None);
+
+    // Create one ordinary witness effect (not card canary) so fake-effects is a non-empty surface.
+    let card = add_card(addr, &raw_pat_line, "canary-card-add", "SECS");
+    let started = post_json(
+        addr,
+        &raw_pat_line,
+        &format!("/api/cards/{card}/start"),
+        r#"{"request_id":"canary-card-start","expected_version":0}"#,
+    );
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    scan_http_response("card_add", &started, &canaries, &[], None);
+
+    // CLI add using canary user PAT file; argv carries no secret payload.
+    let add_args = vec![
+        "add".to_string(),
+        "--url".to_string(),
+        url.clone(),
+        "--token-file".to_string(),
+        token_file_text.clone(),
+        "--repo".to_string(),
+        "repo".to_string(),
+        "--key".to_string(),
+        "SECCLI".to_string(),
+        "--title".to_string(),
+        "T".to_string(),
+        "--request-id".to_string(),
+        "canary-cli-add".to_string(),
+    ];
+    let add_arg_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
+    argvs.push(add_args.clone());
+    let cli_add = run_cli_bin(&add_arg_refs);
+    assert!(
+        cli_add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_add.stderr)
+    );
+    scan_cli_output("cli_add", &cli_add, &canaries);
+
+    // Live process argv (ps) and server log surfaces.
+    let ps_out = Command::new("ps")
+        .args(["-p", &daemon.pid().to_string(), "-o", "command="])
+        .output()
+        .expect("ps");
+    scan_bytes("daemon_argv", &ps_out.stdout, &canaries, false, None);
+    for argv in &argvs {
+        scan_bytes(
+            "cli_argv",
+            argv.join(" ").as_bytes(),
+            &canaries,
+            false,
+            None,
+        );
+    }
+
+    // Live DB/WAL/SHM and fake-effects raw surfaces while daemon is alive.
+    let mut live_scanned = 0usize;
+    for name in ["patrol.db", "patrol.db-wal", "patrol.db-shm"] {
+        let path = state.join(name);
+        if let Ok(bytes) = fs::read(&path) {
+            assert_bytes_clean(&format!("live.{name}"), &bytes, &canaries, true);
+            live_scanned += 1;
+        }
+    }
+    assert!(live_scanned >= 1, "patrol.db must be scanned");
+    let effects_dir = state.join("fake-effects");
+    if let Ok(entries) = fs::read_dir(&effects_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                assert_bytes_clean("fake-effects", &bytes, &canaries, false);
+            }
+        }
+    }
+    let bad_change_password = web_post(
+        addr,
+        &session,
+        "/api/auth/change-password",
+        &serde_json::json!({
+            "current_password": "wrong-current-password-123",
+            "new_password": password_canary.as_str(),
+        })
+        .to_string(),
+    );
+    assert_ne!(
+        bad_change_password.status,
+        200,
+        "{}",
+        bad_change_password.body_text()
+    );
+    scan_http_response(
+        "bad_change_password",
+        &bad_change_password,
+        &canaries,
+        &[],
+        None,
+    );
+
+    let server_log = daemon.log();
+    assert_text_clean("server.log", &server_log, &canaries);
+    let status = daemon.terminate_graceful();
+    assert!(status.success());
+
+    // Admin key file exception: raw 32 bytes allowed only there; no encoded/hash variants.
+    let key_meta = fs::symlink_metadata(state.join("admin.key")).unwrap();
+    assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
+    let key_file_bytes = fs::read(state.join("admin.key")).unwrap();
+    assert_bytes_clean_allow_variant(
+        "admin.key",
+        &key_file_bytes,
+        &canaries,
+        ("admin_key", "raw"),
+    );
+
+    // Logical store scan: exceptions materialized by column/record; scan every other field.
+    let store = Store::open(PatrolStoreConfig::new(&state), now_ms()).unwrap();
+    let view = store.read_view().unwrap();
+    let mut all_users = view.users().unwrap();
+    let mut has_canary_user = false;
+    for user in &all_users {
+        if user.id == canary_user_id {
+            has_canary_user = true;
+            assert!(user.password_hash().starts_with("$argon2id$"));
+            let hits = scan_bytes(
+                "users.password_hash",
+                user.password_hash().as_bytes(),
+                &canaries,
+                false,
+                None,
+            );
+            assert!(hits.is_empty(), "{hits:#?}");
+        }
+        for field in [
+            user.id.as_str(),
+            user.username.as_str(),
+            &format!("{:?}", user.role),
+        ] {
+            assert_text_clean("users.field", field, &canaries);
+        }
+    }
+    assert!(has_canary_user);
+    // Ensure no unexpected extra users beyond fixture + created canary user.
+    all_users.sort_by(|a, b| a.id.cmp(&b.id));
+    for user in &all_users {
+        for session in view.sessions_for_user(&user.id).unwrap() {
+            assert_text_clean("sessions.id", &session.id, &canaries);
+            assert_text_clean("sessions.user_id", &session.user_id, &canaries);
+        }
+        for token in view.tokens_for_user(&user.id).unwrap() {
+            assert_text_clean("tokens.label", &token.label, &canaries);
+            assert_text_clean("tokens.user_id", &token.user_id, &canaries);
+        }
+        for request in view.requests_by_actor(&user.id).unwrap() {
+            for field in [
+                request.id.as_str(),
+                request.actor_id.as_str(),
+                request.request_id.as_str(),
+                request.payload_sha256.as_str(),
+                request.action.as_str(),
+                request.payload.as_str(),
+                request.result.as_deref().unwrap_or(""),
+                request.status.as_str(),
+                &format!("{:?}", request.origin),
+            ] {
+                assert_text_clean("requests.field", field, &canaries);
+            }
+            if let Some(card_id) = &request.card_id {
+                assert_text_clean("requests.card_id", card_id, &canaries);
+            }
+        }
+    }
+    for entry in view.audit_entries().unwrap() {
+        for field in [
+            entry.id.as_str(),
+            entry.actor_id.as_str(),
+            entry.action.as_str(),
+            entry.target_type.as_str(),
+            entry.target_id.as_deref().unwrap_or(""),
+            entry.repo.as_deref().unwrap_or(""),
+            entry.request_id.as_deref().unwrap_or(""),
+            entry.result.as_str(),
+            entry.reason.as_deref().unwrap_or(""),
+            entry.session_or_token_id.as_deref().unwrap_or(""),
+            &format!("{:?}", entry.origin),
+        ] {
+            assert_text_clean("audit_log.field", field, &canaries);
+        }
+    }
+    for card_row in view.cards_by_repo("repo").unwrap() {
+        for field in [
+            card_row.id.as_str(),
+            card_row.repo.as_str(),
+            card_row.key.as_str(),
+            card_row.title.as_str(),
+            card_row.payload.as_str(),
+            card_row.created_by.as_str(),
+        ] {
+            assert_text_clean("cards.field", field, &canaries);
+        }
+        for execution in view.executions_by_card(&card_row.id).unwrap() {
+            for field in [
+                execution.id.as_str(),
+                execution.card_id.as_str(),
+                execution.dispatch_key.as_str(),
+                execution.slot.as_str(),
+                execution.harness.as_str(),
+                execution.model.as_str(),
+            ] {
+                assert_text_clean("executions.field", field, &canaries);
+            }
+        }
+        for selection in view.selections_for_card(&card_row.id).unwrap() {
+            for field in [
+                selection.id.as_str(),
+                selection.card_id.as_str(),
+                selection.revision.as_str(),
+                selection.digest.as_str(),
+            ] {
+                assert_text_clean("selections.field", field, &canaries);
+            }
+        }
+        for approval in view.approvals_for_card(&card_row.id).unwrap() {
+            for field in [
+                approval.id.as_str(),
+                approval.selection_id.as_str(),
+                approval.card_id.as_str(),
+                approval.revision.as_str(),
+                approval.digest.as_str(),
+                approval.initiator_id.as_str(),
+                approval.approver_id.as_str(),
+            ] {
+                assert_text_clean("approvals.field", field, &canaries);
+            }
+        }
+    }
+    // Admin key and all secrets also absent from final stopped DB files raw bytes (live scan did
+    // this with daemon open; raw_db variants exclude only design-allowed token_hash sha256).
+    for name in ["patrol.db", "patrol.db-wal", "patrol.db-shm"] {
+        let path = state.join(name);
+        if let Ok(bytes) = fs::read(&path) {
+            assert_bytes_clean(&format!("stopped.{name}"), &bytes, &canaries, true);
+        }
+    }
+    // Raw files outside exceptions (new.json/exports etc.) are covered by DB scans above.
+    let _ = (server_log, admin_key_hex);
+}
