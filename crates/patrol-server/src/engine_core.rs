@@ -591,6 +591,42 @@ fn settle_failed_txn(
     }
 }
 
+/// Settle a validated witness record according to its parsed result, never from execution
+/// status alone: accepted -> awaiting-approval + selection; failed -> blocked + no selection.
+/// A valid checksum with an unparseable/divergent fake result stays uncertain.
+fn settle_record_txn(
+    txn: &mut WriteTxn<'_>,
+    execution_id: &str,
+    expected_exec_state: ExecState,
+    expected_claim_id: &str,
+    record: &WitnessRecord,
+) -> Result<SettlementResult, StoreError> {
+    match patrol_engine::outcome_from_result(&record.dispatch_key, &record.result) {
+        Some(patrol_engine::FakeOutcome::Accepted) => settle_done_txn(
+            txn,
+            execution_id,
+            expected_exec_state,
+            expected_claim_id,
+            record,
+        ),
+        Some(patrol_engine::FakeOutcome::Failed) => settle_failed_txn(
+            txn,
+            execution_id,
+            expected_exec_state,
+            expected_claim_id,
+            record,
+        ),
+        None => mark_uncertain_txn(
+            txn,
+            execution_id,
+            expected_exec_state,
+            &record.dispatch_key,
+            Some(expected_claim_id),
+            "witness_result_invalid",
+        ),
+    }
+}
+
 pub struct EngineCore {
     store: Arc<Store>,
     witness: EffectWitness,
@@ -855,7 +891,7 @@ impl EngineCore {
                             Ok(RecoveryAction::Requeued)
                         }
                         WitnessState::Valid(record) => {
-                            match settle_done_txn(
+                            match settle_record_txn(
                                 txn,
                                 &execution_id,
                                 ExecState::Running,
@@ -883,7 +919,7 @@ impl EngineCore {
                     },
                     ExecState::Collecting => match witness_state {
                         WitnessState::Valid(record) => {
-                            match settle_done_txn(
+                            match settle_record_txn(
                                 txn,
                                 &execution_id,
                                 ExecState::Collecting,
@@ -1043,7 +1079,7 @@ impl EngineCore {
             return Ok(ProcessOutcome::Aborted);
         }
 
-        let terminal = self.live_terminal(&claim, &plan.outcome, &record, now)?;
+        let terminal = self.live_terminal(&claim, &record, now)?;
         drop(_gate);
         if !self.checkpoint(EngineCheckpoint::AfterTerminalCommit) {
             return Ok(ProcessOutcome::Aborted);
@@ -1236,7 +1272,6 @@ impl EngineCore {
     fn live_terminal(
         &self,
         claim: &ClaimWork,
-        outcome: &patrol_engine::FakeOutcome,
         record: &WitnessRecord,
         now: i64,
     ) -> Result<ProcessOutcome, EngineError> {
@@ -1245,39 +1280,30 @@ impl EngineCore {
         let execution_id = claim.execution_id.clone();
         let claim_id = claim.claim_id.clone();
         let record = record.clone();
-        let outcome = *outcome;
         let result = self
             .store
             .write(actor, now, move |txn| {
-                let settled = match outcome {
-                    patrol_engine::FakeOutcome::Accepted => settle_done_txn(
-                        txn,
-                        &execution_id,
-                        ExecState::Collecting,
-                        &claim_id,
-                        &record,
-                    )?,
-                    patrol_engine::FakeOutcome::Failed => settle_failed_txn(
-                        txn,
-                        &execution_id,
-                        ExecState::Collecting,
-                        &claim_id,
-                        &record,
-                    )?,
-                };
+                let settled = settle_record_txn(
+                    txn,
+                    &execution_id,
+                    ExecState::Collecting,
+                    &claim_id,
+                    &record,
+                )?;
+                let outcome =
+                    patrol_engine::outcome_from_result(&record.dispatch_key, &record.result);
                 Ok(match settled {
                     SettlementResult::Settled { result, .. } => ProcessOutcome::Completed {
                         dispatch_key,
                         execution_id,
-                        state: match outcome {
-                            patrol_engine::FakeOutcome::Accepted => "accepted".to_string(),
-                            patrol_engine::FakeOutcome::Failed => "failed".to_string(),
-                        },
+                        state: outcome
+                            .map(|value| value.as_str().to_string())
+                            .unwrap_or_else(|| "uncertain".to_string()),
                         result,
                     },
                     SettlementResult::Uncertain => ProcessOutcome::Uncertain {
                         dispatch_key,
-                        reason: "settlement_uncertain".to_string(),
+                        reason: "witness_result_invalid".to_string(),
                     },
                     SettlementResult::Stale => ProcessOutcome::Stopped,
                 })

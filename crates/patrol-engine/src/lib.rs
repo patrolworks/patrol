@@ -67,6 +67,20 @@ pub fn dispatch_key(card_id: &str, attempt: i64) -> String {
     format!("{card_id}:{FAKE_STAGE}:a{attempt}:{FAKE_SLOT}")
 }
 
+/// Canonical fake result string for a validated dispatch key/outcome.
+pub fn result_for(dispatch_key: &str, outcome: FakeOutcome) -> String {
+    format!("fake:{}:{dispatch_key}", outcome.as_str())
+}
+
+/// Strictly parse a validated witness result (`fake:accepted:<dispatch_key>` or
+/// `fake:failed:<dispatch_key>`). Any other result string is rejected so recovery never guesses
+/// the terminal branch from status or defaults.
+pub fn outcome_from_result(dispatch_key: &str, result: &str) -> Option<FakeOutcome> {
+    [FakeOutcome::Accepted, FakeOutcome::Failed]
+        .into_iter()
+        .find(|outcome| result == result_for(dispatch_key, *outcome))
+}
+
 /// Deterministic fake plan: accepted by default; card payload containing the exact canonical
 /// trigger `"fake_outcome":"failed"` selects the failed terminal branch. `result` is
 /// `fake:<outcome>:<dispatch_key>`, `revision` is the dispatch key, `revision_sha256` is
@@ -88,7 +102,7 @@ pub fn plan(dispatch_key: &str, card_payload: &str) -> FakePlan {
     };
     let revision = dispatch_key.to_string();
     let revision_sha256 = patrol_contracts::sha256_hex(revision.as_bytes());
-    let result = format!("fake:{}:{dispatch_key}", outcome.as_str());
+    let result = result_for(dispatch_key, outcome);
     let digest = patrol_contracts::sha256_hex(result.as_bytes());
     FakePlan {
         outcome,
@@ -142,6 +156,20 @@ mod tests {
         assert_eq!(dispatch_key("card_abc", 3), "card_abc:spec:a3:fake");
 
         let key = dispatch_key("card_abc", 2);
+        assert_eq!(
+            outcome_from_result(&key, &result_for(&key, FakeOutcome::Accepted)),
+            Some(FakeOutcome::Accepted)
+        );
+        assert_eq!(
+            outcome_from_result(&key, &result_for(&key, FakeOutcome::Failed)),
+            Some(FakeOutcome::Failed)
+        );
+        assert_eq!(outcome_from_result(&key, "result"), None);
+        assert_eq!(outcome_from_result(&key, "fake:accepted:other"), None);
+        assert_eq!(
+            outcome_from_result(&key, &format!("fake:failed:{key}:extra")),
+            None
+        );
         let accepted = plan(&key, "{}");
         let accepted_again = plan(&key, "{}");
         assert_eq!(accepted, accepted_again);

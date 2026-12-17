@@ -98,14 +98,23 @@ enum PausePoint {
 
 struct PauseHooks {
     point: PausePoint,
+    pause_on_hit: usize,
+    hits: Mutex<usize>,
     entered: Arc<(Mutex<bool>, Condvar)>,
     release: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl PauseHooks {
     fn new(point: PausePoint) -> Self {
+        Self::nth(point, 1)
+    }
+
+    /// Pause only on the N-th hit of `point` (1-based); earlier hits continue immediately.
+    fn nth(point: PausePoint, pause_on_hit: usize) -> Self {
         Self {
             point,
+            pause_on_hit: pause_on_hit.max(1),
+            hits: Mutex::new(0),
             entered: Arc::new((Mutex::new(false), Condvar::new())),
             release: Arc::new((Mutex::new(false), Condvar::new())),
         }
@@ -136,6 +145,13 @@ impl PauseHooks {
 
     fn hit(&self, point: PausePoint) -> HookAction {
         if self.point == point {
+            {
+                let mut hits = self.hits.lock().unwrap_or_else(|p| p.into_inner());
+                *hits += 1;
+                if *hits < self.pause_on_hit {
+                    return HookAction::Continue;
+                }
+            }
             let (lock, condvar) = &*self.entered;
             let mut entered = lock.lock().unwrap_or_else(|p| p.into_inner());
             *entered = true;
@@ -143,9 +159,14 @@ impl PauseHooks {
             drop(entered);
             let (lock, condvar) = &*self.release;
             let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let deadline = Instant::now() + Duration::from_secs(10);
             while !*released {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
                 let (next, _) = condvar
-                    .wait_timeout(released, Duration::from_secs(10))
+                    .wait_timeout(released, remaining)
                     .unwrap_or_else(|p| p.into_inner());
                 released = next;
             }
@@ -949,6 +970,7 @@ async fn crash_scenario(
     checkpoint: Option<EngineCheckpoint>,
     witness: Option<WitnessPoint>,
     payload: Option<&str>,
+    expect_failed: bool,
 ) {
     let dir = TestDir::new(label);
     let state = dir.state();
@@ -984,24 +1006,40 @@ async fn crash_scenario(
 
     let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
     let addr2 = server2.local_addr();
-    let show = wait_card_state(addr2, &admin, &card_id, "awaiting-approval");
+    let expected_state = if expect_failed {
+        "blocked"
+    } else {
+        "awaiting-approval"
+    };
+    let show = wait_card_state(addr2, &admin, &card_id, expected_state);
     assert_eq!(show.json()["card"]["version"], 2, "{label}");
+    assert_eq!(show.json()["card"]["stage"], "spec", "{label}");
     let show_json = show.json();
     let executions = show_json["executions"].as_array().unwrap();
     assert_eq!(executions.len(), 1, "{label}");
-    assert_eq!(executions[0]["state"], "accepted", "{label}");
+    assert_eq!(
+        executions[0]["state"],
+        if expect_failed { "failed" } else { "accepted" },
+        "{label}"
+    );
     assert_eq!(
         executions[0]["dispatch_key"],
         format!("{card_id}:spec:a0:fake"),
         "{label}"
     );
     assert_eq!(executions[0]["attempt"], 0, "{label}");
-    assert!(show_json["selection_id"].is_string(), "{label}");
-    assert_eq!(
-        show_json["revision"],
-        format!("{card_id}:spec:a0:fake"),
-        "{label}"
-    );
+    if expect_failed {
+        assert!(show_json["selection_id"].is_null(), "{label}");
+        assert!(show_json["digest"].is_null(), "{label}");
+        assert!(show_json["revision"].is_null(), "{label}");
+    } else {
+        assert!(show_json["selection_id"].is_string(), "{label}");
+        assert_eq!(
+            show_json["revision"],
+            format!("{card_id}:spec:a0:fake"),
+            "{label}"
+        );
+    }
     server2.shutdown().await;
 
     let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
@@ -1010,27 +1048,52 @@ async fn crash_scenario(
     assert_eq!(cards.len(), 1, "{label}");
     assert_eq!(
         cards[0].state,
-        patrol_store::CardState::AwaitingApproval,
+        if expect_failed {
+            patrol_store::CardState::Blocked
+        } else {
+            patrol_store::CardState::AwaitingApproval
+        },
         "{label}"
     );
+    assert_eq!(cards[0].version, 2, "{label}");
     let execs = view.executions_by_card(&card_id).unwrap();
     assert_eq!(execs.len(), 1, "{label}");
-    assert_eq!(execs[0].state, ExecState::Accepted, "{label}");
+    assert_eq!(
+        execs[0].state,
+        if expect_failed {
+            ExecState::Failed
+        } else {
+            ExecState::Accepted
+        },
+        "{label}"
+    );
     let outbox = view
         .outbox_by_dispatch_key(&execs[0].dispatch_key)
         .unwrap()
         .unwrap();
     assert_eq!(outbox.status, OutboxStatus::Done, "{label}");
+    let expected_result = if expect_failed {
+        format!("fake:failed:{}", execs[0].dispatch_key)
+    } else {
+        format!("fake:accepted:{}", execs[0].dispatch_key)
+    };
     assert_eq!(
         outbox.result.as_deref(),
-        Some(format!("fake:accepted:{}", execs[0].dispatch_key).as_str()),
+        Some(expected_result.as_str()),
         "{label}"
     );
     assert_eq!(
         view.selections_for_card(&card_id).unwrap().len(),
-        1,
+        if expect_failed { 0 } else { 1 },
         "{label}"
     );
+    if expect_failed {
+        assert!(!view
+            .audit_entries()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.action == "engine.selection.create"));
+    }
     assert_eq!(
         view.requests_by_actor("u-admin").unwrap().len(),
         2,
@@ -1051,6 +1114,7 @@ fn checkpoint_sweep_recovers_every_worker_checkpoint_without_duplicates_or_orpha
             Some(EngineCheckpoint::AfterClaimCommit),
             None,
             None,
+            false,
         )
         .await;
         crash_scenario(
@@ -1058,6 +1122,7 @@ fn checkpoint_sweep_recovers_every_worker_checkpoint_without_duplicates_or_orpha
             Some(EngineCheckpoint::AfterCreatingToProvisioning),
             None,
             None,
+            false,
         )
         .await;
         crash_scenario(
@@ -1065,6 +1130,7 @@ fn checkpoint_sweep_recovers_every_worker_checkpoint_without_duplicates_or_orpha
             Some(EngineCheckpoint::AfterProvisioningToRunning),
             None,
             None,
+            false,
         )
         .await;
         crash_scenario(
@@ -1072,6 +1138,7 @@ fn checkpoint_sweep_recovers_every_worker_checkpoint_without_duplicates_or_orpha
             Some(EngineCheckpoint::BeforeEffectGate),
             None,
             None,
+            false,
         )
         .await;
         crash_scenario(
@@ -1079,14 +1146,23 @@ fn checkpoint_sweep_recovers_every_worker_checkpoint_without_duplicates_or_orpha
             Some(EngineCheckpoint::AfterEffectGate),
             None,
             None,
+            false,
         )
         .await;
-        crash_scenario("crash-mid-write", None, Some(WitnessPoint::MidWrite), None).await;
+        crash_scenario(
+            "crash-mid-write",
+            None,
+            Some(WitnessPoint::MidWrite),
+            None,
+            false,
+        )
+        .await;
         crash_scenario(
             "crash-before-link",
             None,
             Some(WitnessPoint::BeforeLink),
             None,
+            false,
         )
         .await;
         crash_scenario(
@@ -1094,6 +1170,7 @@ fn checkpoint_sweep_recovers_every_worker_checkpoint_without_duplicates_or_orpha
             Some(EngineCheckpoint::AfterRunningToCollecting),
             None,
             None,
+            false,
         )
         .await;
         crash_scenario(
@@ -1101,6 +1178,99 @@ fn checkpoint_sweep_recovers_every_worker_checkpoint_without_duplicates_or_orpha
             Some(EngineCheckpoint::AfterTerminalCommit),
             None,
             None,
+            false,
+        )
+        .await;
+    });
+}
+
+#[test]
+fn failed_payload_crash_after_hard_link_collecting_and_checkpoint_sweep_recovers_blocked() {
+    run_async(async {
+        let failed_payload = Some(r#"{"fake_outcome":"failed"}"#);
+        // (a) crash after hard_link leaves a valid failed witness + temp; boot cleanup + recovery
+        // must settle failed/blocked, never accepted/awaiting-approval/selection.
+        crash_scenario(
+            "failed-after-hard-link",
+            None,
+            Some(WitnessPoint::AfterLink),
+            failed_payload,
+            true,
+        )
+        .await;
+        // (b) crash after running->collecting commit; collecting recovery must also parse the
+        // failed witness result and settle failed/blocked without selection.
+        crash_scenario(
+            "failed-collecting",
+            Some(EngineCheckpoint::AfterRunningToCollecting),
+            None,
+            failed_payload,
+            true,
+        )
+        .await;
+        // Full worker checkpoint sweep with the failed payload; success sweep remains above.
+        crash_scenario(
+            "failed-crash-claim",
+            Some(EngineCheckpoint::AfterClaimCommit),
+            None,
+            failed_payload,
+            true,
+        )
+        .await;
+        crash_scenario(
+            "failed-crash-creating-provisioning",
+            Some(EngineCheckpoint::AfterCreatingToProvisioning),
+            None,
+            failed_payload,
+            true,
+        )
+        .await;
+        crash_scenario(
+            "failed-crash-provisioning-running",
+            Some(EngineCheckpoint::AfterProvisioningToRunning),
+            None,
+            failed_payload,
+            true,
+        )
+        .await;
+        crash_scenario(
+            "failed-crash-before-gate",
+            Some(EngineCheckpoint::BeforeEffectGate),
+            None,
+            failed_payload,
+            true,
+        )
+        .await;
+        crash_scenario(
+            "failed-crash-after-gate",
+            Some(EngineCheckpoint::AfterEffectGate),
+            None,
+            failed_payload,
+            true,
+        )
+        .await;
+        crash_scenario(
+            "failed-crash-mid-write",
+            None,
+            Some(WitnessPoint::MidWrite),
+            failed_payload,
+            true,
+        )
+        .await;
+        crash_scenario(
+            "failed-crash-before-link",
+            None,
+            Some(WitnessPoint::BeforeLink),
+            failed_payload,
+            true,
+        )
+        .await;
+        crash_scenario(
+            "failed-crash-terminal",
+            Some(EngineCheckpoint::AfterTerminalCommit),
+            None,
+            failed_payload,
+            true,
         )
         .await;
     });
@@ -2595,4 +2765,374 @@ fn retry_initiator_comes_from_retry_request_and_worker_audits_are_system() {
         drop(view);
         drop(store);
     });
+}
+
+#[test]
+fn stop_with_terminal_execution_id_rejected_while_active_and_active_stop_cancels() {
+    run_async(async {
+        // Scenario 1: a0 failed, retry creates active a1 (paused before effect gate). Stop citing
+        // old terminal a0 (or divergent id) -> 409 execution_mismatch with no card/exec/outbox/
+        // audit/request changes; releasing worker lets a1 continue to accepted/selection.
+        let dir = TestDir::new("stop-sequential-execs-reject");
+        let state = dir.state();
+        seed_admin(&state);
+        let hooks = Arc::new(PauseHooks::nth(
+            PausePoint::Checkpoint(EngineCheckpoint::BeforeEffectGate),
+            2,
+        ));
+        let mut config = ServerConfig::new(&state, 0);
+        config.hooks = hooks.clone();
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let card = add_card(
+            addr,
+            &admin,
+            "add-stop-seq",
+            "STOPSEQ",
+            Some(r#"{"fake_fail_attempt":0}"#),
+        );
+        assert_eq!(
+            post_json(
+                addr,
+                &admin,
+                &format!("/api/cards/{card}/start"),
+                r#"{"request_id":"start-seq","expected_version":0}"#
+            )
+            .status,
+            200
+        );
+        let blocked = wait_card_state(addr, &admin, &card, "blocked");
+        let a0 = blocked.json()["executions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(blocked.json()["executions"][0]["state"], "failed");
+        let retried = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card}/retry"),
+            r#"{"request_id":"retry-seq","expected_version":2}"#,
+        );
+        assert_eq!(retried.status, 200, "{}", retried.body_text());
+        let a1 = retried.json()["execution"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(a0, a1);
+        hooks.wait_entered();
+
+        // Both a0 (terminal) and a1 (non-terminal running) exist; stop must target a1.
+        let stop_old = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card}/stop"),
+            &format!(r#"{{"request_id":"stop-old","expected_version":3,"execution_id":"{a0}"}}"#),
+        );
+        assert_eq!(stop_old.status, 409, "{}", stop_old.body_text());
+        assert_eq!(stop_old.json()["error"]["code"], "execution_mismatch");
+        assert_eq!(stop_old.json()["card"]["id"], card.as_str());
+        assert_eq!(stop_old.json()["card"]["state"], "running");
+        assert_eq!(stop_old.json()["card"]["version"], 3);
+        let stop_divergent = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card}/stop"),
+            r#"{"request_id":"stop-divergent","expected_version":3,"execution_id":"exec_missing"}"#,
+        );
+        assert_eq!(stop_divergent.status, 409, "{}", stop_divergent.body_text());
+        assert_eq!(stop_divergent.json()["error"]["code"], "execution_mismatch");
+        let unchanged = get_json(addr, &admin, &format!("/api/cards/{card}"));
+        assert_eq!(unchanged.json()["card"]["state"], "running");
+        assert_eq!(unchanged.json()["card"]["version"], 3);
+        assert_eq!(unchanged.json()["card"]["attempt"], 1);
+        let unchanged_execs = unchanged.json()["executions"].as_array().unwrap().clone();
+        assert_eq!(unchanged_execs.len(), 2);
+        assert_eq!(unchanged_execs[0]["id"], a0.as_str());
+        assert_eq!(unchanged_execs[0]["state"], "failed");
+        assert_eq!(unchanged_execs[1]["id"], a1.as_str());
+        assert_eq!(unchanged_execs[1]["state"], "running");
+        assert!(unchanged.json()["selection_id"].is_null());
+
+        // Release the worker: a1 continues and finishes accepted with a current selection.
+        hooks.release();
+        let awaiting = wait_card_state(addr, &admin, &card, "awaiting-approval");
+        assert_eq!(awaiting.json()["card"]["version"], 4);
+        let awaiting_json = awaiting.json();
+        let awaiting_execs = awaiting_json["executions"].as_array().unwrap();
+        assert_eq!(awaiting_execs.len(), 2);
+        assert_eq!(awaiting_execs[1]["id"], a1.as_str());
+        assert_eq!(awaiting_execs[1]["state"], "accepted");
+        assert!(awaiting_json["selection_id"].is_string());
+        // With no non-terminal execution left, stop of awaiting-approval may cite the terminal
+        // a1 and stops the card per the normal rule (execution stays accepted).
+        let stopped_terminal = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card}/stop"),
+            &format!(
+                r#"{{"request_id":"stop-terminal","expected_version":4,"execution_id":"{a1}"}}"#
+            ),
+        );
+        assert_eq!(
+            stopped_terminal.status,
+            200,
+            "{}",
+            stopped_terminal.body_text()
+        );
+        assert_eq!(stopped_terminal.json()["card"]["state"], "stopped");
+        assert_eq!(stopped_terminal.json()["card"]["version"], 5);
+        assert_eq!(stopped_terminal.json()["execution"]["id"], a1.as_str());
+        assert_eq!(stopped_terminal.json()["execution"]["state"], "accepted");
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        assert_eq!(
+            view.audit_entries()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.action == "card.stop" && entry.result == "ok")
+                .count(),
+            1,
+            "only the valid stop writes a success audit; rejected stop ids wrote none"
+        );
+        assert_eq!(
+            view.requests_by_actor("u-admin")
+                .unwrap()
+                .iter()
+                .filter(|request| request.action == "card.stop")
+                .count(),
+            1,
+            "rejected stop requests are not persisted"
+        );
+        let execs = view.executions_by_card(&card).unwrap();
+        assert_eq!(execs.len(), 2);
+        assert_eq!(execs[0].state, ExecState::Failed);
+        assert_eq!(execs[1].state, ExecState::Accepted);
+        drop(view);
+        drop(store);
+
+        // Scenario 2: a1 active paused; stop citing a1 cancels a1/outbox and stops card; release
+        // worker publishes no witness and leaves no orphan running execution.
+        let dir = TestDir::new("stop-active-a1-cancels");
+        let state = dir.state();
+        seed_admin(&state);
+        let hooks = Arc::new(PauseHooks::nth(
+            PausePoint::Checkpoint(EngineCheckpoint::BeforeEffectGate),
+            2,
+        ));
+        let mut config = ServerConfig::new(&state, 0);
+        config.hooks = hooks.clone();
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let card = add_card(
+            addr,
+            &admin,
+            "add-stop-a1",
+            "STOPA1",
+            Some(r#"{"fake_fail_attempt":0}"#),
+        );
+        assert_eq!(
+            post_json(
+                addr,
+                &admin,
+                &format!("/api/cards/{card}/start"),
+                r#"{"request_id":"start-a1","expected_version":0}"#
+            )
+            .status,
+            200
+        );
+        let blocked = wait_card_state(addr, &admin, &card, "blocked");
+        let a0 = blocked.json()["executions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let retried = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card}/retry"),
+            r#"{"request_id":"retry-a1","expected_version":2}"#,
+        );
+        assert_eq!(retried.status, 200, "{}", retried.body_text());
+        let a1 = retried.json()["execution"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        hooks.wait_entered();
+        let stop_a1 = post_json(
+            addr,
+            &admin,
+            &format!("/api/cards/{card}/stop"),
+            &format!(r#"{{"request_id":"stop-a1","expected_version":3,"execution_id":"{a1}"}}"#),
+        );
+        assert_eq!(stop_a1.status, 200, "{}", stop_a1.body_text());
+        assert_eq!(stop_a1.json()["card"]["state"], "stopped");
+        assert_eq!(stop_a1.json()["card"]["version"], 4);
+        assert_eq!(stop_a1.json()["execution"]["id"], a1.as_str());
+        assert_eq!(stop_a1.json()["execution"]["state"], "cancelled");
+        hooks.release();
+        std::thread::sleep(Duration::from_millis(150));
+        let after = get_json(addr, &admin, &format!("/api/cards/{card}"));
+        assert_eq!(after.json()["card"]["state"], "stopped");
+        assert_eq!(after.json()["card"]["version"], 4);
+        let after_execs = after.json()["executions"].as_array().unwrap().clone();
+        assert_eq!(after_execs.len(), 2);
+        assert_eq!(after_execs[0]["id"], a0.as_str());
+        assert_eq!(after_execs[0]["state"], "failed");
+        assert_eq!(after_execs[1]["id"], a1.as_str());
+        assert_eq!(after_execs[1]["state"], "cancelled");
+        assert!(after.json()["selection_id"].is_null());
+        let (finals, temps) = final_witness_entries(&state);
+        assert_eq!(
+            (finals, temps),
+            (1, 0),
+            "only the failed a0 witness exists; cancelled a1 publishes no effect"
+        );
+        let effects = state.join("fake-effects");
+        assert!(!effects
+            .join(patrol_store::sha256_hex(
+                format!("{card}:spec:a1:fake").as_bytes()
+            ))
+            .exists());
+        server.shutdown().await;
+        let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
+        let view = store.read_view().unwrap();
+        let execs = view.executions_by_card(&card).unwrap();
+        assert_eq!(execs.len(), 2);
+        assert_eq!(execs[0].state, ExecState::Failed);
+        assert_eq!(execs[1].state, ExecState::Cancelled);
+        let a0_key = format!("{card}:spec:a0:fake");
+        let a1_key = format!("{card}:spec:a1:fake");
+        let a0_outbox = view.outbox_by_dispatch_key(&a0_key).unwrap().unwrap();
+        assert_eq!(a0_outbox.status, OutboxStatus::Done);
+        assert_eq!(
+            a0_outbox.result.as_deref(),
+            Some(format!("fake:failed:{a0_key}").as_str())
+        );
+        let a1_outbox = view.outbox_by_dispatch_key(&a1_key).unwrap().unwrap();
+        assert_eq!(a1_outbox.status, OutboxStatus::Done);
+        assert_eq!(a1_outbox.result.as_deref(), Some("cancelled"));
+        assert!(view.selections_for_card(&card).unwrap().is_empty());
+        assert!(!view
+            .audit_entries()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.action == "engine.selection.create"));
+        drop(view);
+        drop(store);
+    });
+}
+
+#[test]
+fn recovery_valid_checksum_with_unparseable_fake_result_stays_uncertain() {
+    use patrol_server::hooks::NoopHooks;
+    use patrol_server::witness::EffectWitness;
+    use patrol_server::EngineCore;
+    use std::sync::Arc;
+
+    let dir = TestDir::new("recovery-invalid-result-parse");
+    let state = dir.state();
+    seed_admin(&state);
+    let uid = dir.uid();
+    let now = 1_700_000_000_000_i64;
+    let card_id = "card_bad_result";
+    let dispatch_key = format!("{card_id}:spec:a0:fake");
+    let execution_id = "exec_bad_result";
+    {
+        let store = Store::open(StoreConfig::new(&state), now).unwrap();
+        let actor = patrol_store::ActorContext::new(
+            "system",
+            patrol_store::ActorKind::System,
+            patrol_store::Origin::System,
+        );
+        let card_id_owned = card_id.to_string();
+        let dispatch_key_owned = dispatch_key.clone();
+        let execution_id_owned = execution_id.to_string();
+        store
+            .write(actor, now, move |txn| {
+                let mut card = patrol_store::NewCard::new(
+                    card_id_owned.clone(),
+                    "repo",
+                    "BADRES",
+                    patrol_store::CardKind::Card,
+                );
+                card.title = "T".to_string();
+                card.state = patrol_store::CardState::Running;
+                card.stage = Some(patrol_store::Stage::Spec);
+                card.attempt = Some(0);
+                card.version = 1;
+                let card_audit =
+                    patrol_store::AuditRecord::new("aud-bad-card", "card.seed", "card", "ok");
+                txn.create_card(&card_audit, card)?;
+                let exec_audit = patrol_store::AuditRecord::new(
+                    "aud-bad-exec",
+                    "engine.seed",
+                    "execution",
+                    "ok",
+                );
+                txn.create_execution(
+                    &exec_audit,
+                    patrol_store::NewExecution {
+                        id: execution_id_owned,
+                        card_id: card_id_owned,
+                        stage: patrol_store::Stage::Spec,
+                        slot: "fake".to_string(),
+                        harness: "fake".to_string(),
+                        model: "fake".to_string(),
+                        attempt: 0,
+                        infra_retry: 0,
+                        result_status: None,
+                        candidate_sha: None,
+                        state: ExecState::Running,
+                        dispatch_key: dispatch_key_owned.clone(),
+                    },
+                )?;
+                let out_audit =
+                    patrol_store::AuditRecord::new("aud-bad-out", "engine.seed", "outbox", "ok");
+                txn.enqueue_outbox(
+                    &out_audit,
+                    patrol_store::NewOutbox {
+                        id: "out_bad_result".to_string(),
+                        dispatch_key: dispatch_key_owned,
+                        effect_type: "fake".to_string(),
+                        payload: "{}".to_string(),
+                    },
+                )?;
+                let claim_audit =
+                    patrol_store::AuditRecord::new("aud-bad-claim", "engine.seed", "outbox", "ok");
+                txn.claim_outbox(&claim_audit, "out_bad_result", "oldinst:1", 600_000)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    // A checksummed record whose result is not a canonical fake accepted/failed result is
+    // published (the witness layer checks integrity/length, settlement must parse the result).
+    let witness = EffectWitness::new(&state, uid);
+    let published = witness
+        .publish(&dispatch_key, execution_id, "garbage-result", &NoopHooks)
+        .unwrap();
+    assert!(matches!(
+        published,
+        patrol_server::witness::PublishOutcome::Published(_)
+    ));
+    let store = Arc::new(Store::open(StoreConfig::new(&state), now + 10).unwrap());
+    let engine =
+        EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 2_000).unwrap();
+    let report = engine.recover_on_boot(now + 11).unwrap();
+    assert_eq!(report.uncertain, 1, "{report:?}");
+    let view = store.read_view().unwrap();
+    let card = view.card_by_id(card_id).unwrap().unwrap();
+    assert_eq!(card.state, patrol_store::CardState::Running);
+    assert_eq!(card.version, 1);
+    let exec = view
+        .execution_by_dispatch_key(&dispatch_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exec.state, ExecState::Uncertain);
+    let outbox = view.outbox_by_dispatch_key(&dispatch_key).unwrap().unwrap();
+    assert_eq!(outbox.status, OutboxStatus::Uncertain);
+    assert!(view.selections_for_card(card_id).unwrap().is_empty());
+    drop(view);
+    drop(store);
 }

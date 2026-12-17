@@ -177,8 +177,8 @@ only by `patrol-cli`.
   not queued; validation errors return a generic `validation failed` (no SQLite constraint/trigger
   text); explicit JSON errors map `AuthError::status_code` (401/403/404/409/429/500/503), and
   `StoreError::Busy` 503 includes `Retry-After: 1`; only the closed 409 codes
-  `request_mismatch`/`version_mismatch`/`invalid_transition`/`execution_active`/`execution_uncertain`
-  are emitted from typed pre-checks (no text matching on `StoreError::Conflict`).
+  `request_mismatch`/`version_mismatch`/`invalid_transition`/`execution_active`/`execution_uncertain`/
+  `execution_mismatch` are emitted from typed pre-checks (no text matching on `StoreError::Conflict`).
 - Routes: `GET /api/health` (valid canonical Host only, no auth, exact `{"status":"ok"}`);
   `POST /api/auth/login` (web: JSON/Host/exact Origin, rotates prior session cookie, sets
   `patrol_session_<port>` host-only HttpOnly SameSite=Strict, returns derived CSRF, never emits PAT);
@@ -246,7 +246,12 @@ only by `patrol-cli`.
     effect gate it stops the card (`Stop`, version+1) and cancels a non-terminal active execution
     (`cancelled`) with outbox `done` result `"cancelled"` in the same transaction; `awaiting-approval`
     may be stopped; an `uncertain` execution/outbox remains `uncertain` while the card becomes
-    `stopped` (stopping never invents a second effect). `POST /api/cards/{id}/approve` (`card.approve`)
+    `stopped` (stopping never invents a second effect). When the card has any non-terminal
+    execution, a supplied `execution_id` must identify that execution: citing an old terminal
+    execution or a divergent id returns 409 `execution_mismatch` before any write, leaving
+    card/executions/outbox/audit/request untouched so the active execution is never orphaned;
+    when no non-terminal execution exists, stop follows the normal card-state rule (an existing
+    terminal id may be cited and is echoed in the response). `POST /api/cards/{id}/approve` (`card.approve`)
     requires `expected_version`, current `selection_id` and `digest`; under `AuthService` `Action::Approve`
     it applies kernel `Approve(selection_id)` + `FinishStage(done)` with a single card update
     (`done`, version+1), approves the selection bound to the current accepted execution of the
@@ -289,17 +294,22 @@ only by `patrol-cli`.
     temporarily, then boot cleanup restores nlink=1 and settles accepted/one effect/doctor ok), then
     every claimed outbox from a previous instance (regardless of future lease) follows the rev.3 table:
     `intent/creating/provisioning` -> requeue pending preserving execution state; `running` with absent
-    witness -> requeue to publish once, valid witness -> full accepted settlement, indeterminate ->
-    `uncertain`; `collecting` valid -> settlement, absent/indeterminate -> `uncertain`; terminal
+    witness -> requeue to publish once; valid witness result is parsed strictly
+    (`fake:accepted:<dispatch_key>` -> full accepted settlement with selection;
+    `fake:failed:<dispatch_key>` -> failed settlement: execution failed, outbox done/failed,
+    card blocked via `FinishStage(blocked)`, zero selections), while an unparseable result or
+    indeterminate witness -> `uncertain`; `collecting` valid uses the same parsed accepted/failed
+    settlement, absent/indeterminate -> `uncertain`; terminal
     `accepted/failed/cancelled` + claimed outbox -> close outbox done/result without effect;
     `uncertain` is never auto-claimed or retried (no resolution route in R1.6; declared R2.1 limit).
     After boot/periodic reconciliation there is zero orphan `running` and at most one witness per
     dispatch key.
   - Crash tests use in-process `EngineHooks` checkpoints (start/retry/stop/approve commits, every
-    worker step, gate pause before/after, witness mid-write/before-link/after-link, recovery
-    before/after step) closing/reopening Store, plus a real child-process SIGKILL test with READY pipe
-    at the hardlink window; production `ServerConfig::new` uses `NoopHooks` and the production binary
-    has no environment failpoints.
+    worker step with both accepted and failed payload sweeps, gate pause before/after, witness
+    mid-write/before-link/after-link, recovery before/after step) closing/reopening Store, plus
+    real child-process SIGKILL tests with READY pipe at mid-write, before-link, after-link valid
+    and after-link corrupted-final windows; production `ServerConfig::new` uses `NoopHooks` and the
+    production binary has no environment failpoints.
   - Known boundaries: admin business routes/online admin CLI/SSE are R1.6.3; explicit `uncertain`
     resolution, full Spec engine and external outbox are R2.1; ACL/OIDC/2FA/TLS/Unix socket/PTY,
     paid model calls, and frozen `0001`/kernel/contracts/conformance/proof/.github changes are out of

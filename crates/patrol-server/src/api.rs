@@ -1391,21 +1391,39 @@ fn handle_stop_card(state: &AppState, request: &WireRequest, now: i64) -> ApiRes
                 }
             };
             let executions = txn.executions_by_card(&card_id_effect)?;
+            let non_terminal: Vec<&Execution> = executions
+                .iter()
+                .filter(|item| !item.state.is_terminal())
+                .collect();
             let target: Option<Execution> = match execution_id_filter.as_deref() {
-                Some(requested) => match executions.iter().find(|item| item.id == requested) {
-                    Some(execution) => Some(execution.clone()),
-                    None => {
-                        return Ok(CommandResult::Conflict {
-                            code: ConflictCode::InvalidTransition,
-                            card: Some(Box::new(card)),
-                        });
+                Some(requested) => {
+                    if !non_terminal.is_empty() {
+                        // When an execution is still active/uncertain on the card, a cited
+                        // execution_id must identify that non-terminal execution; citing an old
+                        // terminal execution (or a divergent id) is rejected before any write so
+                        // the active execution is never orphaned by a stop.
+                        match non_terminal.iter().find(|item| item.id == requested) {
+                            Some(execution) => Some((*execution).clone()),
+                            None => {
+                                return Ok(CommandResult::Conflict {
+                                    code: ConflictCode::ExecutionMismatch,
+                                    card: Some(Box::new(card)),
+                                });
+                            }
+                        }
+                    } else {
+                        match executions.iter().find(|item| item.id == requested) {
+                            Some(execution) => Some(execution.clone()),
+                            None => {
+                                return Ok(CommandResult::Conflict {
+                                    code: ConflictCode::InvalidTransition,
+                                    card: Some(Box::new(card)),
+                                });
+                            }
+                        }
                     }
-                },
-                None => executions
-                    .iter()
-                    .rev()
-                    .find(|item| !item.state.is_terminal())
-                    .cloned(),
+                }
+                None => non_terminal.last().map(|item| (*item).clone()),
             };
             txn.set_request_id(&request_id)?;
             let mut updated_execution: Option<Execution> = None;
@@ -1779,6 +1797,7 @@ enum ConflictCode {
     InvalidTransition,
     ExecutionActive,
     ExecutionUncertain,
+    ExecutionMismatch,
 }
 
 impl ConflictCode {
@@ -1789,6 +1808,7 @@ impl ConflictCode {
             ConflictCode::InvalidTransition => "invalid_transition",
             ConflictCode::ExecutionActive => "execution_active",
             ConflictCode::ExecutionUncertain => "execution_uncertain",
+            ConflictCode::ExecutionMismatch => "execution_mismatch",
         }
     }
 }
