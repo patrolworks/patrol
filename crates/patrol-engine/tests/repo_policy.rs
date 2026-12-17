@@ -39,6 +39,7 @@ fn strip_yaml_comment(line: &str) -> &str {
 }
 
 const ALLOWED_PLATFORM_GUARD: &str = "if: runner.os == 'Linux'";
+const ALLOWED_PLATFORM_GUARD_LINE: &str = "        if: runner.os == 'Linux'";
 
 fn ci_policy_violations(workflow: &str) -> Vec<String> {
     let mut violations = Vec::new();
@@ -71,9 +72,9 @@ fn ci_policy_violations(workflow: &str) -> Vec<String> {
             .or_else(|| key_candidate.strip_prefix("'if'"))
             .or_else(|| key_candidate.strip_prefix("if"));
         if let Some(rest) = unquoted {
-            if rest.trim_start().starts_with(':') && raw_trimmed != ALLOWED_PLATFORM_GUARD {
+            if rest.trim_start().starts_with(':') && raw != ALLOWED_PLATFORM_GUARD_LINE {
                 violations.push(format!(
-                    "line {}: any if condition is forbidden in ci.yml except the exact platform guard (found: {raw_trimmed})",
+                    "line {}: any if condition is forbidden in ci.yml except the exact 8-space step-level platform guard (found: {raw_trimmed})",
                     index + 1
                 ));
             }
@@ -116,7 +117,7 @@ fn ci_step_blocks(workflow: &str) -> Vec<(String, Vec<String>)> {
         if let Some((_, attrs)) = steps.last_mut() {
             if let Some(rest) = raw.strip_prefix("        ") {
                 if !rest.is_empty() && !rest.starts_with(' ') {
-                    attrs.push(rest.trim_end().to_string());
+                    attrs.push(rest.to_string());
                 }
             }
         }
@@ -165,8 +166,8 @@ fn ci_platform_guard_violations(workflow: &str) -> Vec<String> {
         let guards: Vec<&str> = attrs
             .iter()
             .filter_map(|attr| -> Option<&str> {
-                let raw_trimmed = attr.trim();
-                let code = strip_yaml_comment(attr).trim();
+                let raw_attr = attr.as_str();
+                let code = strip_yaml_comment(raw_attr).trim();
                 let compact: String = code
                     .chars()
                     .filter(|ch| !ch.is_whitespace())
@@ -177,7 +178,7 @@ fn ci_platform_guard_violations(workflow: &str) -> Vec<String> {
                     .strip_prefix("\"if\"")
                     .or_else(|| key_candidate.strip_prefix("'if'"))
                     .or_else(|| key_candidate.strip_prefix("if"));
-                unquoted.and_then(|rest| rest.trim_start().starts_with(':').then_some(raw_trimmed))
+                unquoted.and_then(|rest| rest.trim_start().starts_with(':').then_some(raw_attr))
             })
             .collect();
         if *linux_only {
@@ -441,6 +442,25 @@ fn ci_workflow_enforces_the_quality_matrix_and_scanners() {
         1,
     );
     assert!(!ci_platform_guard_violations(&behavior_guard).is_empty());
+    let trailing_guard = workflow.replacen(
+        "        if: runner.os == 'Linux'",
+        "        if: runner.os == 'Linux' ",
+        1,
+    );
+    assert!(!ci_platform_guard_violations(&trailing_guard).is_empty());
+    assert!(!ci_policy_violations(&trailing_guard).is_empty());
+    // Job-level guard at 4 spaces (and every non-step indentation) is refused even when the
+    // text equals the allowed guard; only the exact 8-space step-level line is allowed.
+    let job_level_guard = "jobs:\n  check:\n    if: runner.os == 'Linux'\n    steps:\n      - name: Checkout\n        run: x\n";
+    let job_violations = ci_policy_violations(job_level_guard);
+    assert!(
+        job_violations
+            .iter()
+            .any(|violation| violation.contains("step-level platform guard")),
+        "{job_violations:?}"
+    );
+    let step_level_guard = "jobs:\n  check:\n    steps:\n      - name: Checkout\n        if: runner.os == 'Linux'\n        run: x\n";
+    assert!(ci_policy_violations(step_level_guard).is_empty());
 }
 
 #[test]
@@ -483,6 +503,72 @@ fn ci_policy_rejects_disabled_or_soft_steps() {
             "any if condition",
         ),
         ("        runs-on: [self-hosted, linux]\n", "self-hosted"),
+        ("  if: runner.os == 'Linux'\n", "step-level platform guard"),
+        (
+            "    if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "      if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "       if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "         if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "      - if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        - if: runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        ("\tif: runner.os == 'Linux'\n", "step-level platform guard"),
+        (
+            "        if:  runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'Linux' \n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'Linux'\t\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'Linux' # trailing\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'Linux' && false\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: runner.os == 'MacOS'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        \"if\": runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if : runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
+        (
+            "        if: ${{ runner.os == 'Linux' }}\n",
+            "any if condition",
+        ),
+        (
+            "        if: >-\n          runner.os == 'Linux'\n",
+            "step-level platform guard",
+        ),
     ] {
         let violations = ci_policy_violations(synthetic);
         assert!(
