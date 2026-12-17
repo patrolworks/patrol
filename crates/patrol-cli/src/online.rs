@@ -1060,7 +1060,7 @@ pub fn admin_user_role(
     let mut fields = serde_json::Map::new();
     fields.insert("role".to_string(), Value::String(role.to_string()));
     let body = admin_mutation_body(&request_id, fields);
-    let path = format!("/api/admin/users/{}/role", percent_encode(user_id));
+    let path = format!("/api/admin/user/{}/role", percent_encode(user_id));
     let result = send_admin(
         ctx,
         target,
@@ -1086,7 +1086,7 @@ pub fn admin_user_disable(
     require_non_empty("user-id", user_id)?;
     let request_id = admin_request_id(request_id)?;
     let body = admin_mutation_body(&request_id, serde_json::Map::new());
-    let path = format!("/api/admin/users/{}/disable", percent_encode(user_id));
+    let path = format!("/api/admin/user/{}/disable", percent_encode(user_id));
     let result = send_admin(
         ctx,
         target,
@@ -1113,7 +1113,7 @@ pub fn admin_user_revoke_sessions(
     let request_id = admin_request_id(request_id)?;
     let body = admin_mutation_body(&request_id, serde_json::Map::new());
     let path = format!(
-        "/api/admin/users/{}/sessions/revoke",
+        "/api/admin/user/{}/sessions/revoke",
         percent_encode(user_id)
     );
     let result = send_admin(
@@ -1141,7 +1141,7 @@ pub fn admin_user_revoke_tokens(
     require_non_empty("user-id", user_id)?;
     let request_id = admin_request_id(request_id)?;
     let body = admin_mutation_body(&request_id, serde_json::Map::new());
-    let path = format!("/api/admin/users/{}/tokens/revoke", percent_encode(user_id));
+    let path = format!("/api/admin/user/{}/tokens/revoke", percent_encode(user_id));
     let result = send_admin(
         ctx,
         target,
@@ -1226,7 +1226,7 @@ pub fn admin_token_create(
         fields.insert("expires_at".to_string(), Value::from(expires_at));
     }
     let body = admin_mutation_body(&request_id, fields);
-    let path = format!("/api/admin/users/{}/tokens", percent_encode(user_id));
+    let path = format!("/api/admin/user/{}/tokens", percent_encode(user_id));
     let result = send_admin(
         ctx,
         target,

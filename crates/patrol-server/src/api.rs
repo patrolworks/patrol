@@ -1121,21 +1121,19 @@ fn handle_admin_sync(state: &AppState, request: &WireRequest, now: i64) -> ApiRe
         ("POST", "/api/admin/users") => handle_admin_user_create(state, request, now),
         ("GET", "/api/admin/sessions") => handle_admin_sessions_list(state, request, now),
         ("GET", "/api/admin/tokens") => handle_admin_tokens_list(state, request, now),
-        ("POST", path) if admin_path_id(path, "/api/admin/users/", "/role").is_some() => {
+        ("POST", path) if admin_path_id(path, "/api/admin/user/", "/role").is_some() => {
             handle_admin_user_role(state, request, now)
         }
-        ("POST", path) if admin_path_id(path, "/api/admin/users/", "/disable").is_some() => {
+        ("POST", path) if admin_path_id(path, "/api/admin/user/", "/disable").is_some() => {
             handle_admin_user_disable(state, request, now)
         }
-        ("POST", path)
-            if admin_path_id(path, "/api/admin/users/", "/sessions/revoke").is_some() =>
-        {
+        ("POST", path) if admin_path_id(path, "/api/admin/user/", "/sessions/revoke").is_some() => {
             handle_admin_user_revoke_sessions(state, request, now)
         }
-        ("POST", path) if admin_path_id(path, "/api/admin/users/", "/tokens/revoke").is_some() => {
+        ("POST", path) if admin_path_id(path, "/api/admin/user/", "/tokens/revoke").is_some() => {
             handle_admin_user_revoke_tokens(state, request, now)
         }
-        ("POST", path) if admin_path_id(path, "/api/admin/users/", "/tokens").is_some() => {
+        ("POST", path) if admin_path_id(path, "/api/admin/user/", "/tokens").is_some() => {
             handle_admin_token_create(state, request, now)
         }
         ("POST", path) if admin_path_id(path, "/api/admin/sessions/", "/revoke").is_some() => {
@@ -1148,11 +1146,11 @@ fn handle_admin_sync(state: &AppState, request: &WireRequest, now: i64) -> ApiRe
             let known = matches!(
                 request.path.as_str(),
                 "/api/admin/users" | "/api/admin/sessions" | "/api/admin/tokens"
-            ) || admin_path_id(&request.path, "/api/admin/users/", "/role").is_some()
-                || admin_path_id(&request.path, "/api/admin/users/", "/disable").is_some()
-                || admin_path_id(&request.path, "/api/admin/users/", "/sessions/revoke").is_some()
-                || admin_path_id(&request.path, "/api/admin/users/", "/tokens/revoke").is_some()
-                || admin_path_id(&request.path, "/api/admin/users/", "/tokens").is_some()
+            ) || admin_path_id(&request.path, "/api/admin/user/", "/role").is_some()
+                || admin_path_id(&request.path, "/api/admin/user/", "/disable").is_some()
+                || admin_path_id(&request.path, "/api/admin/user/", "/sessions/revoke").is_some()
+                || admin_path_id(&request.path, "/api/admin/user/", "/tokens/revoke").is_some()
+                || admin_path_id(&request.path, "/api/admin/user/", "/tokens").is_some()
                 || admin_path_id(&request.path, "/api/admin/sessions/", "/revoke").is_some()
                 || admin_path_id(&request.path, "/api/admin/tokens/", "/revoke").is_some();
             if known {
@@ -1306,7 +1304,7 @@ fn handle_admin_user_role(state: &AppState, request: &WireRequest, now: i64) -> 
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/role") else {
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/user/", "/role") else {
         return error_response(404, "not_found", "not found");
     };
     let body: AdminRoleBody = match parse_json(&request.body) {
@@ -1326,7 +1324,7 @@ fn handle_admin_user_role(state: &AppState, request: &WireRequest, now: i64) -> 
     };
     let canonical = match canonical_admin(
         "POST",
-        format!("/api/admin/users/{user_id}/role"),
+        format!("/api/admin/user/{user_id}/role"),
         &[
             ("request_id", body.request_id.clone()),
             ("role", body.role.clone()),
@@ -1394,7 +1392,7 @@ fn handle_admin_user_disable(state: &AppState, request: &WireRequest, now: i64) 
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/disable") else {
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/user/", "/disable") else {
         return error_response(404, "not_found", "not found");
     };
     let body = match admin_request_only_body(request) {
@@ -1407,7 +1405,7 @@ fn handle_admin_user_disable(state: &AppState, request: &WireRequest, now: i64) 
     };
     let canonical = match canonical_admin(
         "POST",
-        format!("/api/admin/users/{user_id}/disable"),
+        format!("/api/admin/user/{user_id}/disable"),
         &[("request_id", body.request_id.clone())],
     ) {
         Ok(text) => text,
@@ -1468,8 +1466,7 @@ fn handle_admin_user_revoke_sessions(
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/sessions/revoke")
-    else {
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/user/", "/sessions/revoke") else {
         return error_response(404, "not_found", "not found");
     };
     let body = match admin_request_only_body(request) {
@@ -1482,7 +1479,7 @@ fn handle_admin_user_revoke_sessions(
     };
     let canonical = match canonical_admin(
         "POST",
-        format!("/api/admin/users/{user_id}/sessions/revoke"),
+        format!("/api/admin/user/{user_id}/sessions/revoke"),
         &[("request_id", body.request_id.clone())],
     ) {
         Ok(text) => text,
@@ -1544,7 +1541,7 @@ fn handle_admin_user_revoke_tokens(
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/tokens/revoke") else {
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/user/", "/tokens/revoke") else {
         return error_response(404, "not_found", "not found");
     };
     let body = match admin_request_only_body(request) {
@@ -1557,7 +1554,7 @@ fn handle_admin_user_revoke_tokens(
     };
     let canonical = match canonical_admin(
         "POST",
-        format!("/api/admin/users/{user_id}/tokens/revoke"),
+        format!("/api/admin/user/{user_id}/tokens/revoke"),
         &[("request_id", body.request_id.clone())],
     ) {
         Ok(text) => text,
@@ -1615,7 +1612,7 @@ fn handle_admin_token_create(state: &AppState, request: &WireRequest, now: i64) 
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let Some(user_id) = admin_path_id(&request.path, "/api/admin/users/", "/tokens") else {
+    let Some(user_id) = admin_path_id(&request.path, "/api/admin/user/", "/tokens") else {
         return error_response(404, "not_found", "not found");
     };
     let body: AdminCreateTokenBody = match parse_json(&request.body) {
@@ -1659,7 +1656,7 @@ fn handle_admin_token_create(state: &AppState, request: &WireRequest, now: i64) 
     };
     let canonical = match canonical_admin(
         "POST",
-        format!("/api/admin/users/{user_id}/tokens"),
+        format!("/api/admin/user/{user_id}/tokens"),
         &[
             ("request_id", body.request_id.clone()),
             ("label", body.label.clone()),

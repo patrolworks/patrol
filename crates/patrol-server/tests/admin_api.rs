@@ -397,7 +397,7 @@ fn admin_user_create_lifecycle_role_disable_replay_and_last_admin_guard() {
         assert!(found["password"].is_null());
 
         // Role change + replay + mismatch.
-        let role_path = format!("/api/admin/users/{new_id}/role");
+        let role_path = format!("/api/admin/user/{new_id}/role");
         let role_body = r#"{"request_id":"admin-role-op","role":"viewer"}"#;
         let role = admin_post(addr, &role_path, &admin_pat, &key, role_body);
         assert_eq!(role.status, 200, "{}", role.body_text());
@@ -476,7 +476,7 @@ fn admin_user_create_lifecycle_role_disable_replay_and_last_admin_guard() {
         assert_eq!(promote.json()["user"]["role"], "operator");
 
         // Disable + replay + mismatch across endpoint/request id.
-        let disable_path = format!("/api/admin/users/{new_id}/disable");
+        let disable_path = format!("/api/admin/user/{new_id}/disable");
         let disable_body = r#"{"request_id":"admin-disable-op"}"#;
         let disabled = admin_post(addr, &disable_path, &admin_pat, &key, disable_body);
         assert_eq!(disabled.status, 200, "{}", disabled.body_text());
@@ -528,7 +528,7 @@ fn admin_user_create_lifecycle_role_disable_replay_and_last_admin_guard() {
         // Last active admin guard: demoting/disabling u-admin is denied + audited.
         let self_role = admin_post(
             addr,
-            "/api/admin/users/u-admin/role",
+            "/api/admin/user/u-admin/role",
             &admin_pat,
             &key,
             r#"{"request_id":"admin-demote-self","role":"operator"}"#,
@@ -537,7 +537,7 @@ fn admin_user_create_lifecycle_role_disable_replay_and_last_admin_guard() {
         assert_eq!(self_role.json()["error"]["code"], "forbidden");
         let self_disable = admin_post(
             addr,
-            "/api/admin/users/u-admin/disable",
+            "/api/admin/user/u-admin/disable",
             &admin_pat,
             &key,
             r#"{"request_id":"admin-disable-self"}"#,
@@ -691,7 +691,7 @@ fn admin_sessions_tokens_pat_replay_revoke_and_no_secret_persistence() {
         let revoke_all_body = r#"{"request_id":"admin-revoke-user-sessions"}"#;
         let revoke_all = admin_post(
             addr,
-            "/api/admin/users/u-operator/sessions/revoke",
+            "/api/admin/user/u-operator/sessions/revoke",
             &admin_pat,
             &key,
             revoke_all_body,
@@ -701,7 +701,7 @@ fn admin_sessions_tokens_pat_replay_revoke_and_no_secret_persistence() {
         assert_eq!(revoke_all.json()["revoked"], 1);
         let replay = admin_post(
             addr,
-            "/api/admin/users/u-operator/sessions/revoke",
+            "/api/admin/user/u-operator/sessions/revoke",
             &admin_pat,
             &key,
             revoke_all_body,
@@ -748,7 +748,7 @@ fn admin_sessions_tokens_pat_replay_revoke_and_no_secret_persistence() {
         assert!(!token_text.contains(&pat1));
         assert!(!token_text.contains(&pat2));
         assert!(!token_text.contains("patrol_pat_"));
-        let create_token_path = "/api/admin/users/u-operator/tokens";
+        let create_token_path = "/api/admin/user/u-operator/tokens";
         let create_token_body = r#"{"request_id":"admin-token-create","label":"admin-issued"}"#;
         let created = admin_post(addr, create_token_path, &admin_pat, &key, create_token_body);
         assert_eq!(created.status, 200, "{}", created.body_text());
@@ -842,7 +842,7 @@ fn admin_sessions_tokens_pat_replay_revoke_and_no_secret_persistence() {
         let revoke_all_tokens_body = r#"{"request_id":"admin-revoke-user-tokens"}"#;
         let revoke_all = admin_post(
             addr,
-            "/api/admin/users/u-operator/tokens/revoke",
+            "/api/admin/user/u-operator/tokens/revoke",
             &admin_pat,
             &key,
             revoke_all_tokens_body,
@@ -851,7 +851,7 @@ fn admin_sessions_tokens_pat_replay_revoke_and_no_secret_persistence() {
         assert_eq!(revoke_all.json()["revoked"], 2);
         let replay = admin_post(
             addr,
-            "/api/admin/users/u-operator/tokens/revoke",
+            "/api/admin/user/u-operator/tokens/revoke",
             &admin_pat,
             &key,
             revoke_all_tokens_body,

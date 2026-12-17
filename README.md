@@ -215,12 +215,12 @@ only by `patrol-cli`.
   PAT hashes. Routes/DTOs (JSON, `deny_unknown_fields`):
   - `GET /api/admin/users` -> `{"users":[{id,username,role,disabled_at,created_at}]}`;
     `POST /api/admin/users` `{request_id,username,role,password}` -> `{"user":{...}}`;
-  - `POST /api/admin/users/{id}/role` `{request_id,role}` -> `{"user":{...}}`;
-    `POST /api/admin/users/{id}/disable` `{request_id}` -> `{"user":{...}}`;
-  - `POST /api/admin/users/{id}/sessions/revoke` `{request_id}` ->
-    `{"user_id":"...","revoked":N}`; `POST /api/admin/users/{id}/tokens/revoke` `{request_id}` ->
+  - `POST /api/admin/user/{id}/role` `{request_id,role}` -> `{"user":{...}}`;
+    `POST /api/admin/user/{id}/disable` `{request_id}` -> `{"user":{...}}`;
+  - `POST /api/admin/user/{id}/sessions/revoke` `{request_id}` ->
+    `{"user_id":"...","revoked":N}`; `POST /api/admin/user/{id}/tokens/revoke` `{request_id}` ->
     `{"user_id":"...","revoked":N}`;
-  - `POST /api/admin/users/{id}/tokens` `{request_id,label,expires_at?}` -> first response includes
+  - `POST /api/admin/user/{id}/tokens` `{request_id,label,expires_at?}` -> first response includes
     `{user_id,token_id,label,expires_at,token_type:"Bearer",token:"<raw PAT once>"}`; replay returns
     the same metadata with `"token":null` (raw PAT never persisted/repeated);
   - `GET /api/admin/sessions?user_id=...` -> `{"sessions":[{id,user_id,created_at,last_seen_at,

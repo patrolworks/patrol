@@ -772,7 +772,7 @@ fn sse_closes_on_logout_revoke_role_disable_and_expiry_without_affecting_others(
         assert_sse_headers(&role_sse);
         let demote = admin_post(
             addr,
-            "/api/admin/users/u-operator/role",
+            "/api/admin/user/u-operator/role",
             &admin_pat,
             &key,
             r#"{"request_id":"sse-role-change","role":"viewer"}"#,
@@ -786,7 +786,7 @@ fn sse_closes_on_logout_revoke_role_disable_and_expiry_without_affecting_others(
         // Disable: promote operator back, login, open SSE, disable via admin -> closes.
         let promote = admin_post(
             addr,
-            "/api/admin/users/u-operator/role",
+            "/api/admin/user/u-operator/role",
             &admin_pat,
             &key,
             r#"{"request_id":"sse-role-back","role":"operator"}"#,
@@ -800,7 +800,7 @@ fn sse_closes_on_logout_revoke_role_disable_and_expiry_without_affecting_others(
         assert_sse_headers(&disable_sse);
         let disable = admin_post(
             addr,
-            "/api/admin/users/u-operator/disable",
+            "/api/admin/user/u-operator/disable",
             &admin_pat,
             &key,
             r#"{"request_id":"sse-disable-user"}"#,
