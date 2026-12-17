@@ -87,3 +87,14 @@ crates.
 - Do not import or copy the old TypeScript implementation as active code; archived behavior and fixtures are reference
   or golden inputs only.
 - Supported platforms are macOS and Linux.
+
+### Store typed API notes
+
+`ReadView` methods each run their own short read transaction; they are not a multi-call snapshot
+across separate method calls. Session/token creation requires strictly future expiry deadlines
+when a deadline is supplied; updating `last_seen_at`/`last_used_at` belongs to the R1.5 auth
+handlers. `reconcile_outbox` only writes an audit row when it actually changes expired claims.
+
+### Store restore hardening debt
+
+`patrol-store` restores only autonomous backups produced by the backup API (adjacent SQLite sidecars are rejected), checks migration history/integrity/FKs and revokes sessions/tokens before publishing. Comparing `sqlite_master` audit triggers against the frozen migration content during restore remains documented hardening debt for a future migration/reinforcement card.

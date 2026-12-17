@@ -336,10 +336,25 @@ pub(crate) fn acquire_instance_lock(
     state_dir: &Path,
     uid: u32,
 ) -> Result<InstanceLock, StoreError> {
+    acquire_instance_lock_with_hook(state_dir, uid, |_| Ok(()))
+}
+
+/// Same as [`acquire_instance_lock`], with an internal hook run after validating an existing lock
+/// file and before opening it. Production passes a no-op; tests use it to exercise the
+/// `verify_lock_identity` TOCTOU comparison deterministically.
+pub(crate) fn acquire_instance_lock_with_hook<F>(
+    state_dir: &Path,
+    uid: u32,
+    mut after_validate_existing: F,
+) -> Result<InstanceLock, StoreError>
+where
+    F: FnMut(&Path) -> Result<(), StoreError>,
+{
     let path = lock_path(state_dir);
     loop {
         match validate_managed_file(&path, uid)? {
             Some(before) => {
+                after_validate_existing(&path)?;
                 let file = match OpenOptions::new().read(true).write(true).open(&path) {
                     Ok(file) => file,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,

@@ -5,9 +5,14 @@
 mod backup;
 mod error;
 mod migrations;
+mod model;
+mod read;
 mod security;
 mod sqlite;
+mod write;
 
+#[cfg(test)]
+mod api_tests;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +23,8 @@ use rusqlite::Connection;
 
 pub use backup::{restore_backup, RestoreReport};
 pub use error::StoreError;
+pub use model::*;
+pub use write::{sha256_hex, WriteTxn};
 
 use migrations::{apply_migrations, Migration, EMBEDDED_MIGRATIONS};
 use security::InstanceLock;
@@ -162,6 +169,10 @@ impl Store {
     /// Open a read-only (`SQLITE_OPEN_READ_ONLY`, `query_only=ON`) reader honoring the configured
     /// small reader cap. Readers use short `BEGIN DEFERRED` read transactions; the writer performs
     /// checkpoints.
+    pub fn read_view(&self) -> Result<ReadView<'_>, StoreError> {
+        self.reader()
+    }
+
     pub fn reader(&self) -> Result<Reader<'_>, StoreError> {
         let mut current = self.active_readers.load(Ordering::SeqCst);
         loop {
@@ -202,8 +213,8 @@ impl Drop for Store {
     }
 }
 
-/// Opaque read-only reader connection. No raw `Connection` or `Transaction` is exposed; typed
-/// read views arrive in R1.4.2.
+/// Opaque read-only reader connection. No raw `Connection` or `Transaction` is exposed; each
+/// typed `ReadView` method opens and closes its own short read transaction.
 pub struct Reader<'a> {
     conn: Connection,
     active: &'a AtomicUsize,
@@ -218,6 +229,10 @@ impl Reader<'_> {
         Ok(value == 1)
     }
 }
+
+/// Typed read-only view (alias of the opaque `Reader`). Each read method runs its own short
+/// `BEGIN DEFERRED` transaction; this is not a multi-call snapshot across separate method calls.
+pub type ReadView<'a> = Reader<'a>;
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {

@@ -39,6 +39,11 @@ pub enum StoreError {
     WriterPanic,
     WriterTransactionOpen,
     WriterClosed,
+    TransactionFailed,
+    Conflict(String),
+    NotFound(String),
+    Validation(String),
+    StaleClaim,
     Constraint(String),
     Corrupt(String),
     Database(String),
@@ -149,6 +154,13 @@ impl fmt::Display for StoreError {
                 )
             }
             StoreError::WriterClosed => write!(f, "writer thread is closed"),
+            StoreError::TransactionFailed => {
+                write!(f, "write transaction has failed and cannot commit")
+            }
+            StoreError::Conflict(message) => write!(f, "conflict: {message}"),
+            StoreError::NotFound(message) => write!(f, "not found: {message}"),
+            StoreError::Validation(message) => write!(f, "validation failed: {message}"),
+            StoreError::StaleClaim => write!(f, "outbox claim is stale or expired"),
             StoreError::Constraint(message) => write!(f, "constraint failed: {message}"),
             StoreError::Corrupt(message) => write!(f, "database is corrupt: {message}"),
             StoreError::Database(message) => write!(f, "database error: {message}"),
