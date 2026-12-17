@@ -1,0 +1,144 @@
+//! `patrol doctor`: local-trusted runtime limits and state-file permission checks.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::offline::{ensure_not_root, validate_token_file_permissions};
+use crate::CliError;
+
+pub const LOCAL_TRUSTED_LINES: [&str; 7] = [
+    "runtime: local-trusted",
+    "same-uid: the daemon and the operators share one OS account",
+    "sandbox: the worktree and this process are not a sandbox",
+    "readable-by-local-agent: database, token files, admin.key, blind.key",
+    "http: loopback HTTP is not TLS",
+    "cookie: session cookies are visible to other local ports and services on the same host",
+    "loopback: loopback is not authentication",
+];
+
+/// Print the fixed local-trusted text, then validate state-directory permissions. Output/errors
+/// never include the state-directory path or file secrets.
+pub fn run_doctor(
+    state_dir: &Path,
+    token_file: Option<&Path>,
+    euid: u32,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    ensure_not_root(euid)?;
+    for line in LOCAL_TRUSTED_LINES {
+        writeln!(out, "{line}")
+            .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
+    }
+    out.flush()
+        .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
+    validate_state_permissions(state_dir, token_file, euid)
+        .map_err(|issue| CliError::Failed(format!("doctor permission check failed: {issue}")))?;
+    writeln!(out, "permissions: ok")
+        .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
+    Ok(())
+}
+
+fn mode_text(mode: u32) -> String {
+    format!("{mode:04o}")
+}
+
+fn validate_dir_meta(path: &Path, expected_uid: u32, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| format!("{label} unavailable"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} must not be a symlink"));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{label} must be a directory"));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o700 {
+        return Err(format!(
+            "{label} permissions must be 0700 (found {})",
+            mode_text(mode)
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(format!("{label} owner mismatch"));
+    }
+    Ok(())
+}
+
+fn validate_file_meta(path: &Path, expected_uid: u32, label: &str) -> Result<u32, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| format!("{label} unavailable"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} must not be a symlink"));
+    }
+    if !meta.is_file() {
+        return Err(format!("{label} must be a regular file"));
+    }
+    if meta.nlink() != 1 {
+        return Err(format!("{label} must not be hard linked"));
+    }
+    if meta.uid() != expected_uid {
+        return Err(format!("{label} owner mismatch"));
+    }
+    Ok(meta.permissions().mode() & 0o777)
+}
+
+fn validate_backups(backups: &Path, expected_uid: u32) -> Result<(), String> {
+    validate_dir_meta(backups, expected_uid, "backups directory")?;
+    let mut entries: Vec<PathBuf> = fs::read_dir(backups)
+        .map_err(|_| "backups directory unreadable".to_string())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "backups directory unreadable".to_string())?;
+    entries.sort();
+    for entry in entries {
+        let mode = validate_file_meta(&entry, expected_uid, "backup file")?;
+        if mode != 0o600 {
+            return Err(format!(
+                "backup file permissions must be 0600 (found {})",
+                mode_text(mode)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_state_permissions(
+    state_dir: &Path,
+    token_file: Option<&Path>,
+    euid: u32,
+) -> Result<(), String> {
+    validate_dir_meta(state_dir, euid, "state directory")?;
+    if let Some(token_file) = token_file {
+        validate_token_file_permissions(token_file, euid)?;
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(state_dir)
+        .map_err(|_| "state directory unreadable".to_string())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "state directory unreadable".to_string())?;
+    entries.sort();
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "state entry name is not valid UTF-8".to_string())?;
+        if name == "backups" {
+            validate_backups(&entry, euid)?;
+            continue;
+        }
+        let label = match name {
+            "patrol.db" => "database",
+            "admin.key" => "admin.key",
+            "patrol.db-wal" | "patrol.db-shm" | "patrol.lock" => "store file",
+            _ => "token/state file",
+        };
+        let mode = validate_file_meta(&entry, euid, label)?;
+        if mode != 0o600 {
+            return Err(format!(
+                "{label} permissions must be 0600 (found {})",
+                mode_text(mode)
+            ));
+        }
+    }
+    Ok(())
+}

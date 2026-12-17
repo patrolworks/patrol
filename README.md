@@ -16,7 +16,7 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 | `patrol-auth` | `crates/patrol-auth` | Authentication core: authorization policy, Argon2id passwords, sessions/CSRF, PAT, throttle and admin key proof |
 | `patrol-engine` | `crates/patrol-engine` | Orchestration skeleton; config/plugin modules stay internal until a second consumer |
 | `patrol-server` | `crates/patrol-server` | Minimal server lib/bin skeleton |
-| `patrol-cli` | `crates/patrol-cli` | `patrol` binary with `--version` |
+| `patrol-cli` | `crates/patrol-cli` | `patrol` binary with offline bootstrap/recover/PAT/doctor commands and `--version` |
 
 This foundation card intentionally implements no domain logic, database, auth, daemon HTTP API, SPA, or extension
 crates. Dependency and implementation growth belongs to later cards.
@@ -118,6 +118,38 @@ credentials only after revalidating the verified PHC in the writer transaction, 
 divergence, and denied actions are audited in a separate commit with origin derived from the credential kind.
 Known R1.6 contract debt: `StoreError::ReaderLimit` from concurrent readers propagates as `AuthError::Store` (503);
 the HTTP layer must retry/translate it.
+
+### Offline CLI and local-trusted doctor
+
+`patrol` keeps `--version`/`--help` and adds offline local-trusted commands:
+
+- `patrol bootstrap --state-dir <DIR> --username <NAME> [--id <ID>]` — creates the first admin
+  atomically through `create_first_admin` under `patrol.lock`, only when the database has zero users,
+  with Argon2id default parameters and a system audit row in the same transaction. The password is
+  prompted twice on a TTY with echo disabled (`rpassword =7.5.5`); it is never accepted from argv or
+  environment variables.
+- `patrol recover --state-dir <DIR> --username <NAME>` — offline active-admin recovery while the
+  daemon is stopped (`patrol.lock` held returns `Locked`); resets the password and revokes all
+  sessions/PATs in the same transaction, audited as `system`/`recover_admin`. Anyone who has this OS
+  account/UID or the state files can recover an admin — local-trusted is not a sandbox.
+- `patrol token create --state-dir <DIR> --user-id <ID> --label <LABEL> --token-file <PATH>` —
+  issues a 90-day PAT offline, writes it via a 0600 temporary file plus atomic rename to the explicit
+  path (no home-directory default; refuses loose modes, symlinks and hardlinks), prints the raw token
+  once, and never logs/stores it in audit. `token list` prints metadata only (no raw token/hash);
+  `token revoke --token-id <ID>` and `token revoke-all --user-id <ID>` revoke offline.
+- `patrol doctor --state-dir <DIR> [--token-file <PATH>]` — prints the local-trusted runtime text
+  (`runtime: local-trusted`, `same-uid`, `sandbox`, `readable-by-local-agent: database, token files,
+  admin.key, blind.key`), warns that loopback HTTP is not TLS, cookies are visible to other local
+  ports/services and loopback is not authentication, and validates 0700 state/backups directories and
+  0600 database/store/token/admin.key/backup files without printing paths or secrets.
+
+All offline commands (`bootstrap`, `recover`, `token`, `doctor`) refuse to run with effective UID 0
+(root) before touching the filesystem. Root refusal uses `rustix =1.1.4` with only the `process`
+feature (safe `geteuid` API; no direct `libc`/`unsafe` in workspace crates); `rpassword =7.5.5` is used
+only by `patrol-cli`.
+
+Known R1.6 scope: daemon HTTP routes/Bearer/SSE/admin socket and daemon root refusal are not part of
+the offline CLI.
 
 ### Store restore hardening debt
 

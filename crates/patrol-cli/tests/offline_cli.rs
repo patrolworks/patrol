@@ -1,0 +1,1158 @@
+//! Offline CLI and doctor behavior through the library dispatch (external consumer view).
+
+use std::collections::VecDeque;
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use patrol_auth::{hash_token, is_valid_pat, verify_password, PAT_DEFAULT_TTL_MS};
+use patrol_cli::{doctor, run, CliContext, CliError};
+use patrol_store::{
+    ActorContext, ActorKind as StoreActorKind, AuditRecord, NewSession, NewToken, NewUser, Origin,
+    Store, StoreConfig, UserRole,
+};
+
+const NOW: i64 = 1_700_000_000_000;
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new() -> Self {
+        loop {
+            let counter = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "patrol-cli-test-{}-{}",
+                std::process::id(),
+                counter
+            ));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self { path },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create temp dir: {error}"),
+            }
+        }
+    }
+
+    fn uid(&self) -> u32 {
+        fs::symlink_metadata(&self.path)
+            .expect("temp metadata")
+            .uid()
+    }
+
+    fn state(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct PromptScript {
+    answers: VecDeque<String>,
+    prompts: Vec<String>,
+}
+
+impl PromptScript {
+    fn new(answers: &[&str]) -> Self {
+        Self {
+            answers: answers.iter().map(|value| (*value).to_string()).collect(),
+            prompts: Vec::new(),
+        }
+    }
+
+    fn call(&mut self, label: &str) -> Result<String, CliError> {
+        self.prompts.push(label.to_string());
+        self.answers
+            .pop_front()
+            .ok_or_else(|| CliError::Failed("no scripted prompt answer".to_string()))
+    }
+}
+
+fn run_cli(
+    args: &[String],
+    euid: u32,
+    tty: bool,
+    now: i64,
+    answers: &[&str],
+) -> (Result<(), CliError>, String, Vec<String>) {
+    let mut output = Vec::new();
+    let mut prompt_state = PromptScript::new(answers);
+    let result = {
+        let mut prompt = |label: &str| prompt_state.call(label);
+        let mut ctx = CliContext {
+            euid,
+            tty,
+            now,
+            out: &mut output,
+            prompt: &mut prompt,
+        };
+        run(args.to_vec(), &mut ctx)
+    };
+    let rendered = String::from_utf8(output).expect("utf8 output");
+    (result, rendered, prompt_state.prompts)
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_string()).collect()
+}
+
+fn bootstrap_admin(dir: &TestDir, state: &Path) -> (u32, String) {
+    let uid = dir.uid();
+    let state_text = state.to_str().expect("state utf8");
+    let args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        state_text,
+        "--username",
+        "admin",
+    ]);
+    let (result, out, prompts) = run_cli(
+        &args,
+        uid,
+        true,
+        NOW,
+        &["admin-password-123", "admin-password-123"],
+    );
+    assert!(result.is_ok(), "bootstrap failed: {result:?}");
+    assert_eq!(out.trim(), "bootstrap: admin created");
+    assert_eq!(
+        prompts,
+        vec![
+            "First admin password: ".to_string(),
+            "Confirm password: ".to_string()
+        ]
+    );
+    (uid, out)
+}
+
+fn write_mode(path: &Path, mode: u32, contents: &[u8]) {
+    fs::write(path, contents).expect("write file");
+    fs::set_permissions(path, Permissions::from_mode(mode)).expect("set mode");
+}
+
+#[test]
+fn bootstrap_creates_first_admin_with_real_argon2_and_audit() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let uid = dir.uid();
+    let state_text = state.to_str().unwrap();
+    let args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        state_text,
+        "--username",
+        "admin",
+    ]);
+    let (result, out, prompts) = run_cli(
+        &args,
+        uid,
+        true,
+        NOW,
+        &["admin-password-123", "admin-password-123"],
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(out.trim(), "bootstrap: admin created");
+    assert_eq!(prompts.len(), 2);
+    assert!(!out.contains("admin-password-123"));
+    let store = Store::open(StoreConfig::new(&state), NOW).expect("reopen store");
+    {
+        let view = store.read_view().expect("read view");
+        let users = view.users().expect("users");
+        assert_eq!(users.len(), 1);
+        let admin = &users[0];
+        assert_eq!(admin.id, "admin");
+        assert_eq!(admin.username, "admin");
+        assert_eq!(admin.role, UserRole::Admin);
+        assert_eq!(admin.disabled_at, None);
+        assert!(admin
+            .password_hash()
+            .starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert!(verify_password("admin-password-123", admin.password_hash()).unwrap());
+        assert!(!verify_password("wrong-password-123", admin.password_hash()).unwrap());
+        let audits = view.audit_entries().expect("audits");
+        let bootstrap = audits
+            .iter()
+            .find(|entry| entry.action == "bootstrap.first_admin")
+            .expect("bootstrap audit");
+        assert_eq!(bootstrap.actor_id, "system");
+        assert_eq!(bootstrap.actor_kind, StoreActorKind::System);
+        assert_eq!(bootstrap.origin, Origin::System);
+        assert_eq!(bootstrap.target_type, "user");
+        assert_eq!(bootstrap.target_id.as_deref(), Some("admin"));
+        assert_eq!(bootstrap.result, "ok");
+        let rendered = format!("{audits:?}");
+        assert!(!rendered.contains("admin-password-123"));
+        assert!(!rendered.contains(admin.password_hash()));
+    }
+    drop(store);
+    // Second bootstrap is rejected before prompting.
+    let (second, out, prompts) = run_cli(&args, uid, true, NOW + 1, &[]);
+    assert!(matches!(second, Err(CliError::Failed(_))));
+    assert!(format!("{second:?}").contains("empty database"));
+    assert!(out.is_empty());
+    assert!(prompts.is_empty());
+    let store = Store::open(StoreConfig::new(&state), NOW + 2).expect("reopen store");
+    let view = store.read_view().unwrap();
+    assert_eq!(view.users().unwrap().len(), 1);
+    assert_eq!(
+        view.audit_entries()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.action == "bootstrap.first_admin")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn bootstrap_rejects_tty_absence_root_mismatch_short_password_and_argv_secret() {
+    let dir = TestDir::new();
+    let uid = dir.uid();
+    let secret = "super-secret-password-123";
+    // TTY absent: no state dir/db side effect, no prompt.
+    let no_tty_state = dir.state("no-tty");
+    let no_tty_args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        no_tty_state.to_str().unwrap(),
+        "--username",
+        "admin",
+    ]);
+    let (result, out, prompts) = run_cli(&no_tty_args, uid, false, NOW, &[]);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    assert!(format!("{result:?}").contains("TTY"));
+    assert!(!no_tty_state.exists());
+    assert!(out.is_empty());
+    assert!(prompts.is_empty());
+    // Root is refused before parsing/prompting/filesystem side effects.
+    let root_state = dir.state("root-refused");
+    let root_args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        root_state.to_str().unwrap(),
+        "--username",
+        "admin",
+    ]);
+    let (result, out, prompts) = run_cli(&root_args, 0, true, NOW, &[]);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    assert!(format!("{result:?}").contains("root"));
+    assert!(!root_state.exists());
+    assert!(out.is_empty());
+    assert!(prompts.is_empty());
+    // Wrong confirmation and too-short passwords do not create users or leak secrets.
+    let mismatch_state = dir.state("mismatch");
+    let mismatch_args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        mismatch_state.to_str().unwrap(),
+        "--username",
+        "admin",
+    ]);
+    let (result, out, prompts) = run_cli(
+        &mismatch_args,
+        uid,
+        true,
+        NOW,
+        &["admin-password-123", "admin-password-999"],
+    );
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    assert!(format!("{result:?}").contains("do not match"));
+    assert!(out.is_empty());
+    assert_eq!(prompts.len(), 2);
+    let short_state = dir.state("short");
+    let short_args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        short_state.to_str().unwrap(),
+        "--username",
+        "admin",
+    ]);
+    let (result, out, prompts) =
+        run_cli(&short_args, uid, true, NOW, &["12345678901", "12345678901"]);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    let rendered = format!("{result:?} {out:?} {prompts:?}");
+    assert!(rendered.contains("12"));
+    assert!(!rendered.contains("12345678901"));
+    let too_long = "a".repeat(1025);
+    let long_state = dir.state("too-long");
+    let long_args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        long_state.to_str().unwrap(),
+        "--username",
+        "admin",
+    ]);
+    let (result, out, prompts) = run_cli(&long_args, uid, true, NOW, &[&too_long, &too_long]);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    let rendered = format!("{result:?} {out:?} {prompts:?}");
+    assert!(rendered.contains("1024"));
+    assert!(!rendered.contains(&too_long));
+    // Password supplied through argv as unknown option or positional argument is rejected and
+    // never echoed in the error/output.
+    let argv_state = dir.state("argv");
+    let unknown = strings(&[
+        "bootstrap",
+        "--state-dir",
+        argv_state.to_str().unwrap(),
+        "--username",
+        "admin",
+        "--password",
+        secret,
+    ]);
+    let (result, out, prompts) = run_cli(&unknown, uid, true, NOW, &[]);
+    assert!(matches!(result, Err(CliError::Usage(_))));
+    let rendered = format!("{result:?} {out:?} {prompts:?}");
+    assert!(!rendered.contains(secret));
+    assert!(prompts.is_empty());
+    let positional = strings(&[
+        "bootstrap",
+        "--state-dir",
+        argv_state.to_str().unwrap(),
+        "--username",
+        "admin",
+        secret,
+    ]);
+    let (result, out, prompts) = run_cli(&positional, uid, true, NOW, &[]);
+    assert!(matches!(result, Err(CliError::Usage(_))));
+    let rendered = format!("{result:?} {out:?} {prompts:?}");
+    assert!(!rendered.contains(secret));
+    assert!(prompts.is_empty());
+    assert!(!argv_state.exists());
+}
+
+#[test]
+fn bootstrap_reports_locked_without_prompting_or_writing() {
+    let dir = TestDir::new();
+    let state = dir.state("locked");
+    let uid = dir.uid();
+    let held = Store::open(StoreConfig::new(&state), NOW).expect("hold store lock");
+    let args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--username",
+        "admin",
+    ]);
+    let (result, out, prompts) = run_cli(&args, uid, true, NOW, &[]);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    assert!(format!("{result:?}").contains("Locked"));
+    assert!(out.is_empty());
+    assert!(prompts.is_empty());
+    let view = held.read_view().unwrap();
+    assert!(view.users().unwrap().is_empty());
+}
+
+#[test]
+fn recover_resets_admin_password_revokes_credentials_and_audits_system() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let store = Store::open(StoreConfig::new(&state), NOW).expect("open");
+    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+    let session_audit = AuditRecord::new("aud-seed-session", "session.create", "session", "ok");
+    let token_audit = AuditRecord::new("aud-seed-token", "token.create", "token", "ok");
+    store
+        .write(actor.clone(), NOW, move |txn| {
+            txn.create_session(
+                &session_audit,
+                NewSession {
+                    id: "sess_seed".to_string(),
+                    session_hash: "a".repeat(64),
+                    user_id: "admin".to_string(),
+                    expires_at: NOW + 1_000_000,
+                },
+            )
+        })
+        .expect("seed session");
+    store
+        .write(actor, NOW, move |txn| {
+            txn.create_token(
+                &token_audit,
+                NewToken {
+                    id: "tok_seed".to_string(),
+                    token_hash: "b".repeat(64),
+                    user_id: "admin".to_string(),
+                    label: "seed".to_string(),
+                    expires_at: Some(NOW + 1_000_000),
+                },
+            )
+        })
+        .expect("seed token");
+    let state_text = state.to_str().unwrap();
+    let args = strings(&["recover", "--state-dir", state_text, "--username", "admin"]);
+    // Lock held -> Locked, no prompt.
+    let (locked, out, prompts) = run_cli(&args, uid, true, NOW, &[]);
+    assert!(matches!(locked, Err(CliError::Failed(_))));
+    assert!(format!("{locked:?}").contains("Locked"));
+    assert!(out.is_empty());
+    assert!(prompts.is_empty());
+    drop(store);
+    let recover_now = NOW + 10;
+    let (result, out, prompts) = run_cli(
+        &args,
+        uid,
+        true,
+        recover_now,
+        &["new-admin-password-123", "new-admin-password-123"],
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(out.contains("recover: admin password reset"));
+    assert!(!out.contains("new-admin-password-123"));
+    assert_eq!(
+        prompts,
+        vec![
+            "New admin password: ".to_string(),
+            "Confirm password: ".to_string()
+        ]
+    );
+    let store = Store::open(StoreConfig::new(&state), NOW + 20).expect("open");
+    {
+        let view = store.read_view().unwrap();
+        let admin = view.user_by_id("admin").unwrap().unwrap();
+        assert!(!verify_password("admin-password-123", admin.password_hash()).unwrap());
+        assert!(verify_password("new-admin-password-123", admin.password_hash()).unwrap());
+        assert_eq!(admin.role, UserRole::Admin);
+        assert_eq!(admin.disabled_at, None);
+        assert_eq!(view.active_admin_count().unwrap(), 1);
+        assert_eq!(
+            view.session_by_id("sess_seed").unwrap().unwrap().revoked_at,
+            Some(recover_now)
+        );
+        assert_eq!(
+            view.token_by_id("tok_seed").unwrap().unwrap().revoked_at,
+            Some(recover_now)
+        );
+        let audits = view.audit_entries().unwrap();
+        let recover = audits
+            .iter()
+            .find(|entry| entry.action == "recover_admin")
+            .expect("recover audit");
+        assert_eq!(recover.actor_id, "system");
+        assert_eq!(recover.actor_kind, StoreActorKind::System);
+        assert_eq!(recover.origin, Origin::System);
+        assert_eq!(recover.target_id.as_deref(), Some("admin"));
+        assert_eq!(recover.result, "ok");
+        let rendered = format!("{audits:?}");
+        assert!(!rendered.contains("new-admin-password-123"));
+        assert!(!rendered.contains(admin.password_hash()));
+    }
+    // Non-admin and disabled admin targets are refused before prompting.
+    let operator_phc = patrol_auth::hash_password("operator-password-123").expect("operator phc");
+    let disabled_phc = patrol_auth::hash_password("disabled-password-123").expect("disabled phc");
+    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+    let op_audit = AuditRecord::new("aud-seed-op", "user.create", "user", "ok");
+    let disabled_audit = AuditRecord::new("aud-seed-disabled", "user.create", "user", "ok");
+    store
+        .write(actor.clone(), NOW + 30, move |txn| {
+            txn.create_user(
+                &op_audit,
+                NewUser {
+                    id: "u-op".to_string(),
+                    username: "operator".to_string(),
+                    password_hash: operator_phc,
+                    role: UserRole::Operator,
+                    disabled_at: None,
+                },
+            )
+        })
+        .expect("operator");
+    store
+        .write(actor, NOW + 31, move |txn| {
+            txn.create_user(
+                &disabled_audit,
+                NewUser {
+                    id: "u-disabled-admin".to_string(),
+                    username: "disabled-admin".to_string(),
+                    password_hash: disabled_phc,
+                    role: UserRole::Admin,
+                    disabled_at: Some(NOW),
+                },
+            )
+        })
+        .expect("disabled admin");
+    drop(store);
+    for target in ["operator", "disabled-admin", "missing-user"] {
+        let target_args = strings(&["recover", "--state-dir", state_text, "--username", target]);
+        let (result, out, prompts) = run_cli(&target_args, uid, true, NOW + 40, &[]);
+        assert!(matches!(result, Err(CliError::Failed(_))), "{target}");
+        assert!(out.is_empty());
+        assert!(prompts.is_empty());
+    }
+    // Recover also requires TTY before any filesystem effect.
+    let no_tty_state = dir.state("recover-no-tty");
+    let no_tty_args = strings(&[
+        "recover",
+        "--state-dir",
+        no_tty_state.to_str().unwrap(),
+        "--username",
+        "admin",
+    ]);
+    let (result, _, prompts) = run_cli(&no_tty_args, uid, false, NOW, &[]);
+    assert!(format!("{result:?}").contains("TTY"));
+    assert!(!no_tty_state.exists());
+    assert!(prompts.is_empty());
+}
+
+#[test]
+fn token_lifecycle_writes_0600_file_shows_once_and_audits_system() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    let token_file = dir.path.join("admin.token");
+    let token_path = token_file.to_str().unwrap();
+    let create_args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+        "--label",
+        "cli-login",
+        "--token-file",
+        token_path,
+    ]);
+    let (result, out, prompts) = run_cli(&create_args, uid, false, NOW, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(prompts.is_empty());
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3);
+    let token_id = lines[0]
+        .strip_prefix("token-id: ")
+        .expect("token id line")
+        .to_string();
+    assert!(token_id.starts_with("tok_"));
+    assert_eq!(
+        lines[1],
+        format!("expires-at: {}", NOW + PAT_DEFAULT_TTL_MS)
+    );
+    let raw_token = lines[2].to_string();
+    assert!(is_valid_pat(&raw_token));
+    assert_eq!(out.matches(&raw_token).count(), 1);
+    let raw_hash = hash_token(&raw_token);
+    let meta = fs::symlink_metadata(&token_file).expect("token file meta");
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(meta.nlink(), 1);
+    let file_contents = fs::read_to_string(&token_file).expect("token file");
+    assert_eq!(file_contents.trim(), raw_token);
+    assert!(fs::read_dir(&dir.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .all(|name| !name.starts_with(".patrol-token-tmp-")));
+    let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+    {
+        let view = store.read_view().unwrap();
+        let stored = view.token_by_hash(&raw_hash).unwrap().unwrap();
+        assert_eq!(stored.id, token_id);
+        assert_eq!(stored.user_id, "admin");
+        assert_eq!(stored.label, "cli-login");
+        assert_eq!(stored.expires_at, Some(NOW + PAT_DEFAULT_TTL_MS));
+        assert_eq!(stored.revoked_at, None);
+        let audits = view.audit_entries().unwrap();
+        let create_audit = audits
+            .iter()
+            .find(|entry| entry.action == "auth.pat.create")
+            .expect("pat create audit");
+        assert_eq!(create_audit.actor_id, "system");
+        assert_eq!(create_audit.actor_kind, StoreActorKind::System);
+        assert_eq!(create_audit.origin, Origin::System);
+        assert_eq!(create_audit.target_id.as_deref(), Some(token_id.as_str()));
+        let rendered = format!("{audits:?}");
+        assert!(!rendered.contains(&raw_token));
+        assert!(!rendered.contains(&raw_hash));
+    }
+    drop(store);
+    // List shows metadata only (no raw token/hash).
+    let list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    let (result, out, _) = run_cli(&list_args, uid, false, NOW + 1, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    let listed: Vec<&str> = out.lines().collect();
+    assert_eq!(listed.len(), 1);
+    let fields: Vec<&str> = listed[0].split('\t').collect();
+    assert_eq!(fields[0], token_id);
+    assert_eq!(fields[1], "admin");
+    assert_eq!(fields[2], "cli-login");
+    assert_eq!(fields[3], (NOW + PAT_DEFAULT_TTL_MS).to_string());
+    assert_eq!(fields[4], "active");
+    assert!(!out.contains(&raw_token));
+    assert!(!out.contains(&raw_hash));
+    // Revoke one token.
+    let revoke_args = strings(&[
+        "token",
+        "revoke",
+        "--state-dir",
+        state_text,
+        "--token-id",
+        &token_id,
+    ]);
+    let (result, out, _) = run_cli(&revoke_args, uid, false, NOW + 2, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(out.contains("revoked token"));
+    let store = Store::open(StoreConfig::new(&state), NOW + 3).unwrap();
+    assert!(store
+        .read_view()
+        .unwrap()
+        .token_active_by_hash(&raw_hash, NOW + 3)
+        .unwrap()
+        .is_none());
+    drop(store);
+    // Create two more and revoke-all.
+    let mut ids = Vec::new();
+    for (index, label) in ["second", "third"].iter().enumerate() {
+        let path = dir.path.join(format!("token-{index}"));
+        let args = strings(&[
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            label,
+            "--token-file",
+            path.to_str().unwrap(),
+        ]);
+        let (result, out, _) = run_cli(&args, uid, false, NOW + 10, &[]);
+        assert!(result.is_ok(), "{result:?}");
+        ids.push(
+            out.lines()
+                .next()
+                .unwrap()
+                .strip_prefix("token-id: ")
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let revoke_all = strings(&[
+        "token",
+        "revoke-all",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    let (result, out, _) = run_cli(&revoke_all, uid, false, NOW + 11, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(out.contains("revoked tokens: 2"));
+    let store = Store::open(StoreConfig::new(&state), NOW + 12).unwrap();
+    let view = store.read_view().unwrap();
+    assert!(view
+        .tokens_for_user("admin")
+        .unwrap()
+        .iter()
+        .all(|token| token.revoked_at.is_some()));
+    let audits = view.audit_entries().unwrap();
+    assert!(audits
+        .iter()
+        .any(|entry| entry.action == "auth.pat.revoke_all" && entry.actor_id == "system"));
+    assert!(audits
+        .iter()
+        .any(|entry| entry.action == "auth.pat.revoke" && entry.actor_id == "system"));
+    drop(view);
+    drop(store);
+    // List after revoke-all marks all revoked.
+    let (result, out, _) = run_cli(&list_args, uid, false, NOW + 13, &[]);
+    assert!(result.is_ok());
+    assert_eq!(out.lines().count(), 3);
+    assert!(out.lines().all(|line| line.ends_with("\trevoked")));
+    assert!(!out.contains(&raw_token));
+}
+
+#[test]
+fn token_file_rejects_loose_symlink_hardlink_directory_and_missing_parent() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    let create_for = |target: &Path| -> (Result<(), CliError>, String) {
+        let args = strings(&[
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            "file-test",
+            "--token-file",
+            target.to_str().unwrap(),
+        ]);
+        let (result, out, _) = run_cli(&args, uid, false, NOW, &[]);
+        (result, out)
+    };
+    // Loose existing file.
+    let loose = dir.path.join("loose.token");
+    write_mode(&loose, 0o644, b"old-token");
+    let (result, out) = create_for(&loose);
+    assert!(matches!(result, Err(CliError::Failed(_))));
+    assert!(format!("{result:?}").contains("0600"));
+    assert!(out.is_empty());
+    assert_eq!(fs::read(&loose).unwrap(), b"old-token");
+    // Symlink.
+    let real = dir.path.join("real.token");
+    write_mode(&real, 0o600, b"real-token");
+    let symlink = dir.path.join("symlink.token");
+    std::os::unix::fs::symlink(&real, &symlink).unwrap();
+    let (result, _) = create_for(&symlink);
+    assert!(format!("{result:?}").contains("symlink"));
+    assert_eq!(fs::read(&real).unwrap(), b"real-token");
+    // Hard link.
+    let hard = dir.path.join("hard.token");
+    link_hard(&real, &hard);
+    let (result, _) = create_for(&hard);
+    assert!(format!("{result:?}").contains("hard linked"));
+    assert_eq!(fs::read(&real).unwrap(), b"real-token");
+    // Directory.
+    let directory = dir.path.join("directory.token");
+    DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    let (result, _) = create_for(&directory);
+    assert!(format!("{result:?}").contains("regular file"));
+    // Missing parent.
+    let missing = dir.path.join("missing/token.file");
+    let (result, _) = create_for(&missing);
+    assert!(format!("{result:?}").contains("directory unavailable"));
+    // No token was created by any rejected call.
+    let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+    assert!(store
+        .read_view()
+        .unwrap()
+        .tokens_for_user("admin")
+        .unwrap()
+        .is_empty());
+    drop(store);
+    // Unwritable parent directory fails before DB token creation and leaves no temp file.
+    let readonly = dir.path.join("readonly-dir");
+    DirBuilder::new().mode(0o700).create(&readonly).unwrap();
+    fs::set_permissions(&readonly, Permissions::from_mode(0o500)).unwrap();
+    let readonly_target = readonly.join("token.file");
+    let (result, _) = create_for(&readonly_target);
+    assert!(format!("{result:?}").contains("temporary token file"));
+    assert!(fs::read_dir(&readonly).unwrap().next().is_none());
+    fs::set_permissions(&readonly, Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+    assert!(store
+        .read_view()
+        .unwrap()
+        .tokens_for_user("admin")
+        .unwrap()
+        .is_empty());
+    drop(store);
+    // Valid existing 0600 single-link file is replaced atomically.
+    let valid = dir.path.join("valid.token");
+    write_mode(&valid, 0o600, b"old-valid-token");
+    let (result, out) = create_for(&valid);
+    assert!(result.is_ok(), "{result:?}");
+    let meta = fs::symlink_metadata(&valid).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(meta.nlink(), 1);
+    let raw = out.lines().nth(2).expect("raw token");
+    assert!(is_valid_pat(raw));
+    assert_eq!(fs::read_to_string(&valid).unwrap().trim(), raw);
+    assert!(fs::read_dir(&dir.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .all(|name| !name.starts_with(".patrol-token-tmp-")));
+}
+
+fn link_hard(source: &Path, destination: &Path) {
+    fs::hard_link(source, destination).expect("hard link");
+}
+
+#[test]
+fn token_commands_refuse_root_unknown_user_disabled_user_and_extremes() {
+    let dir = TestDir::new();
+    let state = dir.state("state");
+    let (uid, _) = bootstrap_admin(&dir, &state);
+    let state_text = state.to_str().unwrap();
+    let root_file = dir.path.join("root.token");
+    let root_args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+        "--label",
+        "root",
+        "--token-file",
+        root_file.to_str().unwrap(),
+    ]);
+    let root_missing_state = dir.state("root-token-state");
+    let root_list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        root_missing_state.to_str().unwrap(),
+        "--user-id",
+        "admin",
+    ]);
+    for args in [&root_args, &root_list_args] {
+        let (result, out, prompts) = run_cli(args, 0, false, NOW, &[]);
+        assert!(matches!(result, Err(CliError::Failed(_))));
+        assert!(format!("{result:?}").contains("root"));
+        assert!(out.is_empty());
+        assert!(prompts.is_empty());
+    }
+    assert!(!root_file.exists());
+    assert!(!root_missing_state.exists());
+    // Unknown user and disabled user are refused before writing a token file.
+    let missing_file = dir.path.join("missing-user.token");
+    let missing_args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "ghost",
+        "--label",
+        "x",
+        "--token-file",
+        missing_file.to_str().unwrap(),
+    ]);
+    let (result, _, _) = run_cli(&missing_args, uid, false, NOW, &[]);
+    assert!(format!("{result:?}").contains("not found"));
+    assert!(!missing_file.exists());
+    let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+    let audit = AuditRecord::new("aud-disabled-user", "user.create", "user", "ok");
+    let phc = patrol_auth::hash_password("disabled-user-password-123").unwrap();
+    store
+        .write(actor, NOW, move |txn| {
+            txn.create_user(
+                &audit,
+                NewUser {
+                    id: "u-disabled".to_string(),
+                    username: "disabled".to_string(),
+                    password_hash: phc,
+                    role: UserRole::Operator,
+                    disabled_at: Some(NOW),
+                },
+            )
+        })
+        .unwrap();
+    drop(store);
+    let disabled_file = dir.path.join("disabled.token");
+    let disabled_args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "u-disabled",
+        "--label",
+        "x",
+        "--token-file",
+        disabled_file.to_str().unwrap(),
+    ]);
+    let (result, _, _) = run_cli(&disabled_args, uid, false, NOW, &[]);
+    assert!(format!("{result:?}").contains("disabled"));
+    assert!(!disabled_file.exists());
+    // i64::MAX now overflows 90d expiry cleanly; no panic and no file/token.
+    let max_file = dir.path.join("max.token");
+    let max_args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+        "--label",
+        "max",
+        "--token-file",
+        max_file.to_str().unwrap(),
+    ]);
+    let (result, _, _) = run_cli(&max_args, uid, false, i64::MAX, &[]);
+    assert!(format!("{result:?}").contains("overflow"));
+    assert!(!max_file.exists());
+    // i64::MIN now works and listing at i64::MAX marks it expired without panic.
+    let min_file = dir.path.join("min.token");
+    let min_args = strings(&[
+        "token",
+        "create",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+        "--label",
+        "min",
+        "--token-file",
+        min_file.to_str().unwrap(),
+    ]);
+    let (result, _, _) = run_cli(&min_args, uid, false, i64::MIN, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    let list_args = strings(&[
+        "token",
+        "list",
+        "--state-dir",
+        state_text,
+        "--user-id",
+        "admin",
+    ]);
+    let (result, out, _) = run_cli(&list_args, uid, false, i64::MAX, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(out.ends_with("\texpired\n"));
+}
+
+#[test]
+fn doctor_prints_exact_local_trusted_text_and_validates_all_permissions() {
+    let dir = TestDir::new();
+    let uid = dir.uid();
+    let state = dir.state("state");
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let db = state.join("patrol.db");
+    let key = state.join("admin.key");
+    let lock = state.join("patrol.lock");
+    let token_inside = state.join("cli.token");
+    write_mode(&db, 0o600, b"db");
+    write_mode(&key, 0o600, b"key");
+    write_mode(&lock, 0o600, b"lock");
+    write_mode(&token_inside, 0o600, b"token");
+    let backups = state.join("backups");
+    DirBuilder::new().mode(0o700).create(&backups).unwrap();
+    let backup = backups.join("patrol-before-old.db");
+    write_mode(&backup, 0o600, b"backup");
+    let state_text = state.to_str().unwrap();
+    let args = strings(&["doctor", "--state-dir", state_text]);
+    let (result, out, prompts) = run_cli(&args, uid, false, NOW, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(prompts.is_empty());
+    assert_eq!(
+        out,
+        format!(
+            "{}\npermissions: ok\n",
+            doctor::LOCAL_TRUSTED_LINES.join("\n")
+        )
+    );
+    for required in [
+        "runtime: local-trusted",
+        "same-uid: the daemon and the operators share one OS account",
+        "sandbox: the worktree and this process are not a sandbox",
+        "readable-by-local-agent: database, token files, admin.key, blind.key",
+    ] {
+        assert!(out.contains(required));
+    }
+    for warning in [
+        "HTTP",
+        "TLS",
+        "cookie",
+        "visible to other local ports",
+        "loopback is not authentication",
+    ] {
+        assert!(out.contains(warning), "missing warning {warning}");
+    }
+    assert!(!out.contains(state_text));
+    assert!(!out.contains("patrol.db"));
+    assert!(!out.contains("cli.token"));
+    // Explicit token file path is validated when supplied.
+    let external_token = dir.path.join("external.token");
+    write_mode(&external_token, 0o600, b"token");
+    let external_args = strings(&[
+        "doctor",
+        "--state-dir",
+        state_text,
+        "--token-file",
+        external_token.to_str().unwrap(),
+    ]);
+    assert!(run_cli(&external_args, uid, false, NOW, &[]).0.is_ok());
+
+    let expect_fail = |args: &[String], euid: u32, needle: &str| {
+        let (result, out, _) = run_cli(args, euid, false, NOW, &[]);
+        assert!(matches!(result, Err(CliError::Failed(_))));
+        let rendered = format!("{result:?}");
+        assert!(rendered.contains(needle), "{rendered:?} missing {needle}");
+        assert!(!rendered.contains(state_text));
+        assert!(out.contains("runtime: local-trusted"));
+    };
+    // State directory permissions 0700.
+    fs::set_permissions(&state, Permissions::from_mode(0o755)).unwrap();
+    expect_fail(&args, uid, "0700");
+    fs::set_permissions(&state, Permissions::from_mode(0o700)).unwrap();
+    // DB, admin.key, backup and token files 0600.
+    for (path, needle) in [
+        (&db, "database"),
+        (&key, "admin.key"),
+        (&backup, "backup file"),
+        (&token_inside, "token/state file"),
+    ] {
+        fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
+        expect_fail(&args, uid, needle);
+        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    }
+    // Explicit token file checks: loose, symlink, hardlink, missing.
+    fs::set_permissions(&external_token, Permissions::from_mode(0o644)).unwrap();
+    expect_fail(&external_args, uid, "token file");
+    fs::set_permissions(&external_token, Permissions::from_mode(0o600)).unwrap();
+    let external_link = dir.path.join("external-link.token");
+    std::os::unix::fs::symlink(&external_token, &external_link).unwrap();
+    let link_args = strings(&[
+        "doctor",
+        "--state-dir",
+        state_text,
+        "--token-file",
+        external_link.to_str().unwrap(),
+    ]);
+    expect_fail(&link_args, uid, "symlink");
+    let external_hard = dir.path.join("external-hard.token");
+    fs::hard_link(&external_token, &external_hard).unwrap();
+    let hard_args = strings(&[
+        "doctor",
+        "--state-dir",
+        state_text,
+        "--token-file",
+        external_hard.to_str().unwrap(),
+    ]);
+    expect_fail(&hard_args, uid, "hard linked");
+    fs::remove_file(&external_hard).unwrap();
+    let missing_token = dir.path.join("missing-external.token");
+    let missing_args = strings(&[
+        "doctor",
+        "--state-dir",
+        state_text,
+        "--token-file",
+        missing_token.to_str().unwrap(),
+    ]);
+    expect_fail(&missing_args, uid, "unavailable");
+    // Owner mismatch and root refusal; root produces no output and no side effect.
+    expect_fail(&args, uid.wrapping_add(1), "owner mismatch");
+    let root_state = dir.state("doctor-root-missing");
+    let root_args = strings(&["doctor", "--state-dir", root_state.to_str().unwrap()]);
+    let (root_result, root_out, prompts) = run_cli(&root_args, 0, false, NOW, &[]);
+    assert!(format!("{root_result:?}").contains("root"));
+    assert!(root_out.is_empty());
+    assert!(prompts.is_empty());
+    assert!(!root_state.exists());
+    // Symlink state directory and missing state directory are rejected.
+    let link_state = dir.path.join("state-link");
+    std::os::unix::fs::symlink(&state, &link_state).unwrap();
+    let link_state_args = strings(&["doctor", "--state-dir", link_state.to_str().unwrap()]);
+    let (result, _, _) = run_cli(&link_state_args, uid, false, NOW, &[]);
+    assert!(format!("{result:?}").contains("symlink"));
+    let missing_state = dir.path.join("state-missing");
+    let missing_state_args = strings(&["doctor", "--state-dir", missing_state.to_str().unwrap()]);
+    let (result, _, _) = run_cli(&missing_state_args, uid, false, NOW, &[]);
+    assert!(format!("{result:?}").contains("unavailable"));
+}
+
+#[test]
+fn bootstrap_and_recover_handle_i64_extreme_timestamps_without_panic() {
+    let dir = TestDir::new();
+    let uid = dir.uid();
+    let state = dir.state("state-extreme");
+    let state_text = state.to_str().unwrap();
+    let args = strings(&[
+        "bootstrap",
+        "--state-dir",
+        state_text,
+        "--username",
+        "admin",
+    ]);
+    let (result, _, _) = run_cli(
+        &args,
+        uid,
+        true,
+        i64::MAX,
+        &["extreme-password-123", "extreme-password-123"],
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let recover_args = strings(&["recover", "--state-dir", state_text, "--username", "admin"]);
+    let (result, _, _) = run_cli(
+        &recover_args,
+        uid,
+        true,
+        i64::MIN,
+        &["extreme-password-456", "extreme-password-456"],
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let store = Store::open(StoreConfig::new(&state), i64::MAX).unwrap();
+    let view = store.read_view().unwrap();
+    let admin = view.user_by_id("admin").unwrap().unwrap();
+    assert!(verify_password("extreme-password-456", admin.password_hash()).unwrap());
+    assert_eq!(admin.created_at, i64::MAX);
+}
+
+#[test]
+fn root_is_refused_for_every_offline_command_without_side_effects() {
+    let dir = TestDir::new();
+    let state = dir.state("root-state");
+    let token_file = dir.path.join("root.token");
+    let state_text = state.to_str().unwrap();
+    let token_path = token_file.to_str().unwrap();
+    let commands = vec![
+        strings(&[
+            "bootstrap",
+            "--state-dir",
+            state_text,
+            "--username",
+            "admin",
+        ]),
+        strings(&["recover", "--state-dir", state_text, "--username", "admin"]),
+        strings(&["doctor", "--state-dir", state_text]),
+        strings(&[
+            "token",
+            "create",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+            "--label",
+            "x",
+            "--token-file",
+            token_path,
+        ]),
+        strings(&[
+            "token",
+            "list",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+        ]),
+        strings(&[
+            "token",
+            "revoke",
+            "--state-dir",
+            state_text,
+            "--token-id",
+            "tok_x",
+        ]),
+        strings(&[
+            "token",
+            "revoke-all",
+            "--state-dir",
+            state_text,
+            "--user-id",
+            "admin",
+        ]),
+    ];
+    for args in commands {
+        let (result, out, prompts) = run_cli(
+            &args,
+            0,
+            true,
+            NOW,
+            &["admin-password-123", "admin-password-123"],
+        );
+        assert!(matches!(result, Err(CliError::Failed(_))), "{args:?}");
+        assert!(format!("{result:?}").contains("root"));
+        assert!(out.is_empty(), "{args:?}");
+        assert!(prompts.is_empty(), "{args:?}");
+        assert!(!state.exists());
+        assert!(!token_file.exists());
+    }
+}
