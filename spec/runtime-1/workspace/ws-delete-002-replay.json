@@ -21,7 +21,7 @@
   },
   "response": {
     "v": 1,
-    "id": "req-ws-delete-0002",
+    "id": "req-ws-delete-0002b",
     "result": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "deleted": true,

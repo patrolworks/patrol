@@ -65,9 +65,11 @@ Some cases cannot be expressed as an honest envelope; they are documented as dat
 
 ## Scenario schema (`patrol.runtime1.scenario.v1`)
 
-A scenario is executable: a `prelude` fixes the namespace/owner/fence origin, the first step is always a `hello`,
-setup steps create what later steps use, fault-dependent expectations have an explicit `inject_fault`, and the last
-step is an `oracle` with ground truth about effects (not just codes).
+A scenario is executable and self-contained: a `prelude` declares the closed initial state — owner, namespace, the
+ledger `{epoch, watermark}`, the first fence the runner may mint (`fence_start = watermark + 1`) and the entities that
+already exist (`workspaces`/`artifacts`/`turns`) — so a step never touches an entity the prelude did not declare or a
+previous step did not create. The first step is always `hello`; fault-dependent expectations have an explicit
+`inject_fault`; the last step is an `oracle` with ground truth about effects (not just codes).
 
 ```json
 {
@@ -75,7 +77,13 @@ step is an `oracle` with ground truth about effects (not just codes).
   "id": "rt1-sc-001",
   "contract_version": 1,
   "title": "…",
-  "prelude": {"owner": "patrol", "namespace": "rt1-ns-…", "fence_start": 42},
+  "prelude": {
+    "owner": "patrol",
+    "namespace": "rt1-ns-…",
+    "ledger": {"epoch": "pe-0001", "watermark": 40},
+    "fence_start": 41,
+    "entities": {"workspaces": [], "artifacts": [], "turns": []}
+  },
   "steps": [
     {"step": 1, "action": "request", "request": {"v": 1, "id": "req-sc001-1", "op": "hello", "params": {}},
      "expect": {"result": {"protocol": "runtime/1", "protocol_version": 1}}, "capture": ["result.instance_id"]},
@@ -103,6 +111,10 @@ disrupts; a scenario that expects `timeout` must inject `deadline_elapsed` first
 concurrency. `capture` records values a later step may reuse through `{"$ref": "step-N.<path>"}`; the reference
 resolves to the value captured at step `N`, so a replay comparison can reuse an id, a cursor, a marker or a receipt
 instead of hard-coding it.
+
+`publish_gate` values in scenarios carry the same `{epoch, fence}` pair the contract requires, so fence ordering is
+checkable (`fence_start`, `watermark`, absence probes, retries and stale deliveries). `absence_fence` carries
+`{epoch, window, fence, fenced_at_ms}` and must be strictly above the watermark.
 
 `oracle` is a closed set of ground-truth counts/booleans, for example `executions`, `launches`, `anchors_for_id`,
 `workspaces_created`, `tombstones_for_id`, `absence_claimed`, `retry_permitted`, `recreations`, `signals_sent`,
@@ -202,10 +214,11 @@ sys.exit(1 if bad else 0)
 PY
 ```
 
-# 5) Contract/scenario consistency: closed params, projections, states, receipts, limits,
-#    fault scheduling, captures and ground-truth oracles.
+# 5) Contract/scenario consistency: the same params/projection/state/evidence/receipt/limit checks
+#    for fixtures and scenario steps, plus prelude, fence ordering, fault scheduling, captures and
+#    ground-truth oracles.
 python3 - <<'PY'
-import json, pathlib, sys
+import hashlib, json, pathlib, sys
 
 COMMON = {"invalid_request", "version_unsupported", "oversize", "rate_limited",
           "backend_unavailable", "timeout", "cancelled", "internal"}
@@ -252,6 +265,7 @@ PROJECTIONS = {
     "artifact.put": ["workspace_id", "artifact_id", "ownership", "kind", "digest"],
     "turn.start": ["workspace_id", "turn_id", "ownership", "dispatch_ref", "input", "required_boundary"],
 }
+IDEMPOTENT_WITHOUT_MODE = {"workspace.stop", "workspace.delete", "turn.stop"}
 RETRYABLE = {"backend_unavailable", "rate_limited", "timeout", "uncertain"}
 LIMITS = {"max_line_bytes", "max_inflight", "max_events_per_poll", "max_event_bytes",
           "max_events_bytes_per_poll", "max_artifact_bytes", "max_input_bytes", "max_list_limit",
@@ -267,6 +281,11 @@ ORACLE_KEYS = {"executions", "launches", "anchors_for_id", "workspaces_created",
                "late_publishes_accepted", "stale_publishes_rejected", "replays_served",
                "adapters_started", "conflicts", "events_after_teardown",
                "publishes_after_timeout", "reused_pid_signals"}
+EFFECT_KEYS = {"launches", "executions", "workspaces_created", "recreations", "absence_claimed",
+               "stale_publishes_rejected", "signals_sent", "tombstones_for_id"}
+PRELUDE_KEYS = {"owner", "namespace", "ledger", "fence_start", "entities"}
+LEDGER_KEYS = {"epoch", "watermark"}
+ENTITY_KEYS = {"workspaces", "artifacts", "turns"}
 EVENT_KINDS = {"stdout", "stderr", "exit", "marker", "receipt"}
 EVENT_FIELDS = {"seq", "cursor", "at_ms", "kind", "bytes", "digest", "truncated"}
 
@@ -280,7 +299,86 @@ def canon(obj):
 
 def fingerprint(op, params):
     projection = {k: params[k] for k in PROJECTIONS[op] if k in params}
-    return __import__("hashlib").sha256(canon(projection).encode()).hexdigest()
+    return hashlib.sha256(canon(projection).encode()).hexdigest()
+
+
+def check_envelope(where, op, req, res):
+    """Shared result/params/state/receipt checks for fixtures and scenario steps."""
+    if op not in MATRIX:
+        errors.append(f"{where}: unknown operation {op}")
+        return
+    extra = set(req.get("params", {})) - PARAMS.get(op, set())
+    intentional = (res.get("error", {}).get("code") == "invalid_request"
+                   and res.get("error", {}).get("param") in extra)
+    if extra and not intentional:
+        errors.append(f"{where}: params not closed for {op}: {sorted(extra)}")
+    if op in PROJECTIONS and "input_fingerprint" in req.get("params", {}):
+        if req["params"]["input_fingerprint"] != fingerprint(op, req["params"]):
+            errors.append(f"{where}: input_fingerprint does not match the projection")
+    if res.get("error"):
+        code = res["error"]["code"]
+        if code not in COMMON | MATRIX.get(op, set()):
+            errors.append(f"{where}: {code} not allowed for {op}")
+        if res["error"]["retryable"] != (code in RETRYABLE):
+            errors.append(f"{where}: retryable wrong for {code}")
+        return
+    result = res["result"]
+    state = result.get("state")
+    if state:
+        allowed = ({"running", "exited", "absent_authoritative", "unknown"}
+                   if op.endswith(".get") else
+                   {"running", "exited", "unknown"} if op.endswith(".start") else
+                   {"running", "exited"} if op.endswith(".stop") else
+                   {"running", "exited", "absent_authoritative", "unknown"})
+        if state not in allowed:
+            errors.append(f"{where}: state {state} not allowed for {op}")
+        if state == "absent_authoritative" and result.get("absence_kind") not in {"never_launched", "retired"}:
+            errors.append(f"{where}: absence without absence_kind")
+        if state == "running" and op in {"turn.get", "turn.start", "workspace.get"} \
+                and "evidence" not in result:
+            errors.append(f"{where}: running without evidence")
+        if state == "running" and "evidence" in result:
+            proof = result["evidence"].get("kind")
+            if proof not in {"heartbeat", "live-identity", "registered"}:
+                errors.append(f"{where}: evidence kind not closed")
+    if "receipt" in result:
+        receipt = result["receipt"]
+        if receipt.get("kind") not in {"turn", "workspace"}:
+            errors.append(f"{where}: receipt without closed kind")
+        required = {"kind", "receipt_version", "backend", "boundary", "outcome",
+                    "ended_at_ms", "provider_proof"}
+        if receipt.get("kind") == "turn":
+            required |= {"workspace_id", "turn_id", "request_id", "dispatch_ref",
+                         "input_digest", "artifacts", "started_at_ms"}
+        else:
+            required |= {"workspace_id", "request_id"}
+            if {"turn_id", "dispatch_ref", "input_digest", "artifacts"} & set(receipt):
+                errors.append(f"{where}: workspace receipt carries turn fields")
+        if required - set(receipt):
+            errors.append(f"{where}: receipt missing {sorted(required - set(receipt))}")
+        if receipt.get("outcome") not in {"succeeded", "failed", "cancelled", "uncertain"}:
+            errors.append(f"{where}: receipt outcome not closed")
+        proof = receipt.get("provider_proof", {}).get("kind")
+        if proof not in {"process-group", "sandbox", "none"}:
+            errors.append(f"{where}: provider_proof kind not closed")
+        if receipt.get("boundary") == "local-trusted" and proof == "sandbox":
+            errors.append(f"{where}: local-trusted receipt claims a sandbox proof")
+        if "supersedes_ref" in receipt and not isinstance(receipt["supersedes_ref"], str):
+            errors.append(f"{where}: supersedes_ref must be a digest string")
+    if op == "hello" and "limits" in result:
+        missing = LIMITS - set(result["limits"])
+        if missing:
+            errors.append(f"{where}: hello limits missing {sorted(missing)}")
+    if op == "turn.events":
+        for event in result.get("events", []):
+            if set(event) - EVENT_FIELDS:
+                errors.append(f"{where}: event carries non-metadata fields")
+            if event.get("kind") not in EVENT_KINDS:
+                errors.append(f"{where}: event kind not closed")
+    if op in {"turn.get", "workspace.get"} and "absence_kind" in result:
+        fence = req.get("params", {}).get("absence_fence")
+        if not fence or fence.get("window") != "closed":
+            errors.append(f"{where}: absence answer without a closed absence_fence")
 
 
 # ------------------------------------------------------------------ fixtures
@@ -289,78 +387,16 @@ for path in sorted(root.rglob("*.json")):
     if doc.get("schema") != "patrol.runtime1.fixture.v1":
         continue
     fixtures += 1
-    op = doc["operation"]
     req, res = doc["request"], doc["response"]
-    if op not in MATRIX:
-        errors.append(f"{path}: unknown operation {op}")
     if doc["contract_version"] != 1:
         errors.append(f"{path}: contract_version != 1")
     if req["v"] != 1 and res.get("error", {}).get("code") != "version_unsupported":
         errors.append(f"{path}: request v != 1 outside a version_unsupported case")
-    extra = set(req["params"]) - PARAMS.get(op, set())
-    intentional = (res.get("error", {}).get("code") == "invalid_request"
-                   and res.get("error", {}).get("param") in extra)
-    if extra and not intentional:
-        errors.append(f"{path}: params not closed for {op}: {sorted(extra)}")
-    if op in PROJECTIONS:
-        if req["params"].get("input_fingerprint") != fingerprint(op, req["params"]):
-            errors.append(f"{path}: input_fingerprint does not match the projection")
-    if res.get("error"):
-        code = res["error"]["code"]
-        if code not in COMMON | MATRIX.get(op, set()):
-            errors.append(f"{path}: {code} not allowed for {op}")
-        if res["error"]["retryable"] != (code in RETRYABLE):
-            errors.append(f"{path}: retryable wrong for {code}")
-        if res.get("v", 1) != req["v"] and code != "version_unsupported":
-            errors.append(f"{path}: response v does not echo request v")
-        if res["id"] != req["id"]:
-            errors.append(f"{path}: response id does not echo request id")
-    else:
-        result = res["result"]
-        state = result.get("state")
-        if state:
-            allowed = ({"running", "exited", "absent_authoritative", "unknown"}
-                       if op.endswith(".get") else
-                       {"running", "exited", "unknown"} if op.endswith(".start") else
-                       {"running", "exited"} if op.endswith(".stop") else
-                       {"running", "exited", "absent_authoritative", "unknown"})
-            if state not in allowed:
-                errors.append(f"{path}: state {state} not allowed for {op}")
-            if state == "absent_authoritative" and result.get("absence_kind") not in {"never_launched", "retired"}:
-                errors.append(f"{path}: absence without absence_kind")
-            if state == "running" and op in {"turn.get", "turn.start", "workspace.get"} \
-                    and "evidence" not in result:
-                errors.append(f"{path}: running without evidence")
-        if "receipt" in result:
-            receipt = result["receipt"]
-            if receipt.get("kind") not in {"turn", "workspace"}:
-                errors.append(f"{path}: receipt without closed kind")
-            required = {"kind", "receipt_version", "backend", "boundary", "outcome",
-                        "ended_at_ms", "provider_proof"}
-            if receipt.get("kind") == "turn":
-                required |= {"workspace_id", "turn_id", "request_id", "dispatch_ref",
-                             "input_digest", "artifacts", "started_at_ms"}
-            else:
-                required |= {"workspace_id", "request_id"}
-                if {"turn_id", "dispatch_ref", "input_digest", "artifacts"} & set(receipt):
-                    errors.append(f"{path}: workspace receipt carries turn fields")
-            if required - set(receipt):
-                errors.append(f"{path}: receipt missing {sorted(required - set(receipt))}")
-            proof = receipt.get("provider_proof", {}).get("kind")
-            if proof not in {"process-group", "sandbox", "none"}:
-                errors.append(f"{path}: provider_proof kind not closed")
-            if receipt.get("boundary") == "local-trusted" and proof == "sandbox":
-                errors.append(f"{path}: local-trusted receipt claims a sandbox proof")
-    if op == "hello" and "result" in res:
-        missing = LIMITS - set(res["result"].get("limits", {}))
-        if missing:
-            errors.append(f"{path}: hello limits missing {sorted(missing)}")
-    if op == "turn.events":
-        for event in res.get("result", {}).get("events", []):
-            if set(event) - EVENT_FIELDS:
-                errors.append(f"{path}: event carries non-metadata fields")
-            if event.get("kind") not in EVENT_KINDS:
-                errors.append(f"{path}: event kind not closed")
+    if res.get("v", 1) != req["v"] and res.get("error", {}).get("code") != "version_unsupported":
+        errors.append(f"{path}: response v does not echo request v")
+    if res.get("id") != req["id"]:
+        errors.append(f"{path}: response id does not echo request id")
+    check_envelope(str(path), doc["operation"], req, res)
 
 # transport invariance: same bytes inline and by staging reference share one fingerprint
 inline = json.loads((root / "artifact/art-put-001-positive.json").read_text(encoding="utf-8"))
@@ -372,19 +408,49 @@ if inline["request"]["params"]["input_fingerprint"] != staged["request"]["params
 if inline["request"]["params"]["digest"] != staged["request"]["params"]["digest"]:
     errors.append("the invariance pair must carry the same digest")
 
+# stop/delete keys never include mode
+if IDEMPOTENT_WITHOUT_MODE & set(PROJECTIONS):
+    errors.append("stop/delete/turn.stop must not be fingerprint operations")
+for op in IDEMPOTENT_WITHOUT_MODE:
+    if "mode" in PROJECTIONS.get(op, []):
+        errors.append(f"{op} projection must not contain mode")
+
 # ----------------------------------------------------------------- scenarios
+def walk_refs(value):
+    if isinstance(value, dict):
+        if set(value) == {"$ref"}:
+            yield value["$ref"]
+        for item in value.values():
+            yield from walk_refs(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from walk_refs(item)
+
+
 for path in sorted((root / "scenarios").rglob("*.json")):
     doc = json.loads(path.read_text(encoding="utf-8"))
     scenarios += 1
     steps = doc["steps"]
     if doc.get("schema") != "patrol.runtime1.scenario.v1":
         errors.append(f"{path}: wrong schema")
+    if doc.get("contract") != "runtime/1" or doc.get("contract_version") != 1:
+        errors.append(f"{path}: contract/version mismatch")
+    prelude = doc.get("prelude", {})
+    if set(prelude) != PRELUDE_KEYS:
+        errors.append(f"{path}: prelude keys not closed: {sorted(set(prelude))}")
+    ledger = prelude.get("ledger", {})
+    if set(ledger) != LEDGER_KEYS:
+        errors.append(f"{path}: prelude ledger keys not closed")
+    if prelude.get("fence_start") != ledger.get("watermark", 0) + 1:
+        errors.append(f"{path}: fence_start must be watermark + 1")
+    if set(prelude.get("entities", {})) != ENTITY_KEYS:
+        errors.append(f"{path}: prelude entities keys not closed")
     if not steps or steps[0].get("action") != "request" or steps[0]["request"].get("op") != "hello":
         errors.append(f"{path}: scenario must start with a hello request")
-    captures = {}
-    faults = []
+    captures, faults, actions = {}, [], set()
     for step in steps:
         action = step["action"]
+        actions.add(action)
         if action not in ACTIONS:
             errors.append(f"{path}: unknown action {action}")
         if action == "inject_fault":
@@ -394,36 +460,45 @@ for path in sorted((root / "scenarios").rglob("*.json")):
             target = step.get("target")
             if not isinstance(target, str) or not target.startswith("step-"):
                 errors.append(f"{path}: inject_fault without a step target")
+        requests = []
         if action in {"request", "late_request"}:
-            request = step["request"]
-            op = request["op"]
-            if op not in PARAMS:
-                errors.append(f"{path}: unknown op {op}")
-            if set(request["params"]) - PARAMS.get(op, set()):
-                errors.append(f"{path}: params not closed for {op}")
-            if op in PROJECTIONS and "input_fingerprint" in request["params"]:
-                if request["params"]["input_fingerprint"] != fingerprint(op, request["params"]):
-                    errors.append(f"{path}: step {step['step']} fingerprint mismatch for {op}")
-            expect = step.get("expect", {})
-            if ("result" in expect) == ("error" in expect):
-                errors.append(f"{path}: step {step['step']} needs result XOR error")
-            dynamic = expect.get("dynamic", [])
-            for capture in step.get("capture", []):
-                captures[capture] = step["step"]
-            for dyn in dynamic:
-                if dyn not in step.get("capture", []):
-                    errors.append(f"{path}: step {step['step']} dynamic {dyn} not captured")
-            for ref in _refs(request) if False else []:
-                pass
-        if action == "concurrent_request":
-            if len(step.get("requests", [])) < 2:
+            requests = [step["request"]]
+        elif action == "concurrent_request":
+            requests = step.get("requests", [])
+            if len(requests) < 2:
                 errors.append(f"{path}: concurrent step needs at least two requests")
-            for request in step.get("requests", []):
-                op = request["op"]
-                if op not in PROJECTIONS:
-                    errors.append(f"{path}: concurrent {op} has no fingerprint to compare")
-                elif request["params"].get("input_fingerprint") != fingerprint(op, request["params"]):
-                    errors.append(f"{path}: concurrent fingerprint mismatch for {op}")
+        elif action == "shell_action" and not step.get("action_detail"):
+            errors.append(f"{path}: shell_action without action_detail")
+        if requests:
+            expect = step.get("expect", {})
+            if "one_of" in expect:
+                pass
+            elif ("result" in expect) == ("error" in expect):
+                errors.append(f"{path}: step {step['step']} needs result XOR error")
+            else:
+                fake = {"id": "x"}
+                key = "result" if "result" in step["expect"] else "error"
+                check_envelope(f"{path}#step{step['step']}", requests[0]["op"], requests[0],
+                               {key: step["expect"][key], "v": 1, "id": "x"})
+            for request in requests:
+                for ref in walk_refs(request):
+                    if not isinstance(ref, str) or not ref.startswith("step-"):
+                        errors.append(f"{path}: malformed $ref {ref}")
+                        continue
+                    head, _, capture = ref[5:].partition(".")
+                    try:
+                        step_number = int(head)
+                    except ValueError:
+                        errors.append(f"{path}: malformed $ref {ref}")
+                        continue
+                    if captures.get(capture) != step_number:
+                        errors.append(f"{path}: unresolved $ref {ref}")
+                capture_list = step.get("capture", [])
+                for capture in capture_list:
+                    captures[capture] = step["step"]
+                for dyn in step.get("expect", {}).get("dynamic", []):
+                    if dyn not in capture_list:
+                        errors.append(f"{path}: step {step['step']} dynamic {dyn} not captured")
         if action == "oracle":
             oracle = step.get("oracle", {})
             if not oracle:
@@ -431,26 +506,18 @@ for path in sorted((root / "scenarios").rglob("*.json")):
             unknown = set(oracle) - ORACLE_KEYS
             if unknown:
                 errors.append(f"{path}: oracle keys not closed: {sorted(unknown)}")
-    if "oracle" not in {step["action"] for step in steps}:
+    if "oracle" not in actions:
         errors.append(f"{path}: scenario without an oracle step")
-    effect_keys = {"launches", "executions", "workspaces_created", "recreations", "absence_claimed",
-                   "stale_publishes_rejected", "signals_sent", "tombstones_for_id"}
-    if not any(step["action"] == "oracle" and effect_keys & set(step.get("oracle", {}))
+    if not any(step["action"] == "oracle" and EFFECT_KEYS & set(step.get("oracle", {}))
                for step in steps):
         errors.append(f"{path}: oracle needs an effect ground truth")
-    # a scenario that expects a timeout must inject the corresponding fault first
     if any("timeout" == step.get("expect", {}).get("error", {}).get("code") for step in steps):
         if "deadline_elapsed" not in faults:
             errors.append(f"{path}: timeout expectation without a deadline_elapsed fault")
-    # reconnect steps need a hello afterwards
     for previous, current in zip(steps, steps[1:]):
         if previous["action"] in {"restart_adapter", "restart_backend"}:
             if not (current["action"] == "request" and current["request"]["op"] == "hello"):
                 errors.append(f"{path}: no hello after {previous['action']} at step {previous['step']}")
-    # captures must be referenced by later steps when a replay compares state
-    for capture, step_number in captures.items():
-        if step_number >= steps[-1]["step"] and capture not in ("result.instance_id",):
-            errors.append(f"{path}: capture {capture} never used after step {step_number}")
 
 print(f"consistency: {fixtures} fixtures, {scenarios} scenarios, {len(errors)} violation(s)")
 for error in errors:

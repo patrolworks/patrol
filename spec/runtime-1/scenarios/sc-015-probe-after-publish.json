@@ -1,0 +1,137 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-015",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "A publish that wins the race makes absence impossible",
+  "description": "The publish commits its watermark and anchor before the absence probe runs; the probe must observe the anchor and must not claim absence (the mirror image of sc-005).",
+  "prelude": {
+    "owner": "patrol",
+    "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "fence_start": 41,
+    "entities": {
+      "workspaces": [],
+      "artifacts": [],
+      "turns": []
+    }
+  },
+  "steps": [
+    {
+      "step": 1,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc015-1",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1",
+          "protocol_version": 1
+        }
+      },
+      "capture": [
+        "result.instance_id"
+      ]
+    },
+    {
+      "step": 2,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc015-2",
+        "op": "turn.start",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "dispatch_ref": "dk-0001",
+          "input": {
+            "artifact_id": "art-5e6f7a8b9c0d1e2f",
+            "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+          },
+          "deadline_ms": 30000,
+          "publish_gate": {
+            "epoch": "pe-0001",
+            "fence": 40,
+            "issued_at_ms": 1765900040000
+          },
+          "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "evidence": {
+            "kind": "live-identity",
+            "pgid": 41234,
+            "leader_start": {
+              "mechanism": "starttime",
+              "value": "9876543"
+            }
+          }
+        }
+      },
+      "capture": [
+        "result.marker_id"
+      ]
+    },
+    {
+      "step": 3,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc015-3",
+        "op": "turn.get",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "absence_fence": {
+            "epoch": "pe-0001",
+            "window": "closed",
+            "fence": 41,
+            "fenced_at_ms": 1765900300000
+          },
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "evidence": {
+            "kind": "live-identity",
+            "pgid": 41234,
+            "leader_start": {
+              "mechanism": "starttime",
+              "value": "9876543"
+            }
+          }
+        }
+      },
+      "note": "the probe sees the anchor and cannot answer absence"
+    },
+    {
+      "step": 4,
+      "action": "oracle",
+      "oracle": {
+        "absence_claimed": false,
+        "launches": 1,
+        "anchors_for_id": 1,
+        "stale_publishes_rejected": 0
+      }
+    }
+  ]
+}

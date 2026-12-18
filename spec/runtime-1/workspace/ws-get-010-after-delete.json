@@ -17,7 +17,7 @@
         "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
       },
       "absence_fence": {
-        "ledger_epoch": "le-0001",
+        "epoch": "pe-0001",
         "window": "closed",
         "fence": 41,
         "fenced_at_ms": 1765900300000

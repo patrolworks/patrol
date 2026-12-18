@@ -169,7 +169,7 @@ Exactly one line per request, one of:
 | `workspace_unavailable` | Workspace exists but cannot serve the operation right now (teardown in progress, provider state lost without proof of absence). |
 | `backend_unavailable` | Backend or its required provider/CLI is absent, unreachable or incompatible. |
 | `not_found` | Durable entity is known not to exist to this owner/namespace. Never an absence claim by itself (§8). |
-| `conflict` | Same identifier with a different fingerprint/ownership/labels/mode, or an ambiguous recreation attempt. |
+| `conflict` | Same identifier with a different fingerprint/ownership/labels/intent (`mode`, stale fence, stale epoch), or an ambiguous recreation attempt. |
 | `ownership_mismatch` | Ownership/namespace/labels of the entity do not match the request; the backend refuses rather than adopts. |
 | `boundary_mismatch` | Requested trust boundary differs from the backend's declared `boundary`. |
 | `rate_limited` | Backend/provider quota or concurrency limit. |
@@ -276,8 +276,11 @@ Canonical JSON rules (deliberately narrow so every language agrees byte-for-byte
 - Concurrent requests for the same key MUST be serialized by the backend: exactly one wins; the other observes the
   winner (`running`/`exited`) or `conflict`. No interleaving may leave a half-created entity that a later `get`
   reports as healthy.
-- `hello`, `health`, `workspace.get`, `turn.get`, `artifact.get`, `artifact.list` and `turn.events` are read-only and
-  MUST NOT mutate durable state (internal cursor bookkeeping is allowed but not observable).
+- `hello`, `health`, `artifact.get`, `artifact.list` and `turn.events` are read-only and MUST NOT mutate durable
+  state (internal cursor bookkeeping is allowed but not observable).
+- **Exception — fenced absence probes.** `workspace.get`/`turn.get` with an `absence_fence` are *not* read-only: they
+  perform a durable compare-and-set that advances the namespace watermark before answering (§8.3/§8.6). The same call
+  without a fence stays read-only.
 
 ### 4.4 Identifier non-reuse
 
@@ -355,14 +358,14 @@ one) and an unknown feature in a caller requirement is `invalid_request`.
 
 | Operation | Features |
 | --- | --- |
-| `workspace.create` | `labels`, `base-sha`, `ownership`, `tombstone` |
+| `workspace.create` | `labels`, `base-sha`, `ownership`, `tombstone`, `publish-gate` |
 | `workspace.get` | `authoritative-absence`, `tombstone`, `running-evidence` |
 | `workspace.stop` | `cancel`, `group-proof` |
 | `workspace.delete` | `tombstone`, `teardown-status` |
 | `artifact.put` | `digest`, `staging-allowlist` |
 | `artifact.get` | `digest`, `staging-ref` |
 | `artifact.list` | (none) |
-| `turn.start` | `detached`, `create-only-marker`, `heartbeat` |
+| `turn.start` | `detached`, `create-only-marker`, `heartbeat`, `publish-gate` |
 | `turn.get` | `authoritative-absence`, `heartbeat`, `tombstone` |
 | `turn.events` | `cursor`, `gap-detection`, `expiry`, `post-exit` |
 | `turn.stop` | `cancel`, `interrupt`, `group-proof` |
@@ -607,8 +610,8 @@ MUST:
 `result: {"workspace_id","turn_id","state":"running","interrupt":"delivered","evidence":{…}}` (mode `interrupt`,
 turn record preserved) or error `uncertain`.
 
-- Idempotent by `(workspace_id, turn_id, ownership, request_id, mode)`; a different `mode` for the same
-  `request_id` is `conflict` (intent mismatch, §4.3).
+- Idempotent by `(workspace_id, turn_id, ownership, request_id)`; `mode` is intent and is compared after the key
+  (§4.3): the same `request_id` with a different `mode` is `conflict`, never a second key.
 - MUST signal only on proven identity (§13.2); otherwise `uncertain` and no signal.
 - MUST NOT infer that a turn never ran from a dead CLI, a missing anchor, a deleted sandbox or a `not_found` (§8.4).
 
@@ -653,7 +656,7 @@ Common transport-level codes, available to every operation regardless of row: `i
 | `turn.start` | yes (effect) | fingerprint (§4.2) | 30 s | `capability_missing`, `workspace_unavailable`, `not_found`, `conflict`, `ownership_mismatch`, `boundary_mismatch`, `uncertain` |
 | `turn.get` | no | — | 30 s | `capability_missing`, `not_found`, `ownership_mismatch`, `workspace_unavailable`, `conflict`, `uncertain` |
 | `turn.events` | no | — | 30 s | `capability_missing`, `not_found`, `ownership_mismatch` |
-| `turn.stop` | yes | `(workspace_id, turn_id, ownership, request_id, mode)` | 30 s | `capability_missing`, `not_found`, `ownership_mismatch`, `conflict`, `uncertain` |
+| `turn.stop` | yes | `(workspace_id, turn_id, ownership, request_id)` | 30 s | `capability_missing`, `not_found`, `ownership_mismatch`, `conflict`, `uncertain` |
 
 Notes:
 
@@ -689,41 +692,46 @@ every create/start it has observed for that workspace.
 `absence_fence` (optional in `get`, required for any authoritative absence):
 
 ```json
-{"ledger_epoch": "le-0001", "window": "closed", "fence": 41, "fenced_at_ms": 1765900000000}
+{"epoch": "pe-0001", "window": "closed", "fence": 41, "fenced_at_ms": 1765900000000}
 ```
 
 `publish_gate` (required on every publishing operation: `workspace.create`, `turn.start`):
 
 ```json
-{"fence": 42, "issued_at_ms": 1765900000000}
+{"epoch": "pe-0001", "fence": 42, "issued_at_ms": 1765900000000}
 ```
 
-The `fence` is a monotonic integer minted by the shell; the backend keeps one durable **fence watermark** per
-namespace and enforces it atomically **before** any launch (§8.3). `fenced_at_ms`/`issued_at_ms` are audit fields and
-are never used as the barrier: a timestamp cannot exclude a request that is delivered later.
+The `fence` is a monotonic integer minted by the shell and `epoch` identifies the shell's ledger generation. The backend
+keeps **one durable namespace state object** — `{epoch, watermark, last_absence?}` — and enforces it with a
+compare-and-set in **every** operation that reads or advances it (publish and fenced `get`, §8.6). Audit timestamps
+(`fenced_at_ms`/`issued_at_ms`) are never the barrier: a timestamp cannot exclude a request that is delivered later.
 
 `workspace.get`/`turn.get` rules:
 
 1. Without `absence_fence` (or with `window != "closed"`), the backend MUST NOT return `absent_authoritative`; it
    returns `unknown`.
-2. With a fence, the backend MAY return `absent_authoritative` only when **all** hold:
-   - `absence_fence.fence` is strictly greater than the durable fence watermark of the namespace, so no accepted
-     publish can be older than the fence;
+2. With a fence, the backend MAY return `absent_authoritative` only through **one serializable compare-and-set** that
+   reads the namespace state and the anchor/tombstone, validates, advances the watermark and commits **before** the
+   answer is emitted. All of these must hold inside that single step:
+   - `absence_fence.epoch` equals the recorded `epoch` of the namespace (a mismatch, including an older or unknown
+     generation, is `conflict`);
+   - `absence_fence.fence` is strictly greater than the recorded `watermark`, so no accepted publish can be older
+     than the fence;
    - no anchor exists for the id, or a tombstone exists with `teardown: "complete"`;
-   - the observation is fresh: `checked_at_ms` is generated for this response and is not older than
-     `limits.stale_after_ms`;
-   - ownership matches, and the ledger epoch is the one the backend last recorded for this namespace (an older epoch
-     is `conflict`);
-   - the backend then **persists the fence as the new watermark** as part of answering, so any publish still in flight
-     with `fence <= watermark` is refused afterwards (§8.6) instead of launching.
-3. The result MUST carry `absence_kind`:
+   - ownership matches and `checked_at_ms` is generated in this step (fresh, not older than
+     `limits.stale_after_ms`);
+   - the CAS commits `watermark = fence` and `last_absence = {fence, kind}` durably; the answer is emitted only after
+     the commit. A CAS failure (a concurrent publish or another probe won) is `conflict`, never absence.
+3. Repeating a fenced probe with the **same** epoch and fence returns the recorded `last_absence` answer without
+   advancing anything; a higher fence re-probes with a new CAS; a lower or mismatched-epoch fence is `conflict`.
+4. The result MUST carry `absence_kind`:
    - `never_launched` — no anchor was ever written and no create/start was observed: the **only** kind that permits
      a Retry of the same id;
    - `retired` — a tombstone with `teardown: "complete"` proves a previous entity was removed: the id is burnt and
      MUST NOT be retried or reused.
-4. A tombstone with `teardown: "pending"` is **not** absence: the backend returns `workspace_unavailable` (the id is
+5. A tombstone with `teardown: "pending"` is **not** absence: the backend returns `workspace_unavailable` (the id is
    known, the removal is unproven) and the caller MUST wait/reconcile.
-5. After a backend or provider restart with no readable anchor, tombstone **or watermark**, the answer is `unknown`
+6. After a backend or provider restart with no readable anchor, tombstone **or** namespace state, the answer is `unknown`
    — never absence; and a publishing call is refused (`backend_unavailable`) rather than launched unguarded.
 
 None of the following is sufficient, alone or in combination: a missing anchor, a dead CLI/supervisor, a provider
@@ -752,22 +760,40 @@ not a clock:
 
 - The shell mints `publish_gate.fence` as a strictly increasing integer per namespace and sends it with every
   publishing call (`workspace.create`, `turn.start`). It is part of the request, not of the fingerprint (§4.2).
-- The backend keeps one durable **fence watermark** per namespace and performs an atomic compare-and-set **before**
-  launching anything: accept only when `publish_gate.fence > watermark`, then persist `watermark = fence` in the same
-  durable step that records the anchor.
+- The backend keeps one durable **namespace state** `{epoch, watermark, last_absence?}` and performs an atomic
+  compare-and-set **before** launching anything: accept only when `publish_gate.epoch` equals the recorded epoch (or
+  the namespace is in bootstrap) and `publish_gate.fence > watermark`; then persist `watermark = fence` together with
+  the anchor in the same durable step. Publishing and fenced `get` (§8.3) use the **same** CAS over the same object,
+  so their interleavings are linearizable:
+  - probe wins first: it commits `watermark = fence`, answers absence, and a publish minted with a lower fence then
+    fails its CAS (`conflict`) and never launches;
+  - publish wins first: it commits `watermark` and writes the anchor, so a later probe sees the anchor and cannot
+    answer absence.
+- A backend MUST NOT answer an absence or launch a publish before the CAS commit is durable; it MUST NOT reuse a
+  watermark it failed to persist (unreadable/unwritable state is `backend_unavailable` for publish, `unknown` for
+  absence).
 - A publish with `fence <= watermark` is **stale**: it is refused with `conflict` (param `publish_gate`) and nothing is
   launched. This holds for a request that arrives after an absence answer, after a replay, after an adapter restart,
   or after another publish: the ordering, not the arrival time, decides.
-- Answering an authoritative absence also persists `watermark = absence_fence.fence` (§8.3 rule 4). Any in-flight
+- Answering an authoritative absence also persists `watermark = absence_fence.fence` (§8.3 rule 2). Any in-flight
   publish minted before that fence is therefore stale when it finally arrives, which closes the window between the
   absence answer and a late launch.
 - A legitimate retry after `never_launched` mints `fence > watermark`; it is a new attempt of the same id and the
   only case where the same `turn_id` may launch again.
 - Replay resolution comes first: if an anchor already exists for the key with the same intent, the backend returns
   the current state (`running`/`exited`) regardless of the fence, because no launch is needed.
-- Restart: the watermark MUST be durable across backend/provider restarts (anchor directory or provider label). If it
-  cannot be read, publishing is refused (`backend_unavailable`) and absence answers `unknown`; an unguarded launch is
-  never allowed.
+- Restart: the namespace state MUST be durable across backend/provider restarts. If it cannot be read, publishing is
+  refused (`backend_unavailable`) and absence answers `unknown`; an unguarded launch is never allowed.
+- **Epoch bootstrap and restore.** A namespace with no recorded state is in bootstrap: the first publishing call (or
+  fenced probe) records the presented epoch and fence. Afterwards an epoch mismatch is `conflict`, including a newer
+  epoch produced by a shell restore — the backend cannot verify a restore by itself. Recovery is an explicit,
+  auditable reset: `publish_gate: {"epoch": "pe-0002", "fence": 57, "reset_of": "pe-0001"}` is accepted only when
+  `reset_of` equals the recorded epoch **and** `fence > watermark`, and the CAS records the new epoch with the new
+  fence. A reset never lowers the watermark and never revives a retired id; an epoch that differs from the recorded
+  one without `reset_of` is `conflict`.
+- **Capability.** A backend/provider that cannot provide a durable per-namespace CAS barrier MUST NOT claim
+  `publish-gate`: publishing refuses with `capability_missing`, absence answers `unknown`, and the gap is escalated
+  before any extra persistence is added. A provider label alone, without a compare-and-set, is not a barrier.
 - Quiescence is an alternative only when a provider can prove a drained namespace (no in-flight create/exec); a
   backend that uses it MUST state so and still answer `unknown` when the proof is missing.
 
@@ -817,8 +843,12 @@ Rules:
   existing receipt is never edited in place.
 - `uncertain` is a valid outcome and is terminal until new evidence appears. When new evidence proves the outcome, the
   backend publishes a **new** receipt for the same entity carrying `supersedes_ref` (the SHA-256 of the previous
-  receipt's canonical JSON) and the new `outcome`; the previous receipt stays retrievable for audit. A receipt is never
-  rewritten, and a new receipt without `supersedes_ref` for an entity that already had one is `internal`.
+  receipt's canonical JSON) and the new `outcome`; a receipt is never rewritten, and a new receipt without
+  `supersedes_ref` for an entity that already had one is `internal`.
+- **Retention of superseded receipts:** the backend keeps superseded receipts for the entity's retention window and
+  lists them as `superseded_receipts: [{sha256, outcome}]` (metadata only) in the `get` result; the full previous
+  receipt stays with the shell that consumed it. Without that retention a supersede is refused (`internal`), so an
+  audit trail is never silently lost.
 
 ## 10. Effect semantics
 

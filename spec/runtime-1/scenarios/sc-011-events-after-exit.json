@@ -8,7 +8,20 @@
   "prelude": {
     "owner": "patrol",
     "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
-    "fence_start": 42
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "fence_start": 41,
+    "entities": {
+      "workspaces": [
+        "ws-1a2b3c4d5e6f7a8b"
+      ],
+      "artifacts": [
+        "art-5e6f7a8b9c0d1e2f"
+      ],
+      "turns": []
+    }
   },
   "steps": [
     {
@@ -51,6 +64,7 @@
           },
           "deadline_ms": 30000,
           "publish_gate": {
+            "epoch": "pe-0001",
             "fence": 100,
             "issued_at_ms": 1765900100000
           },
@@ -60,7 +74,15 @@
       },
       "expect": {
         "result": {
-          "state": "running"
+          "state": "running",
+          "evidence": {
+            "kind": "live-identity",
+            "pgid": 41234,
+            "leader_start": {
+              "mechanism": "starttime",
+              "value": "9876543"
+            }
+          }
         }
       }
     },

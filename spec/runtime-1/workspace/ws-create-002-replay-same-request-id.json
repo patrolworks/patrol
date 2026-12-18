@@ -25,6 +25,7 @@
       },
       "root_ref": "allowlist-ref-8b9c0d1e",
       "publish_gate": {
+        "epoch": "pe-0001",
         "fence": 42,
         "issued_at_ms": 1765900042000
       },

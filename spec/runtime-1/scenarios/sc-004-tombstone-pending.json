@@ -8,7 +8,16 @@
   "prelude": {
     "owner": "patrol",
     "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
-    "fence_start": 42
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "fence_start": 41,
+    "entities": {
+      "workspaces": [],
+      "artifacts": [],
+      "turns": []
+    }
   },
   "steps": [
     {
@@ -52,6 +61,7 @@
           },
           "root_ref": "allowlist-ref-8b9c0d1e",
           "publish_gate": {
+            "epoch": "pe-0001",
             "fence": 42,
             "issued_at_ms": 1765900042000
           },
@@ -61,7 +71,15 @@
       },
       "expect": {
         "result": {
-          "state": "running"
+          "state": "running",
+          "evidence": {
+            "kind": "live-identity",
+            "pgid": 41234,
+            "leader_start": {
+              "mechanism": "starttime",
+              "value": "9876543"
+            }
+          }
         }
       }
     },
@@ -108,7 +126,7 @@
             "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
           },
           "absence_fence": {
-            "ledger_epoch": "le-0001",
+            "epoch": "pe-0001",
             "window": "closed",
             "fence": 41,
             "fenced_at_ms": 1765900300000
@@ -145,6 +163,7 @@
           },
           "root_ref": "allowlist-ref-8b9c0d1e",
           "publish_gate": {
+            "epoch": "pe-0001",
             "fence": 42,
             "issued_at_ms": 1765900042000
           },

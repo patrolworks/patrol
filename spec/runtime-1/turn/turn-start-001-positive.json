@@ -24,6 +24,7 @@
       },
       "deadline_ms": 30000,
       "publish_gate": {
+        "epoch": "pe-0001",
         "fence": 43,
         "issued_at_ms": 1765900043000
       },
