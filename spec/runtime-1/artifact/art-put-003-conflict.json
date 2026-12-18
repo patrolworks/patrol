@@ -1,0 +1,35 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-art-put-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "artifact.put",
+  "case": "negative",
+  "description": "Same artifact_id with a different digest is a conflict; the stored artifact is never overwritten.",
+  "request": {
+    "v": 1,
+    "id": "req-art-put-0003",
+    "op": "artifact.put",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "artifact_id": "art-4d5e6f7a8b9c0d1e",
+      "request_id": "req-8f90123456a8ba9e",
+      "kind": "input",
+      "digest": "8b571df8e3c7122db523036a57f50ae85e7e75b4b0d2d742fac3fd87499a5325",
+      "content": {
+        "encoding": "base64",
+        "data": "c3ludGhldGljIHR1cm4gaW5wdXQ7IG5vIHNlY3JldCwgbm8gcHJvbXB0Cg=="
+      },
+      "input_fingerprint": "5e8f62cf73c1313b50d8303cd9626c011a18829cdc85f036625d0a3d722bbcd0"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-art-put-0003",
+    "error": {
+      "code": "conflict",
+      "retryable": false,
+      "param": "digest"
+    }
+  }
+}

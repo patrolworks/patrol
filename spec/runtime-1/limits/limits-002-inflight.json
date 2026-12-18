@@ -1,0 +1,24 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-limits-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "health",
+  "case": "negative",
+  "description": "More than max_inflight (8) unanswered requests on one connection is rate_limited.",
+  "request": {
+    "v": 1,
+    "id": "req-limits-0002",
+    "op": "health",
+    "params": {}
+  },
+  "response": {
+    "v": 1,
+    "id": "req-limits-0002",
+    "error": {
+      "code": "rate_limited",
+      "retryable": true
+    }
+  },
+  "notes": "The cap is per connection; a caller must pipeline at most 8 requests and correlate by id."
+}

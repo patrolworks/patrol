@@ -1,0 +1,28 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-hello-004",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.stop",
+  "case": "negative",
+  "description": "Calling an operation the backend did not advertise yields capability_missing, never an emulation.",
+  "request": {
+    "v": 1,
+    "id": "req-hello-0004",
+    "op": "workspace.stop",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "request_id": "req-1e2f3a4b5c6d7e8f",
+      "mode": "cancel"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-hello-0004",
+    "error": {
+      "code": "capability_missing",
+      "retryable": false
+    }
+  },
+  "notes": "See hello-002: this sandbox backend does not declare workspace.stop. Optional capabilities degrade observably only."
+}

@@ -1,0 +1,33 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-art-put-005",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "artifact.put",
+  "case": "negative",
+  "description": "A staging reference that resolves to a symlink/hardlink/non-regular file is refused before any read.",
+  "request": {
+    "v": 1,
+    "id": "req-art-put-0005",
+    "op": "artifact.put",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "artifact_id": "art-4d5e6f7a8b9c0d1e",
+      "request_id": "req-8f90123456a8baa0",
+      "kind": "input",
+      "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+      "input_fingerprint": "a0424b826313b1014509e3e17c0ec9a4d3ffebf19f1b698e6b50c419bee30848",
+      "staging_ref": "allowlist-ref-8b9c0d1e"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-art-put-0005",
+    "error": {
+      "code": "invalid_request",
+      "retryable": false,
+      "param": "staging_ref"
+    }
+  },
+  "notes": "Owner/mode/link-count/no-follow are validated; only allowlisted regular files are accepted."
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "patrol.runtime1.reference.v1",
+  "id": "rt1-limits-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "kind": "line_limit_case",
+  "description": "An envelope that cannot fit max_line_bytes is oversize; base64 expansion and JSON overhead count.",
+  "case": {
+    "operation": "artifact.put",
+    "decoded_bytes": 200000,
+    "encoded_envelope_bytes": 271912,
+    "max_line_bytes": 262144,
+    "verdict": "oversize"
+  },
+  "error": {
+    "code": "oversize",
+    "retryable": false,
+    "param": "content"
+  },
+  "notes": "The decoded payload is under max_artifact_bytes (262144) but the single-line envelope is over the cap. A backend must refuse, never split a message across lines or truncate silently."
+}

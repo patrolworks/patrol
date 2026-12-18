@@ -1,0 +1,126 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-hello-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "hello",
+  "case": "positive",
+  "description": "First message on a connection: local-trusted backend, full capability map and numeric limits.",
+  "request": {
+    "v": 1,
+    "id": "req-hello-0001",
+    "op": "hello",
+    "params": {}
+  },
+  "response": {
+    "v": 1,
+    "id": "req-hello-0001",
+    "result": {
+      "protocol": "runtime/1",
+      "protocol_version": 1,
+      "backend": {
+        "name": "local",
+        "version": "0.1.0"
+      },
+      "boundary": "local-trusted",
+      "instance_id": "inst-a1b2c3d4e5f6",
+      "capabilities": {
+        "hello": {
+          "version": 1,
+          "features": []
+        },
+        "health": {
+          "version": 1,
+          "features": []
+        },
+        "workspace.create": {
+          "version": 1,
+          "features": [
+            "labels",
+            "base-sha",
+            "ownership"
+          ]
+        },
+        "workspace.get": {
+          "version": 1,
+          "features": [
+            "tombstone",
+            "authoritative-absence"
+          ]
+        },
+        "workspace.stop": {
+          "version": 1,
+          "features": [
+            "cancel",
+            "interrupt"
+          ]
+        },
+        "workspace.delete": {
+          "version": 1,
+          "features": [
+            "tombstone"
+          ]
+        },
+        "artifact.put": {
+          "version": 1,
+          "features": [
+            "digest",
+            "staging-allowlist"
+          ]
+        },
+        "artifact.get": {
+          "version": 1,
+          "features": [
+            "digest"
+          ]
+        },
+        "artifact.list": {
+          "version": 1,
+          "features": []
+        },
+        "turn.start": {
+          "version": 1,
+          "features": [
+            "detached",
+            "create-only-marker"
+          ]
+        },
+        "turn.get": {
+          "version": 1,
+          "features": [
+            "authoritative-absence"
+          ]
+        },
+        "turn.events": {
+          "version": 1,
+          "features": [
+            "cursor",
+            "gap-detection",
+            "expiry"
+          ]
+        },
+        "turn.stop": {
+          "version": 1,
+          "features": [
+            "cancel",
+            "interrupt"
+          ]
+        }
+      },
+      "limits": {
+        "max_line_bytes": 262144,
+        "max_inflight": 8,
+        "max_events_per_poll": 256,
+        "max_event_bytes": 8192,
+        "max_events_bytes_per_poll": 262144,
+        "max_artifact_bytes": 262144,
+        "max_input_bytes": 262144,
+        "default_deadline_ms": 30000,
+        "max_deadline_ms": 300000,
+        "close_grace_ms": 5000,
+        "idle_close_ms": 600000
+      }
+    }
+  },
+  "notes": "hello is mandatory first; a second hello may only renegotiate and never resets workspace/turn state."
+}

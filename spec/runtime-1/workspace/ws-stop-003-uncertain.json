@@ -1,0 +1,29 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-stop-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.stop",
+  "case": "negative",
+  "description": "No provable process identity after a restart: uncertain, and nothing is signalled.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-stop-0003",
+    "op": "workspace.stop",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "request_id": "req-5c6d7e8f90123458",
+      "mode": "interrupt",
+      "deadline_ms": 30000
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-stop-0003",
+    "error": {
+      "code": "uncertain",
+      "retryable": true
+    }
+  },
+  "notes": "uncertain is retryable only as an identical replay; it never authorizes signalling a reused PID/PGID."
+}

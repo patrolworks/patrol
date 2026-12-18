@@ -1,0 +1,35 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-start-005",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.start",
+  "case": "negative",
+  "description": "Provider concurrency/quota limit: rate_limited is retryable with the same ids after backoff.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-start-0005",
+    "op": "turn.start",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-9c0d1e2f3a4b5c6d",
+      "request_id": "req-123456a8ba9c0d22",
+      "dispatch_key": "dk-6f7a8b9c0d1e2f3a",
+      "input": {
+        "artifact_id": "art-4d5e6f7a8b9c0d1e",
+        "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+      },
+      "deadline_ms": 30000,
+      "input_fingerprint": "79abd84c1e79ff0b5d98684c9c87668763ea698f790d584ea42913f76e3f5315"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-start-0005",
+    "error": {
+      "code": "rate_limited",
+      "retryable": true
+    }
+  },
+  "notes": "Retry must keep turn_id, dispatch_key and fingerprint identical; a new identity is a new shell decision."
+}

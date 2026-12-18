@@ -1,0 +1,33 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-events-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.events",
+  "case": "negative",
+  "description": "Retention window over: expired is reported explicitly so the caller stops polling.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-events-0003",
+    "op": "turn.events",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-b2c3d4e5f6a7b8c9",
+      "since_cursor": "c-0007",
+      "max_events": 16,
+      "max_bytes": 65536,
+      "deadline_ms": 30000
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-events-0003",
+    "result": {
+      "events": [],
+      "next_cursor": "c-0007",
+      "gap": false,
+      "expired": true,
+      "eof": true
+    }
+  }
+}

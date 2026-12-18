@@ -1,0 +1,37 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-start-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.start",
+  "case": "positive",
+  "description": "Acknowledgement was lost and the adapter died: the same replay after reconnect returns the original turn.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-start-0003",
+    "op": "turn.start",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "request_id": "req-123456a8ba9c0d20",
+      "dispatch_key": "dk-6f7a8b9c0d1e2f3a",
+      "input": {
+        "artifact_id": "art-4d5e6f7a8b9c0d1e",
+        "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+      },
+      "deadline_ms": 30000,
+      "input_fingerprint": "886c279809aa666b87986a893e578a31397e6adfba4176ae9b426269e75b3bb6"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-start-0003",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "state": "running",
+      "marker_id": "mk-a8ba9c0d1e2f3a4b"
+    }
+  },
+  "notes": "EOF kills only the adapter; the detached supervisor, marker and receipt survive and reconcile."
+}

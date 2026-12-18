@@ -61,8 +61,8 @@ lean. Details and checklists are normative in the linked docs.
   `conformance/`, `scripts/conformance/reference-proof.mjs`, `.github`. Schema changes require explicit PM approval.
 - Project docs: [README.md](README.md), [AGENTS.md](AGENTS.md), [docs/STANDARDS.md](docs/STANDARDS.md),
   [docs/OPERATIONS.md](docs/OPERATIONS.md), [docs/R2.1.1.md](docs/R2.1.1.md),
-  [docs/R2.1.2.md](docs/R2.1.2.md), [docs/R2.1.3.md](docs/R2.1.3.md); future `docs/runtime-1.md` +
-  `spec/runtime-1/` (R3.1.0 `#95`, absent at this head); `docs/CONTRACT.md`/`docs/ARCHITECTURE.md`/ADRs/
+  [docs/R2.1.2.md](docs/R2.1.2.md), [docs/R2.1.3.md](docs/R2.1.3.md), [docs/runtime-1.md](docs/runtime-1.md),
+  [docs/R3.1.0.md](docs/R3.1.0.md), [spec/runtime-1/](spec/runtime-1/README.md); `docs/CONTRACT.md`/`docs/ARCHITECTURE.md`/ADRs/
   `docs/TESTING.md`/`docs/SECURITY.md` when present.
 - Public repo: no secrets, machine paths, private logbook content, or extension/module names; do not import the
   archived TypeScript implementation as active code.

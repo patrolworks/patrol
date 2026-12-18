@@ -1,0 +1,27 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-get-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.get",
+  "case": "positive",
+  "description": "Fresh id, closed publication window, readable ledger and no anchor: proven never created.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-get-0003",
+    "op": "workspace.get",
+    "params": {
+      "workspace_id": "ws-2b3c4d5e6f7a8b9c",
+      "request_id": "req-4b5c6d7e8f901236"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-get-0003",
+    "result": {
+      "workspace_id": "ws-2b3c4d5e6f7a8b9c",
+      "state": "absent_authoritative"
+    }
+  },
+  "notes": "Requires all four conditions of runtime/1 section 8.3. A missing marker, a dead CLI or an empty provider list is NOT enough."
+}

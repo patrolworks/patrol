@@ -1,0 +1,49 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-stop-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.stop",
+  "case": "positive",
+  "description": "Repeated stop on an already-exited workspace returns the identical receipt.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-stop-0002",
+    "op": "workspace.stop",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "request_id": "req-5c6d7e8f90123457",
+      "mode": "cancel",
+      "deadline_ms": 30000
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-stop-0002",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "state": "exited",
+      "receipt": {
+        "receipt_version": 1,
+        "backend": {
+          "name": "local",
+          "version": "0.1.0"
+        },
+        "boundary": "local-trusted",
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+        "request_id": "req-0d1e2f3a4b5c6d7e",
+        "outcome": "cancelled",
+        "ended_at_ms": 1765900100000,
+        "provider_proof": {
+          "kind": "process-group",
+          "pgid": 41234,
+          "leader_start": {
+            "mechanism": "starttime",
+            "value": "9876543"
+          },
+          "worktree_ref": "allowlist-ref-8b9c0d1e"
+        }
+      }
+    }
+  }
+}

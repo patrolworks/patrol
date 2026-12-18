@@ -1,0 +1,33 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-events-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.events",
+  "case": "negative",
+  "description": "Requested cursor was evicted from the retention window: an explicit gap, never a silent jump.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-events-0002",
+    "op": "turn.events",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "since_cursor": "c-0000-evicted",
+      "max_events": 16,
+      "max_bytes": 65536,
+      "deadline_ms": 30000
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-events-0002",
+    "result": {
+      "events": [],
+      "next_cursor": "c-0100",
+      "gap": true,
+      "expired": false,
+      "eof": false
+    }
+  }
+}

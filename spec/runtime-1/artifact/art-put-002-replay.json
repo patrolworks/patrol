@@ -1,0 +1,35 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-art-put-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "artifact.put",
+  "case": "positive",
+  "description": "Replay with the same artifact_id and digest returns the stored metadata without rewriting.",
+  "request": {
+    "v": 1,
+    "id": "req-art-put-0002",
+    "op": "artifact.put",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "artifact_id": "art-4d5e6f7a8b9c0d1e",
+      "request_id": "req-8f90123456a8ba9d",
+      "kind": "input",
+      "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+      "content": {
+        "encoding": "base64",
+        "data": "c3ludGhldGljIHR1cm4gaW5wdXQ7IG5vIHNlY3JldCwgbm8gcHJvbXB0Cg=="
+      },
+      "input_fingerprint": "dabcb1c77a9012a6759c4cdb8e910847d86d0062f8d1e8dc711fce273ed033da"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-art-put-0002",
+    "result": {
+      "artifact_id": "art-4d5e6f7a8b9c0d1e",
+      "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+      "bytes": 43
+    }
+  }
+}

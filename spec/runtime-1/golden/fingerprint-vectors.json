@@ -1,0 +1,97 @@
+{
+  "schema": "patrol.runtime1.golden.v1",
+  "id": "rt1-golden-fingerprint",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "algorithm": {
+    "name": "sha256-canonical-json",
+    "digest": "lowercase hex SHA-256",
+    "canonicalization": "UTF-8, no BOM, no trailing newline, object keys sorted by UTF-8 byte order, separators ',' and ':', integers/strings/booleans/null only, minimal string escaping (\", \\\\, short forms \\n \\r \\t \\b \\f, other control characters as \\u00XX), non-ASCII emitted literally, no duplicate keys, no floats",
+    "fingerprint_input": "the operation params with request_id and input_fingerprint removed"
+  },
+  "vectors": [
+    {
+      "id": "fp-0001",
+      "description": "workspace.create input without request_id/fingerprint",
+      "input": {
+        "base": {
+          "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+          "branch": "feat/r3.1.1-runtime1-local"
+        },
+        "ownership": {
+          "labels": {
+            "card": "r3.1.1",
+            "turn": "none"
+          },
+          "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+          "owner": "patrol"
+        },
+        "root_ref": "allowlist-ref-8b9c0d1e",
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b"
+      },
+      "canonical_json": "{\"base\":{\"base_sha\":\"1f0a9c8b7d6e5f40312233445566778899aabbcc\",\"branch\":\"feat/r3.1.1-runtime1-local\"},\"ownership\":{\"labels\":{\"card\":\"r3.1.1\",\"turn\":\"none\"},\"namespace\":\"rt1-ns-7a8b9c0d1e2f3a4b\",\"owner\":\"patrol\"},\"root_ref\":\"allowlist-ref-8b9c0d1e\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
+      "sha256": "08043d940c4826747c5431306c83b346239ab97e0208e995d92e6ceecfc41978"
+    },
+    {
+      "id": "fp-0002",
+      "description": "turn.start input without request_id/fingerprint",
+      "input": {
+        "deadline_ms": 30000,
+        "dispatch_key": "dk-6f7a8b9c0d1e2f3a",
+        "input": {
+          "artifact_id": "art-4d5e6f7a8b9c0d1e",
+          "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+        },
+        "turn_id": "turn-3c4d5e6f7a8b9c0d",
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b"
+      },
+      "canonical_json": "{\"deadline_ms\":30000,\"dispatch_key\":\"dk-6f7a8b9c0d1e2f3a\",\"input\":{\"artifact_id\":\"art-4d5e6f7a8b9c0d1e\",\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\"},\"turn_id\":\"turn-3c4d5e6f7a8b9c0d\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
+      "sha256": "886c279809aa666b87986a893e578a31397e6adfba4176ae9b426269e75b3bb6"
+    },
+    {
+      "id": "fp-0003",
+      "description": "artifact.put input without request_id/fingerprint (base64 payload)",
+      "input": {
+        "artifact_id": "art-4d5e6f7a8b9c0d1e",
+        "content": {
+          "data": "c3ludGhldGlj",
+          "encoding": "base64"
+        },
+        "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+        "kind": "input",
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b"
+      },
+      "canonical_json": "{\"artifact_id\":\"art-4d5e6f7a8b9c0d1e\",\"content\":{\"data\":\"c3ludGhldGlj\",\"encoding\":\"base64\"},\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\",\"kind\":\"input\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
+      "sha256": "73fadfe97db45addad156cb38ed6e25edf512ac79087048a4afed0392a656465"
+    },
+    {
+      "id": "fp-0004",
+      "description": "non-ASCII and control characters are emitted literally / minimally escaped",
+      "input": {
+        "note": "linea 1\nlinea 2\ttab",
+        "label": "sao-paulo-café",
+        "count": 2,
+        "flags": [
+          true,
+          false,
+          null
+        ]
+      },
+      "canonical_json": "{\"count\":2,\"flags\":[true,false,null],\"label\":\"sao-paulo-café\",\"note\":\"linea 1\\nlinea 2\\ttab\"}",
+      "sha256": "c7485e1c12fef6aa68ab0f838a539e86b35416363d1282041f47c563c65b7bab"
+    },
+    {
+      "id": "fp-0005",
+      "description": "key ordering is by UTF-8 bytes, not by insertion",
+      "input": {
+        "z": 26,
+        "A": 1,
+        "a": 97,
+        "_": 0,
+        "0": 10
+      },
+      "canonical_json": "{\"0\":10,\"A\":1,\"_\":0,\"a\":97,\"z\":26}",
+      "sha256": "efb230d15e2756336d3adcde373bc26fa65d487ddb20d4cf6d84758e255a9d85"
+    }
+  ]
+}

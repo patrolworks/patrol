@@ -1,0 +1,27 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-delete-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.delete",
+  "case": "negative",
+  "description": "Delete never touches a foreign or unproven entity; ownership_mismatch is returned instead.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-delete-0003",
+    "op": "workspace.delete",
+    "params": {
+      "workspace_id": "ws-ffffffffffffffff",
+      "request_id": "req-6d7e8f90123456aa"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-delete-0003",
+    "error": {
+      "code": "ownership_mismatch",
+      "retryable": false,
+      "param": "workspace_id"
+    }
+  }
+}

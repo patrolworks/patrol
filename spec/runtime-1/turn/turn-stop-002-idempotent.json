@@ -1,0 +1,68 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-stop-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.stop",
+  "case": "positive",
+  "description": "Repeated stop on a terminal turn returns the identical receipt.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-stop-0002",
+    "op": "turn.stop",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "request_id": "req-3456a8ba9c0d1e30",
+      "mode": "cancel",
+      "deadline_ms": 30000
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-stop-0002",
+    "result": {
+      "state": "exited",
+      "receipt": {
+        "receipt_version": 1,
+        "backend": {
+          "name": "local",
+          "version": "0.1.0"
+        },
+        "boundary": "local-trusted",
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+        "turn_id": "turn-3c4d5e6f7a8b9c0d",
+        "request_id": "req-9c0d1e2f3a4b5c6d",
+        "dispatch_key": "dk-6f7a8b9c0d1e2f3a",
+        "input_digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+        "artifacts": [
+          {
+            "artifact_id": "art-4d5e6f7a8b9c0d1e",
+            "kind": "input",
+            "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+            "bytes": 43
+          },
+          {
+            "artifact_id": "art-5e6f7a8b9c0d1e2f",
+            "kind": "output",
+            "digest": "8b571df8e3c7122db523036a57f50ae85e7e75b4b0d2d742fac3fd87499a5325",
+            "bytes": 28
+          }
+        ],
+        "outcome": "cancelled",
+        "exit_code": null,
+        "started_at_ms": 1765900000000,
+        "ended_at_ms": 1765900060000,
+        "provider_proof": {
+          "kind": "process-group",
+          "pgid": 41234,
+          "leader_start": {
+            "mechanism": "starttime",
+            "value": "9876543"
+          },
+          "worktree_ref": "allowlist-ref-8b9c0d1e"
+        }
+      }
+    }
+  }
+}

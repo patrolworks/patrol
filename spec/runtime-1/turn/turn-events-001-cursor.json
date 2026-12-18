@@ -1,0 +1,59 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-events-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.events",
+  "case": "positive",
+  "description": "Bounded pull from the start of the stream: ordered events, sanitized digests, next cursor.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-events-0001",
+    "op": "turn.events",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "since_cursor": null,
+      "max_events": 256,
+      "max_bytes": 262144,
+      "deadline_ms": 30000
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-events-0001",
+    "result": {
+      "events": [
+        {
+          "seq": 1,
+          "cursor": "c-0001",
+          "at_ms": 1765900000200,
+          "kind": "stdout",
+          "bytes": 32,
+          "digest": "3f22085937d117fbedcfe9f8fa16a1dca22d055dd0cfc51e30c6c3e4840c9e48"
+        },
+        {
+          "seq": 2,
+          "cursor": "c-0002",
+          "at_ms": 1765900041000,
+          "kind": "stdout",
+          "bytes": 32,
+          "digest": "527188a4f586902dc3cf96a2d438bb1dbe2a22dba94934c833bd965c918d7956"
+        },
+        {
+          "seq": 3,
+          "cursor": "c-0003",
+          "at_ms": 1765900042000,
+          "kind": "exit",
+          "bytes": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "next_cursor": "c-0003",
+      "gap": false,
+      "expired": false,
+      "eof": true
+    }
+  },
+  "notes": "Events are pulled, never pushed on stdio; the cursor must survive re-attach."
+}

@@ -1,0 +1,27 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-get-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.get",
+  "case": "positive",
+  "description": "A live workspace reports running with unchanged identifiers.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-get-0001",
+    "op": "workspace.get",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "request_id": "req-4b5c6d7e8f901234"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-get-0001",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "state": "running",
+      "workspace_ref": "wsref-c4d5e6f7a8b9"
+    }
+  }
+}

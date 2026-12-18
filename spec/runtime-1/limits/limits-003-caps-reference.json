@@ -1,0 +1,27 @@
+{
+  "schema": "patrol.runtime1.reference.v1",
+  "id": "rt1-limits-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "kind": "numeric_limits",
+  "description": "Contract maxima published through hello; a backend may declare lower values, never higher.",
+  "limits": {
+    "max_line_bytes": 262144,
+    "max_inflight": 8,
+    "max_events_per_poll": 256,
+    "max_event_bytes": 8192,
+    "max_events_bytes_per_poll": 262144,
+    "max_artifact_bytes": 262144,
+    "max_input_bytes": 262144,
+    "default_deadline_ms": 30000,
+    "max_deadline_ms": 300000,
+    "close_grace_ms": 5000,
+    "idle_close_ms": 600000
+  },
+  "overflow_codes": {
+    "size": "oversize",
+    "inflight": "rate_limited",
+    "deadline": "timeout",
+    "unknown_field_or_type": "invalid_request"
+  }
+}
