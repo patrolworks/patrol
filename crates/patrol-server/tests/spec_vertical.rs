@@ -88,6 +88,7 @@ fn manual_mode_full_vertical_smoke() {
         let addr = server.local_addr();
         let admin = pat_for(addr, "admin", "admin-password-123");
         let operator = pat_for(addr, "operator", "operator-password-123");
+        let viewer = pat_for(addr, "viewer", "viewer-password-123");
 
         let payload = json!({
             "fixture": {
@@ -126,6 +127,16 @@ fn manual_mode_full_vertical_smoke() {
         assert!(!start_body.contains("fake-a"));
         assert!(!start_body.contains("exec_"));
         assert!(!start_body.contains("dispatch"));
+        let blind_candidates = start.json()["round"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["candidate_id"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        let mut sorted_candidates = blind_candidates.clone();
+        sorted_candidates.sort();
+        assert_eq!(blind_candidates, sorted_candidates);
+        assert_eq!(blind_candidates.len(), 3);
 
         let blind_audit = get(addr, &admin, &format!("/api/cards/{card_id}/audit"));
         assert_eq!(blind_audit.status, 200, "{}", blind_audit.body_text());
@@ -163,6 +174,61 @@ fn manual_mode_full_vertical_smoke() {
             3,
             "manual reviews were not created"
         );
+        let blind_after_barrier = get(addr, &operator, &format!("/api/cards/{card_id}")).json();
+        let review_ids = blind_after_barrier["round"]["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["review_id"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        let mut sorted_reviews = review_ids.clone();
+        sorted_reviews.sort();
+        assert_eq!(review_ids, sorted_reviews);
+        // P2: only the assigned reviewer principal may submit; admin/viewer get 403 with no effect.
+        let first_candidate = &packet_candidates[0];
+        let mut first_packet = None;
+        for review in blind_after_barrier["round"]["reviews"].as_array().unwrap() {
+            let review_id = review["review_id"].as_str().unwrap();
+            let resp = get(
+                addr,
+                &operator,
+                &format!(
+                    "/api/cards/{card_id}/review?candidate={first_candidate}&review={review_id}"
+                ),
+            );
+            if resp.status == 200 && resp.json()["candidate_id"] == first_candidate.as_str() {
+                first_packet = Some(resp.json());
+                break;
+            }
+        }
+        let first_packet = first_packet.expect("first packet");
+        let packet_content = first_packet["content"].as_str().unwrap();
+        assert!(
+            !packet_content.contains(&card_id),
+            "candidate content leaked card_id"
+        );
+        assert!(!packet_content.contains("fake-"));
+        let packet_token = first_packet["version_token"].as_str().unwrap().to_string();
+        let unauthorized_wire = score_wire(&first_packet, 3);
+        for (label, pat) in [("admin", admin.as_str()), ("viewer", viewer.as_str())] {
+            let denied = post(
+                addr,
+                pat,
+                &format!("/api/cards/{card_id}/review/score"),
+                &json!({
+                    "request_id": format!("unauthorized-{label}"),
+                    "expected_version_token": packet_token,
+                    "candidate_id": first_candidate,
+                    "review_id": first_packet["review_id"],
+                    "rubric_digest": first_packet["rubric_digest"],
+                    "round": first_packet["round"],
+                    "score_result": unauthorized_wire,
+                }),
+            );
+            assert_eq!(denied.status, 403, "{label}: {}", denied.body_text());
+            let after_denied = get(addr, &operator, &format!("/api/cards/{card_id}")).json();
+            assert_eq!(after_denied["version_token"], packet_token);
+        }
 
         // Operator submits scores through review packet + score route.
         for candidate in &packet_candidates {
@@ -567,5 +633,75 @@ fn quota_admin_roles_cas_and_hold_release_close() {
         assert_eq!(holds.len(), 1);
         assert!(holds[0].released_at.is_some());
         assert_eq!(view.quota_closures_for_card(&card_id).unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn real_sse_stream_emits_blind_changed_true_without_version() {
+    use std::io::{BufRead, BufReader, Write};
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = TestDir::new("spec-sse");
+        let state = dir.state();
+        seed_default_users(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let (cookie, _csrf, login) = web_login(addr, "viewer", "viewer-password-123");
+        assert_eq!(login.status, 200, "{}", login.body_text());
+        let (card_id, token) = add_spec_card(
+            addr,
+            &admin,
+            "sse-1",
+            json!({
+                "outcome": {"A": "succeeded", "B": "succeeded", "C": "succeeded"},
+                "review_outcome": {"A": "scored", "B": "scored", "C": "scored"},
+                "scores": {"A": 3, "B": 3, "C": 3},
+                "review_mode": "operator-submit",
+                "reviewer_actor_id": "u-operator"
+            }),
+        );
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let request = format!(
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        let mut connected = false;
+        for _ in 0..40 {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 { break; }
+            if line.trim() == ": connected" { connected = true; break; }
+        }
+        assert!(connected, "SSE stream did not connect");
+        let start = post(addr, &admin, &format!("/api/cards/{card_id}/start"), &json!({"request_id": "sse-start", "expected_version_token": token}));
+        assert_eq!(start.status, 200, "{}", start.body_text());
+        let mut data = None;
+        for _ in 0..80 {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 { break; }
+            if let Some(payload) = line.trim().strip_prefix("data: ") {
+                data = Some(payload.to_string());
+                break;
+            }
+        }
+        let data = data.expect("no SSE blind frame received");
+        let value: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(value["card_id"], card_id);
+        assert_eq!(value["changed"], true);
+        assert!(value.get("version").is_none(), "blind SSE leaked version: {data}");
+        assert!(!data.contains("spec-v1"));
+        drop(reader);
+        drop(stream);
+        server.shutdown().await;
     });
 }

@@ -510,4 +510,5 @@ A/B/C fake producers, blind `spec-review`, explicit kernel winner selection, man
 hold/release/close/fallback admin actions, problems/stats/audit projections, SSE blind
 `{card_id,changed:true}`, CLI `--expected-version-token`/review/score/problems/stats/audit/admin quota,
 and n8 marker backfill. R1 legacy cards, frozen contract/kernel/conformance and existing single-slot
-fake behavior remain unchanged.
+fake behavior remain unchanged. Blind SSE coalescing/frame-count side channel is deferred to R2.2;
+audit/problems list endpoints cap `limit` at 100 (default 50) and `offset` at 10000.

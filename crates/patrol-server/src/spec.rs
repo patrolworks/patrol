@@ -1069,10 +1069,9 @@ pub fn dispatch_key(
     format!("spec-v1:{card_key_value}:g{generation}:r{round}:{stage}:{slot}:i{infra_retry}")
 }
 
-fn candidate_content(snapshot: &SpecSnapshot, candidate_id: &str) -> String {
+fn candidate_content(_snapshot: &SpecSnapshot, candidate_id: &str) -> String {
     format!(
-        "# Goal\n\nSynthetic sealed specification candidate {candidate_id} for {}.\n\n## Requirements\n\nR1: Define deterministic synthetic behavior with an explicit acceptance test.\n\n## Out of scope\n\nPlan and Build execution.\n\n## Acceptance\n\nR1 verified by the sealed local fixture.\n",
-        snapshot.card_id
+        "# Goal\n\nSynthetic sealed specification candidate {candidate_id}.\n\n## Requirements\n\nR1: Define deterministic synthetic behavior with an explicit acceptance test.\n\n## Out of scope\n\nPlan and Build execution.\n\n## Acceptance\n\nR1 verified by the sealed local fixture.\n"
     )
 }
 
@@ -3403,20 +3402,23 @@ pub fn admin_quota_txn(
 
 // ---------------- projections / read responses ----------------
 
+fn sorted_opaque_values<'a>(values: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut out: Vec<String> = values.cloned().collect();
+    out.sort();
+    out
+}
+
 pub fn blind_card_json(card: &Card, token: &str, ctx: &SpecContext) -> Value {
     match ctx.phase {
         BlindPhase::Blind => {
-            let mut candidates: Vec<String> = ctx
-                .round()
-                .map(|r| r.candidates.values().cloned().collect())
-                .unwrap_or_default();
-            candidates.sort();
-            let mut reviews: Vec<String> = ctx
-                .binds
-                .iter()
-                .filter_map(|(_, b)| b.review_id.clone())
-                .collect();
-            reviews.sort();
+            let candidates = sorted_opaque_values(
+                ctx.round()
+                    .map(|r| r.candidates.values())
+                    .into_iter()
+                    .flatten(),
+            );
+            let reviews =
+                sorted_opaque_values(ctx.binds.iter().filter_map(|(_, b)| b.review_id.as_ref()));
             json!({
                 "blind": true,
                 "card": {
@@ -3649,14 +3651,9 @@ pub fn review_get_projection(
             }))
         }
         (None, None) => {
-            let mut candidates: Vec<String> = round.candidates.values().cloned().collect();
-            candidates.sort();
-            let mut reviews: Vec<String> = ctx
-                .binds
-                .iter()
-                .filter_map(|(_, b)| b.review_id.clone())
-                .collect();
-            reviews.sort();
+            let candidates = sorted_opaque_values(round.candidates.values());
+            let reviews =
+                sorted_opaque_values(ctx.binds.iter().filter_map(|(_, b)| b.review_id.as_ref()));
             Ok(json!({
                 "blind": true,
                 "card_id": card.id,
@@ -4000,5 +3997,47 @@ pub fn project_event_for_store(
             card_id: event.card_id.clone(),
             version: event.version,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blind_opaque_lists_sort_by_opaque_id_independent_of_slot_order() {
+        // Slot order A,B,C yields opaque ids in deliberately unsorted order; the blind
+        // projection must always emit ascending opaque ids, never slot order.
+        let mut candidates = BTreeMap::new();
+        candidates.insert("A".to_string(), "c-ffffffffffffffff".to_string());
+        candidates.insert("B".to_string(), "c-0000000000000001".to_string());
+        candidates.insert("C".to_string(), "c-aaaaaaaaaaaaaaaa".to_string());
+        let sorted = sorted_opaque_values(candidates.values());
+        assert_eq!(
+            sorted,
+            vec![
+                "c-0000000000000001".to_string(),
+                "c-aaaaaaaaaaaaaaaa".to_string(),
+                "c-ffffffffffffffff".to_string(),
+            ]
+        );
+        let mut reversed = BTreeMap::new();
+        reversed.insert("A".to_string(), "c-0000000000000001".to_string());
+        reversed.insert("B".to_string(), "c-aaaaaaaaaaaaaaaa".to_string());
+        reversed.insert("C".to_string(), "c-ffffffffffffffff".to_string());
+        assert_eq!(sorted_opaque_values(reversed.values()), sorted);
+        let reviews = [
+            Some("r-ffffffffffffffff".to_string()),
+            Some("r-0000000000000001".to_string()),
+            Some("r-aaaaaaaaaaaaaaaa".to_string()),
+        ];
+        assert_eq!(
+            sorted_opaque_values(reviews.iter().flatten()),
+            vec![
+                "r-0000000000000001".to_string(),
+                "r-aaaaaaaaaaaaaaaa".to_string(),
+                "r-ffffffffffffffff".to_string(),
+            ]
+        );
     }
 }
