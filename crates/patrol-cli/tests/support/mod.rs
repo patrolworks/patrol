@@ -92,12 +92,15 @@ fn phc_for(password: &str) -> String {
 
 /// One shared fixture per scenario/test: 1 admin + 2 operators + 1 viewer.
 pub fn seed_users(state: &Path) {
-    let now = now_ms();
-    let store = Store::open(StoreConfig::new(state), now).expect("open seed store");
-    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+    // Hash before acquiring the instance lock: Argon2 is the slow part of seeding and holding
+    // `patrol.lock` while parallel test threads spawn child processes lets a child briefly
+    // inherit the lock fd until exec, surfacing transient `StoreError::Locked` flakes in tests.
     let admin_phc = phc_for(ADMIN_PASSWORD);
     let operator_phc = phc_for(OPERATOR_PASSWORD);
     let viewer_phc = phc_for(VIEWER_PASSWORD);
+    let now = now_ms();
+    let store = Store::open(StoreConfig::new(state), now).expect("open seed store");
+    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
     store
         .write(actor, now, move |txn| {
             txn.create_first_admin(
@@ -337,6 +340,85 @@ fn wait_child_timeout(
     }
 }
 
+struct LogCaptureHandles {
+    log: Arc<Mutex<String>>,
+    first_line: mpsc::Receiver<Result<String, String>>,
+    stdout: JoinHandle<()>,
+    stderr: JoinHandle<()>,
+}
+
+fn spawn_log_readers(
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+) -> LogCaptureHandles {
+    let log = Arc::new(Mutex::new(String::new()));
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    let log_out = Arc::clone(&log);
+    let stdout_reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut first_sent = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    log_out.lock().unwrap().push_str(&line);
+                    if !first_sent {
+                        let _ = tx.send(Ok(line.clone()));
+                        first_sent = true;
+                    }
+                }
+                Err(error) => {
+                    if !first_sent {
+                        let _ = tx.send(Err(format!("server stdout read failed: {error}")));
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    let log_err = Arc::clone(&log);
+    let stderr_reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut buffer = [0u8; 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = String::from_utf8_lossy(&buffer[..n]);
+                    log_err.lock().unwrap().push_str(&chunk);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    LogCaptureHandles {
+        log,
+        first_line: rx,
+        stdout: stdout_reader,
+        stderr: stderr_reader,
+    }
+}
+
+/// Spawn an already configured command with the same streaming stdout/stderr capture used by
+/// `Daemon`, wait for it, and return its exit status plus the complete captured log.
+pub fn capture_command_log(mut command: Command) -> (ExitStatus, String) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn captured command");
+    let stdout = child.stdout.take().expect("captured stdout");
+    let stderr = child.stderr.take().expect("captured stderr");
+    let handles = spawn_log_readers(stdout, stderr);
+    let status = child.wait().expect("wait captured command");
+    let _ = handles.stdout.join();
+    let _ = handles.stderr.join();
+    let text = handles.log.lock().unwrap().clone();
+    (status, text)
+}
+
 pub struct Daemon {
     child: Option<Child>,
     pub addr: SocketAddr,
@@ -365,38 +447,11 @@ impl Daemon {
             .unwrap_or_else(|e| panic!("spawn patrol-server {}: {e}", bin.display()));
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let log = Arc::new(Mutex::new(String::new()));
-        let (tx, rx) = mpsc::channel::<Result<String, String>>();
-        let log_out = Arc::clone(&log);
-        let stdout_reader = std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut first = String::new();
-            match reader.read_line(&mut first) {
-                Ok(_) => {
-                    let _ = tx.send(Ok(first.clone()));
-                }
-                Err(error) => {
-                    let _ = tx.send(Err(format!("server stdout read failed: {error}")));
-                }
-            }
-            let mut rest = String::new();
-            let _ = reader.read_to_string(&mut rest);
-            if !first.is_empty() || !rest.is_empty() {
-                let mut guard = log_out.lock().unwrap();
-                guard.push_str(&first);
-                guard.push_str(&rest);
-            }
-        });
-        let log_err = Arc::clone(&log);
-        let stderr_reader = std::thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut text = String::new();
-            let _ = reader.read_to_string(&mut text);
-            if !text.is_empty() {
-                let mut guard = log_err.lock().unwrap();
-                guard.push_str(&text);
-            }
-        });
+        let handles = spawn_log_readers(stdout, stderr);
+        let log = handles.log;
+        let rx = handles.first_line;
+        let stdout_reader = handles.stdout;
+        let stderr_reader = handles.stderr;
         let first = match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(line)) => line,
             Ok(Err(error)) => {
@@ -499,11 +554,7 @@ impl Daemon {
         let Some(mut child) = self.child.take() else {
             panic!("daemon already terminated");
         };
-        let pid = child.id().to_string();
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid])
-            .status()
-            .expect("send SIGKILL");
+        child.kill().expect("send SIGKILL");
         let status = wait_child_timeout(&mut child, Duration::from_secs(10), &self.log)
             .unwrap_or_else(|e| panic!("{e}"));
         self.join_readers();
