@@ -5011,6 +5011,26 @@ fn handle_spec_admin_outbox(
             txn.set_request_id(&request_id_effect)?;
             let (body, event) = match resolution.as_str() {
                 "done" => {
+                    let current_before = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+                    let current_ctx_before =
+                        spec::load_context(txn, &current_before, key).map_err(map_spec_to_store)?;
+                    let restored = txn.is_restore_quarantined()?;
+                    let stage_active = matches!(
+                        current_before.stage,
+                        Some(StoreStage::Spec) | Some(StoreStage::SpecReview)
+                    );
+                    let blocked_active =
+                        current_before.state == CardState::Blocked && unique_uncertain;
+                    if !restored
+                        && stage_active
+                        && current_ctx_before.decision.is_none()
+                        && current_before.state == CardState::Blocked
+                        && !blocked_active
+                    {
+                        return Err(StoreError::Conflict("evidence_insufficient".to_string()));
+                    }
                     let mut audit = new_api_audit(
                         "effect.resolve.done",
                         "outbox",
@@ -5031,19 +5051,14 @@ fn handle_spec_admin_outbox(
                         .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
                     let current_ctx =
                         spec::load_context(txn, &current, key).map_err(map_spec_to_store)?;
-                    // A normal card blocked solely by an uncertain strict effect is still an
-                    // active round (stage spec/spec-review, no decision): unblock with CAS and
+                    // A normal card blocked solely by a single uncertain strict effect is still
+                    // an active round (stage spec/spec-review, no decision): unblock with CAS and
                     // apply the `.2` settler in this same WriteTxn. Restored installations stay
-                    // recovery-only and stopped/revealed rounds use late confirmation only.
-                    let restored = txn.is_restore_quarantined()?;
+                    // recovery-only and stopped/revealed/decided rounds use late confirmation only.
                     let active_round = !restored
-                        && matches!(
-                            current.stage,
-                            Some(StoreStage::Spec) | Some(StoreStage::SpecReview)
-                        )
+                        && stage_active
                         && current_ctx.decision.is_none()
-                        && (current.state == CardState::Running
-                            || (current.state == CardState::Blocked && unique_uncertain));
+                        && (current.state == CardState::Running || blocked_active);
                     let event = if active_round {
                         if current.state == CardState::Blocked {
                             spec::unblock_spec_txn(txn, &current).map_err(map_spec_to_store)?;

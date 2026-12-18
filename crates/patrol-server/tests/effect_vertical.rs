@@ -3,7 +3,7 @@ mod support;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,33 +15,6 @@ use patrol_store::effect::{
 use patrol_store::{ExecState, OutboxStatus, Store, StoreConfig};
 use serde_json::{json, Value};
 use support::*;
-
-struct AbortOnceAtGate {
-    aborted: Arc<AtomicBool>,
-}
-
-impl AbortOnceAtGate {
-    fn new() -> (Self, Arc<AtomicBool>) {
-        let aborted = Arc::new(AtomicBool::new(false));
-        (
-            Self {
-                aborted: Arc::clone(&aborted),
-            },
-            aborted,
-        )
-    }
-}
-
-impl EngineHooks for AbortOnceAtGate {
-    fn checkpoint(&self, point: EngineCheckpoint) -> HookAction {
-        if point == EngineCheckpoint::AfterEffectGate && !self.aborted.swap(true, Ordering::SeqCst)
-        {
-            HookAction::Abort
-        } else {
-            HookAction::Continue
-        }
-    }
-}
 
 struct AlwaysAbortAtGate;
 
@@ -81,6 +54,21 @@ impl EngineHooks for AbortAllBeforeLinkSignal {
         _final_path: &std::path::Path,
     ) -> HookAction {
         self.signal.store(true, Ordering::SeqCst);
+        HookAction::Abort
+    }
+}
+
+struct AbortAllBeforeLinkCounter {
+    count: Arc<AtomicUsize>,
+}
+
+impl EngineHooks for AbortAllBeforeLinkCounter {
+    fn witness_before_link(
+        &self,
+        _temp: &std::path::Path,
+        _final_path: &std::path::Path,
+    ) -> HookAction {
+        self.count.fetch_add(1, Ordering::SeqCst);
         HookAction::Abort
     }
 }
@@ -919,9 +907,11 @@ fn strict_admin_retry_positive_pre_window_absence_same_key_higher_fence() {
         let state = dir.state();
         seed_default_users(&state);
         let mut config = scoped_server(&state);
-        let (hook, aborted) = AbortOnceAtGate::new();
-        config.hooks = Arc::new(hook);
-        config.engine_lease_ms = 120;
+        let gate_aborted = Arc::new(AtomicBool::new(false));
+        config.hooks = Arc::new(AlwaysAbortAtGateSignal {
+            signal: Arc::clone(&gate_aborted),
+        });
+        config.engine_lease_ms = 1000;
         let server = start(config).await.unwrap();
         let addr = server.local_addr();
         let admin = pat_for(addr, "admin", "admin-password-123");
@@ -933,27 +923,64 @@ fn strict_admin_retry_positive_pre_window_absence_same_key_higher_fence() {
             &json!({"request_id": "start-1", "expected_version_token": token}),
         );
         assert_eq!(start_resp.status, 200, "{}", start_resp.body_text());
-        wait_for(|| aborted.load(Ordering::SeqCst), "abort at effect gate");
+        wait_for(
+            || gate_aborted.load(Ordering::SeqCst),
+            "abort at effect gate",
+        );
         server.shutdown().await;
 
         // Mark the claimed pre-window strict row uncertain in the writer (never-opened positive).
-        std::thread::sleep(Duration::from_millis(200));
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
-        let view = store.read_view().unwrap();
-        let executions = view.executions_by_card(&card_id).unwrap();
-        let claimed_exec = executions
-            .iter()
-            .find(|e| {
-                view.outbox_by_dispatch_key(&e.dispatch_key)
+        let (selected, claimed_others, claimed_lease_until) = {
+            let view = store.read_view().unwrap();
+            let mut claimed = Vec::new();
+            for execution in view.executions_by_card(&card_id).unwrap() {
+                if let Some(outbox) = view
+                    .outbox_by_dispatch_key(&execution.dispatch_key)
                     .unwrap()
-                    .is_some_and(|o| {
-                        o.effect_type == EFFECT_STRICT_V2 && o.status == OutboxStatus::Claimed
-                    })
-            })
-            .expect("claimed strict execution")
-            .clone();
-        drop(view);
-        let dispatch_key = claimed_exec.dispatch_key.clone();
+                {
+                    if outbox.effect_type == EFFECT_STRICT_V2
+                        && outbox.status == OutboxStatus::Claimed
+                    {
+                        claimed.push((
+                            execution.dispatch_key,
+                            outbox.claim_id.unwrap_or_default(),
+                            outbox.attempts,
+                            outbox.lease_until.unwrap_or(0),
+                        ));
+                    }
+                }
+            }
+            claimed.sort_by(|a, b| a.0.cmp(&b.0));
+            let selected = claimed.remove(0);
+            let selected_lease = selected.3;
+            (selected, claimed, selected_lease)
+        };
+        let dispatch_key = selected.0.clone();
+        let actor = patrol_store::ActorContext::new(
+            "system",
+            patrol_store::ActorKind::System,
+            patrol_store::Origin::System,
+        );
+        let mark_now = real_now_ms();
+        // Requeue any sibling stale claims pre-window (boot-exclusion variant) so marking the
+        // selected row uncertain does not make server2 boot quarantine siblings as extra
+        // uncertain rows; this isolates the positive Retry path deterministically.
+        for (idx, (other_dk, claim_id, fence, _lease)) in claimed_others.into_iter().enumerate() {
+            let audit = patrol_store::AuditRecord::new(
+                format!("aud-test-requeue-{idx}"),
+                "effect.requeue",
+                "outbox",
+                "requeued",
+            );
+            let other = other_dk.clone();
+            store
+                .write(actor.clone(), mark_now, move |txn| {
+                    txn.requeue_strict_pre_window_boot(&audit, &other, &claim_id, fence)?;
+                    Ok(())
+                })
+                .unwrap();
+        }
         let audit = patrol_store::AuditRecord::new(
             "aud-test-uncertain",
             "effect.uncertain",
@@ -962,12 +989,6 @@ fn strict_admin_retry_positive_pre_window_absence_same_key_higher_fence() {
         );
         let mut audit = audit;
         audit.target_id = Some("test".to_string());
-        let actor = patrol_store::ActorContext::new(
-            "system",
-            patrol_store::ActorKind::System,
-            patrol_store::Origin::System,
-        );
-        let mark_now = real_now_ms() + 1000;
         let dk_mark = dispatch_key.clone();
         store
             .write(actor, mark_now, move |txn| {
@@ -976,6 +997,11 @@ fn strict_admin_retry_positive_pre_window_absence_same_key_higher_fence() {
             })
             .unwrap();
         drop(store);
+        // Retry requires the historical claim lease to be expired; wait deterministically after
+        // the writer recorded the uncertain row so no periodic recovery can race the assertion.
+        while real_now_ms() <= claimed_lease_until + 150 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
 
         let server = start(scoped_server(&state)).await.unwrap();
         let addr = server.local_addr();
@@ -1353,5 +1379,145 @@ fn strict_admin_done_active_round_failed_and_blocked_outcomes_materialize_receip
                 1
             );
         }
+    });
+}
+
+#[test]
+fn strict_admin_done_blocked_multiple_uncertain_with_ref_denies_without_effect() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = TestDir::new("effect-done-multi");
+        let state = dir.state();
+        seed_default_users(&state);
+        let mut config = scoped_server(&state);
+        let abort_count = Arc::new(AtomicUsize::new(0));
+        config.hooks = Arc::new(AbortAllBeforeLinkCounter {
+            count: Arc::clone(&abort_count),
+        });
+        config.engine_lease_ms = 1000;
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let admin_key = admin_key_hex(&state);
+        let (card_id, token) = add_spec_card(addr, &admin, "done-multi-1");
+        let start_resp = post(
+            addr,
+            &admin,
+            &format!("/api/cards/{card_id}/start"),
+            &json!({"request_id": "start-1", "expected_version_token": token}),
+        );
+        assert_eq!(start_resp.status, 200, "{}", start_resp.body_text());
+        wait_for(
+            || abort_count.load(Ordering::SeqCst) == 3,
+            "three strict workers aborted before link",
+        );
+        wait_uncertain_via_admin(addr, &card_id, &admin, &admin_key);
+        std::thread::sleep(Duration::from_millis(300));
+        server.shutdown().await;
+
+        let uid = dir.uid();
+        let key = patrol_server::blind_key::BlindKey::load_from_state_dir(&state, uid).unwrap();
+        let store = Store::open(StoreConfig::new(&state), 1).unwrap();
+        let view = store.read_view().unwrap();
+        let mut uncertain = Vec::new();
+        for execution in view.executions_by_card(&card_id).unwrap() {
+            if let Some(outbox) = view
+                .outbox_by_dispatch_key(&execution.dispatch_key)
+                .unwrap()
+            {
+                if outbox.effect_type == EFFECT_STRICT_V2
+                    && outbox.status == OutboxStatus::Uncertain
+                {
+                    uncertain.push((execution, outbox));
+                }
+            }
+        }
+        assert!(
+            uncertain.len() >= 2,
+            "expected at least two strict uncertain rows, got {}",
+            uncertain.len()
+        );
+        let selected_dk = uncertain[0].0.dispatch_key.clone();
+        let selected_ob = uncertain[0].1.id.clone();
+        let effect_ref = key.effect_admin_ref(&card_id, 1, &selected_ob).unwrap();
+        drop(view);
+        drop(store);
+
+        let server = start(scoped_server(&state)).await.unwrap();
+        let addr = server.local_addr();
+        let admin_key = admin_key_hex(&state);
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let card_show = get(addr, &admin, &format!("/api/cards/{card_id}")).json();
+        assert_eq!(card_show["blind"], true);
+        let current_token = card_show["version_token"].as_str().unwrap().to_string();
+        let denied = admin_request(
+            addr,
+            "POST",
+            &format!("/api/admin/cards/{card_id}/outbox/resolve"),
+            &admin,
+            &admin_key,
+            Some(&json!({
+                "request_id": "done-multi-ref",
+                "expected_version_token": current_token,
+                "effect_ref": effect_ref,
+                "expected_state": "uncertain",
+                "resolution": "done",
+                "reason": "multiple uncertain must not settle blocked round",
+            })),
+        );
+        assert_eq!(denied.status, 409, "{}", denied.body_text());
+        assert_eq!(denied.json()["error"]["code"], "evidence_insufficient");
+        assert!(!denied
+            .body_text()
+            .contains("multiple uncertain must not settle"));
+        for canary in ["exec_", "out_", "dispatch", "patrol-spec-effect"] {
+            assert!(!denied.body_text().contains(canary));
+        }
+        let after_show = get(addr, &admin, &format!("/api/cards/{card_id}")).json();
+        assert_eq!(after_show["version_token"], current_token);
+        server.shutdown().await;
+
+        let store = Store::open(StoreConfig::new(&state), 1).unwrap();
+        let view = store.read_view().unwrap();
+        let card = view.card_by_id(&card_id).unwrap().unwrap();
+        assert_eq!(card.state, patrol_store::CardState::Blocked);
+        let selected = view
+            .execution_by_dispatch_key(&selected_dk)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.state, ExecState::Uncertain);
+        let selected_outbox = view.outbox_by_dispatch_key(&selected_dk).unwrap().unwrap();
+        assert_eq!(selected_outbox.status, OutboxStatus::Uncertain);
+        assert!(view.receipts_by_card(&card_id).unwrap().is_empty());
+        let finals = fs::read_dir(state.join("fake-effects"))
+            .map(|it| {
+                it.filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(finals, 0);
+        let audit = view.audit_entries().unwrap();
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|e| e.action == "effect.resolve.done")
+                .count(),
+            0
+        );
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|e| e.action == "effect.resolve.denied")
+                .count(),
+            1
+        );
     });
 }

@@ -796,17 +796,33 @@ fn expected_ledger(
 }
 
 fn extract_json_u64(content: &[u8], field: &str) -> Option<i64> {
+    // Artifacts in this store are internally generated closed JSON; parse the quoted field key
+    // with optional whitespace around `:` and require a complete non-negative integer token
+    // followed by a JSON delimiter (comma/closing brace/whitespace).
     let text = std::str::from_utf8(content).ok()?;
-    for marker in [format!("\"{field}\":"), format!("\"{field}\": ")] {
-        if let Some(start) = text.find(&marker) {
-            let rest = &text[start + marker.len()..];
-            let end = rest
+    let needle = format!("\"{field}\"");
+    let mut from = 0usize;
+    while let Some(relative) = text[from..].find(&needle) {
+        let start = from + relative;
+        let after = &text[start + needle.len()..];
+        let trimmed = after.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let value = after_colon.trim_start();
+            let end = value
                 .find(|ch: char| !ch.is_ascii_digit())
-                .unwrap_or(rest.len());
+                .unwrap_or(value.len());
             if end > 0 {
-                return rest[..end].parse::<i64>().ok();
+                let digits = &value[..end];
+                let tail = &value[end..];
+                let valid_tail = tail.starts_with([',', '}', ' ', '\n', '\r', '\t']);
+                if valid_tail && digits.len() <= 19 {
+                    if let Ok(parsed) = digits.parse::<i64>() {
+                        return Some(parsed);
+                    }
+                }
             }
         }
+        from = start + needle.len();
     }
     None
 }
@@ -2089,6 +2105,49 @@ mod tests {
         bad[5] ^= 1;
         assert!(decode_ledger(&bad).is_err());
         assert!(decode_ledger(br#"{"version":1}"#).is_err());
+    }
+
+    #[test]
+    fn json_field_extractor_is_strict_about_whitespace_and_delimiters() {
+        assert_eq!(
+            extract_json_u64(br#"{"generation":1,"round":2}"#, "generation"),
+            Some(1)
+        );
+        assert_eq!(
+            extract_json_u64(br#"{"generation":1,"round":2}"#, "round"),
+            Some(2)
+        );
+        assert_eq!(
+            extract_json_u64(b"{ \"generation\" : 12 , \"round\" : 0 }", "generation"),
+            Some(12)
+        );
+        assert_eq!(
+            extract_json_u64(b"{ \"generation\" : 12 , \"round\" : 0 }", "round"),
+            Some(0)
+        );
+        assert_eq!(
+            extract_json_u64(br#"{"generation":-1}"#, "generation"),
+            None
+        );
+        assert_eq!(
+            extract_json_u64(br#"{"generation":1.5}"#, "generation"),
+            None
+        );
+        assert_eq!(
+            extract_json_u64(br#"{"generation":abc}"#, "generation"),
+            None
+        );
+        assert_eq!(
+            extract_json_u64(br#"{"generation":99999999999999999999}"#, "generation"),
+            None
+        );
+        assert_eq!(extract_json_u64(br#"{"other":1}"#, "generation"), None);
+        assert_eq!(extract_json_u64(br#"{"generation":1"#, "generation"), None);
+        // A quoted key inside a JSON string value is not mistaken for the real field.
+        assert_eq!(
+            extract_json_u64(br#"{"note":"x","round":2}"#, "round"),
+            Some(2)
+        );
     }
 }
 
