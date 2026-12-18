@@ -1444,8 +1444,43 @@ fn strict_admin_done_blocked_multiple_uncertain_with_ref_denies_without_effect()
         let selected_dk = uncertain[0].0.dispatch_key.clone();
         let selected_ob = uncertain[0].1.id.clone();
         let effect_ref = key.effect_admin_ref(&card_id, 1, &selected_ob).unwrap();
+        let selected_execution = uncertain[0].0.clone();
+        let selected_outbox = uncertain[0].1.clone();
+        let metas = view
+            .artifacts_for_execution(&selected_execution.id)
+            .unwrap();
+        let origin_meta = metas.iter().find(|m| m.kind == "effect-origin-v2").unwrap();
+        let window_meta = metas.iter().find(|m| m.kind == "effect-window-v2").unwrap();
+        let origin =
+            decode_origin(&view.artifact_content(&origin_meta.id).unwrap().unwrap()).unwrap();
+        let window =
+            decode_window(&view.artifact_content(&window_meta.id).unwrap().unwrap()).unwrap();
+        let ledger = LedgerV2 {
+            dispatch_key: selected_execution.dispatch_key.clone(),
+            execution_id: selected_execution.id.clone(),
+            card_id: selected_execution.card_id.clone(),
+            outbox_id: selected_outbox.id.clone(),
+            origin_digest: origin_meta.digest.clone(),
+            window_digest: window_meta.digest.clone(),
+            claim_id: window.claim_id.clone(),
+            fence: window.fence,
+            payload_sha256: origin.payload_sha256.clone(),
+            result: origin.expected_result.clone(),
+            result_sha256: origin.expected_result_sha256.clone(),
+        };
+        let ledger_bytes = encode_ledger(&ledger).unwrap();
+        let prepared = PreparedLedger {
+            path: state
+                .join("fake-effects")
+                .join(patrol_store::sha256_hex(selected_dk.as_bytes())),
+            sha256: patrol_store::sha256_hex(&ledger_bytes),
+            bytes: ledger_bytes,
+            dispatch_key: selected_dk.clone(),
+            execution_id: selected_execution.id.clone(),
+        };
         drop(view);
         drop(store);
+        write_prepared_ledger(&prepared);
 
         let server = start(scoped_server(&state)).await.unwrap();
         let addr = server.local_addr();
@@ -1503,7 +1538,12 @@ fn strict_admin_done_blocked_multiple_uncertain_with_ref_denies_without_effect()
                     .count()
             })
             .unwrap_or(0);
-        assert_eq!(finals, 0);
+        assert_eq!(
+            finals, 1,
+            "denial must not publish; only the operator-prepared ledger exists"
+        );
+        assert_eq!(fs::read(&prepared.path).unwrap(), prepared.bytes);
+        assert_eq!(prepared.sha256, patrol_store::sha256_hex(&prepared.bytes));
         let audit = view.audit_entries().unwrap();
         assert_eq!(
             audit
