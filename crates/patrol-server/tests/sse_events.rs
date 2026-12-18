@@ -623,18 +623,27 @@ fn sse_auth_origin_host_cookie_matrix_and_no_replay() {
         assert!(exact.next_event(Duration::from_millis(150)).is_none());
         drop(exact);
 
-        // Last-Event-ID / cursor query do not replay past events; only live changes arrive.
+        // Malformed/invalid cursor tokens are rejected before SSE headers (400).
         let past = add_card(addr, &operator_pat, "sse-before-open", "PAST");
         drop(past);
-        let mut client = SseClient::open(
+        for path in ["/api/events?cursor=1", "/api/events?cursor=v1.bad"] {
+            let bad = request(addr, "GET", path, &[("Cookie", cookie.as_str())], None);
+            assert_eq!(bad.status, 400, "{path}: {}", bad.body_text());
+        }
+        let bad_header = request(
             addr,
-            "/api/events?cursor=1",
+            "GET",
+            "/api/events",
             &[("Cookie", cookie.as_str()), ("Last-Event-ID", "999")],
+            None,
         );
+        assert_eq!(bad_header.status, 400, "{}", bad_header.body_text());
+        // Without a cursor the stream starts at current head (no old replay) and delivers live.
+        let mut client = SseClient::open(addr, "/api/events", &[("Cookie", cookie.as_str())]);
         assert_sse_headers(&client);
         assert!(
             client.next_event(Duration::from_millis(250)).is_none(),
-            "no replay/cursor support in R1.6.3"
+            "no cursor starts at head and does not replay old events"
         );
         let card = add_card(addr, &operator_pat, "sse-live-after-open", "LIVE");
         let event = client

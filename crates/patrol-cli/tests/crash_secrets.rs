@@ -3172,6 +3172,7 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         "approvals",
         "artifacts",
         "audit_log",
+        "card_events",
         "cards",
         "executions",
         "outbox",
@@ -3185,6 +3186,7 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         "scores",
         "selections",
         "sessions",
+        "stream_epoch",
         "tokens",
         "users",
     ]

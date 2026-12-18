@@ -977,3 +977,79 @@ pub struct AuditEntry {
     pub origin: Origin,
     pub created_at: i64,
 }
+
+/// Closed SSE/card-event visibility classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardEventVisibility {
+    BlindPublic,
+    Public,
+}
+
+impl CardEventVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardEventVisibility::BlindPublic => "blind_public",
+            CardEventVisibility::Public => "public",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "blind_public" => Some(CardEventVisibility::BlindPublic),
+            "public" => Some(CardEventVisibility::Public),
+            _ => None,
+        }
+    }
+}
+
+/// Closed public-event kind classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardEventKind {
+    StateTransition,
+    Barrier,
+    Reveal,
+    Collective,
+}
+
+impl CardEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardEventKind::StateTransition => "state_transition",
+            CardEventKind::Barrier => "barrier",
+            CardEventKind::Reveal => "reveal",
+            CardEventKind::Collective => "collective",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "state_transition" => Some(CardEventKind::StateTransition),
+            "barrier" => Some(CardEventKind::Barrier),
+            "reveal" => Some(CardEventKind::Reveal),
+            "collective" => Some(CardEventKind::Collective),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn priority(self) -> u8 {
+        match self {
+            CardEventKind::StateTransition => 0,
+            CardEventKind::Barrier => 1,
+            CardEventKind::Collective => 2,
+            CardEventKind::Reveal => 3,
+        }
+    }
+}
+
+/// Durable public card event row used for SSE cursor replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardEventRecord {
+    pub seq: i64,
+    pub card_id: String,
+    pub version: i64,
+    pub cursor_id: [u8; 16],
+    pub visibility: CardEventVisibility,
+    pub kind: CardEventKind,
+    pub repo: String,
+    pub created_at: i64,
+}

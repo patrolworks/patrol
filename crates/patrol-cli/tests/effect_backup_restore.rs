@@ -1008,3 +1008,50 @@ fn cli_admin_outbox_show_lists_sanitized_refs_after_reveal_and_resolve_has_no_ta
     let mut daemon = daemon;
     let _ = daemon.terminate_graceful();
 }
+
+#[test]
+fn bundle_backup_restore_rotates_stream_epoch_and_preserves_card_events() {
+    let dir = TestDir::new("bundle-epoch");
+    let source = dir.path.join("source");
+    let uid = bootstrap_state(&dir, &source);
+    let now = now_ms();
+    let source_epoch = {
+        let store = Store::open(StoreConfig::new(&source), now).unwrap();
+        let epoch = store.read_view().unwrap().stream_epoch().unwrap();
+        store
+            .write(system_actor(), now + 1, move |txn| {
+                let audit = AuditRecord::new("aud-bundle-epoch-card", "card.create", "card", "ok");
+                let mut card = NewCard::new("card-epoch", "repo-e", "EPOCH1", CardKind::Card);
+                card.title = "Epoch".to_string();
+                card.version = 0;
+                txn.create_card(&audit, card)
+            })
+            .unwrap();
+        let view = store.read_view().unwrap();
+        assert_eq!(view.events_after(0, Some("repo-e"), 10).unwrap().len(), 1);
+        epoch
+    };
+    let bundle = dir.path.join("bundle-epoch");
+    let backup_out = backup_cmd(&source, &bundle, uid);
+    assert!(backup_out.contains("\"backup\":\"ok\"") || backup_out.contains("\"backup\": \"ok\""));
+    let restored = dir.path.join("restored");
+    let restore_out = restore_cmd(&bundle, &restored, uid);
+    assert!(
+        restore_out.contains("\"restore\":\"ok\"") || restore_out.contains("\"restore\": \"ok\"")
+    );
+    let store = Store::open(StoreConfig::new(&restored), now + 2).unwrap();
+    let restored_epoch = store.read_view().unwrap().stream_epoch().unwrap();
+    assert_ne!(
+        restored_epoch, source_epoch,
+        "restore must rotate stream epoch"
+    );
+    assert_ne!(restored_epoch, [0u8; 16]);
+    let rows: Vec<_> = store
+        .read_view()
+        .unwrap()
+        .events_after(0, Some("repo-e"), 10)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].card_id, "card-epoch");
+    assert_eq!(rows[0].version, 0);
+}

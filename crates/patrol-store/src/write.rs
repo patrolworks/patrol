@@ -10,11 +10,12 @@ use sha2::{Digest, Sha256};
 use crate::error::map_sqlite;
 use crate::model::{
     is_sha256_hex, ActorContext, AddCardOutcome, Approval, Artifact, ArtifactMeta, AuditEntry,
-    AuditRecord, Card, CardUpdate, Execution, ExecutionUpdate, NewApproval, NewArtifact, NewCard,
-    NewExecution, NewFirstAdmin, NewOutbox, NewProblem, NewQuota, NewQuotaClosure, NewQuotaHold,
-    NewReceipt, NewScore, NewSelection, NewSession, NewToken, NewUser, OutboxEntry,
-    OutboxResolution, OutboxStatus, Problem, Quota, QuotaClosure, QuotaHold, Receipt, RequestInput,
-    RequestOutcome, RequestRecord, Score, Selection, Session, Token, User, UserRole,
+    AuditRecord, Card, CardEventKind, CardEventRecord, CardEventVisibility, CardUpdate, Execution,
+    ExecutionUpdate, NewApproval, NewArtifact, NewCard, NewExecution, NewFirstAdmin, NewOutbox,
+    NewProblem, NewQuota, NewQuotaClosure, NewQuotaHold, NewReceipt, NewScore, NewSelection,
+    NewSession, NewToken, NewUser, OutboxEntry, OutboxResolution, OutboxStatus, Problem, Quota,
+    QuotaClosure, QuotaHold, Receipt, RequestInput, RequestOutcome, RequestRecord, Score,
+    Selection, Session, Token, User, UserRole,
 };
 use crate::read::{
     approval_from_row, artifact_meta_from_row, audit_from_row, card_from_row, execution_from_row,
@@ -264,6 +265,62 @@ fn audit_with_version(audit: &AuditRecord, version: i64) -> AuditRecord {
     effective
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCardEvent {
+    card_id: String,
+    version: i64,
+    repo: String,
+    visibility: CardEventVisibility,
+    kind: CardEventKind,
+}
+
+impl PendingCardEvent {
+    fn merge(&mut self, visibility: CardEventVisibility, kind: CardEventKind) {
+        if visibility == CardEventVisibility::Public {
+            self.visibility = CardEventVisibility::Public;
+        }
+        if kind.priority() > self.kind.priority() {
+            self.kind = kind;
+        }
+    }
+}
+
+fn flush_pending_events(
+    conn: &Connection,
+    now: i64,
+    pending: &[PendingCardEvent],
+) -> Result<Vec<CardEventRecord>, StoreError> {
+    let mut out = Vec::with_capacity(pending.len());
+    for event in pending {
+        let cursor_id = crate::rand::random_16()?;
+        conn.execute(
+            "INSERT INTO card_events (card_id, version, cursor_id, visibility, kind, repo, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                event.card_id,
+                event.version,
+                cursor_id.as_slice(),
+                event.visibility.as_str(),
+                event.kind.as_str(),
+                event.repo,
+                now
+            ],
+        )
+        .map_err(sql_error)?;
+        let seq = conn.last_insert_rowid();
+        out.push(CardEventRecord {
+            seq,
+            card_id: event.card_id.clone(),
+            version: event.version,
+            cursor_id,
+            visibility: event.visibility,
+            kind: event.kind,
+            repo: event.repo.clone(),
+            created_at: now,
+        });
+    }
+    Ok(out)
+}
+
 /// Typed transaction handle. Constructed only by `Store::write`; it never exposes rusqlite types
 /// and every effect method requires an `AuditRecord` alongside the transaction's `ActorContext`.
 pub struct WriteTxn<'a> {
@@ -273,6 +330,7 @@ pub struct WriteTxn<'a> {
     pub(crate) failed: bool,
     pub(crate) state_dir: PathBuf,
     uid: u32,
+    pending_events: Vec<PendingCardEvent>,
 }
 
 impl WriteTxn<'_> {
@@ -297,6 +355,73 @@ impl WriteTxn<'_> {
 
     pub(crate) fn uid(&self) -> u32 {
         self.uid
+    }
+
+    /// Single explicit choke point for public card events. Events are staged per card in this
+    /// `WriteTxn` (coalescing to one row per card/transaction at the final logical version) and
+    /// flushed into `card_events` before COMMIT; rollback never creates a row. No SQL trigger is
+    /// used and internal blind/score/hold/checkpoint mutations simply do not call this method.
+    pub fn append_public_card_event(
+        &mut self,
+        card_id: &str,
+        visibility: CardEventVisibility,
+        kind: CardEventKind,
+    ) -> Result<(), StoreError> {
+        self.ensure_readable()?;
+        validate_non_empty("event.card_id", card_id)?;
+        let card = fetch_card(self.conn, card_id)?
+            .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+        // Duplicate publication at the same logical version coalesces into one row.
+        if let Some(existing) = self
+            .pending_events
+            .iter_mut()
+            .find(|pending| pending.card_id == card.id && pending.version == card.version)
+        {
+            existing.merge(visibility, kind);
+            return Ok(());
+        }
+        if visibility == CardEventVisibility::BlindPublic {
+            // During a blind window only the public projection threshold is observable: a single
+            // coalesced row per card/transaction at the final version.
+            let mut merged = PendingCardEvent {
+                card_id: card.id.clone(),
+                version: card.version,
+                repo: card.repo.clone(),
+                visibility,
+                kind,
+            };
+            let mut retain = Vec::with_capacity(self.pending_events.len());
+            for pending in self.pending_events.drain(..) {
+                if pending.card_id == card.id
+                    && pending.visibility == CardEventVisibility::BlindPublic
+                {
+                    merged.merge(pending.visibility, pending.kind);
+                } else {
+                    retain.push(pending);
+                }
+            }
+            self.pending_events = retain;
+            self.pending_events.push(merged);
+            return Ok(());
+        }
+        self.pending_events.push(PendingCardEvent {
+            card_id: card.id,
+            version: card.version,
+            repo: card.repo,
+            visibility,
+            kind,
+        });
+        Ok(())
+    }
+
+    pub fn event_head(&self, repo: Option<&str>) -> Result<Option<CardEventRecord>, StoreError> {
+        self.ensure_readable()?;
+        crate::read::fetch_event_head(self.conn, repo)
+    }
+
+    pub fn stream_epoch(&self) -> Result<[u8; 16], StoreError> {
+        self.ensure_readable()?;
+        crate::read::fetch_stream_epoch(self.conn)
     }
 
     pub fn is_failed(&self) -> bool {
@@ -670,7 +795,7 @@ impl WriteTxn<'_> {
                 ],
             )
             .map_err(sql_error)?;
-        Ok(Card {
+        let created = Card {
             id: card.id,
             repo: card.repo,
             key: card.key,
@@ -686,7 +811,13 @@ impl WriteTxn<'_> {
             created_by: self.actor.actor_id.clone(),
             created_at: self.now,
             updated_at: self.now,
-        })
+        };
+        self.append_public_card_event(
+            &created.id,
+            CardEventVisibility::Public,
+            CardEventKind::StateTransition,
+        )?;
+        Ok(created)
     }
 
     /// Atomically record an add-card request, persist its result, create the card and write one
@@ -811,6 +942,11 @@ impl WriteTxn<'_> {
             .ok_or_else(|| StoreError::NotFound("request".to_string()))?;
         let created = fetch_card(self.conn, &card.id)?
             .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+        self.append_public_card_event(
+            &created.id,
+            CardEventVisibility::Public,
+            CardEventKind::StateTransition,
+        )?;
         Ok(AddCardOutcome::Created {
             request: Box::new(request),
             card: Box::new(created),
@@ -873,7 +1009,16 @@ impl WriteTxn<'_> {
         }
         let effective_audit = audit_with_version(audit, new_version);
         insert_audit(self.conn, &self.actor, self.now, &effective_audit)?;
-        fetch_card(self.conn, &update.id)?.ok_or_else(|| StoreError::NotFound("card".to_string()))
+        let updated = fetch_card(self.conn, &update.id)?
+            .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+        if updated.workflow.as_deref() != Some("spec-multi-v1") {
+            self.append_public_card_event(
+                &updated.id,
+                CardEventVisibility::Public,
+                CardEventKind::StateTransition,
+            )?;
+        }
+        Ok(updated)
     }
 
     // ---------------- requests / idempotency ----------------
@@ -1041,6 +1186,22 @@ impl WriteTxn<'_> {
         let mut request_actor = self.actor.clone();
         request_actor.request_id = Some(input.request_id.clone());
         insert_audit(self.conn, &request_actor, self.now, &effective_audit)?;
+        if new_version.is_some() {
+            if let Some(card_id) = input.card_id.as_deref() {
+                let card = fetch_card(self.conn, card_id)?
+                    .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+                let visibility = if card.workflow.as_deref() == Some("spec-multi-v1") {
+                    CardEventVisibility::BlindPublic
+                } else {
+                    CardEventVisibility::Public
+                };
+                self.append_public_card_event(
+                    &card.id,
+                    visibility,
+                    CardEventKind::StateTransition,
+                )?;
+            }
+        }
         let request = fetch_request_by_id(self.conn, &input.id)?
             .ok_or_else(|| StoreError::NotFound("request".to_string()))?;
         Ok(RequestOutcome {
@@ -3085,23 +3246,28 @@ impl Store {
                 ));
             }
             conn.execute_batch("BEGIN IMMEDIATE").map_err(map_sqlite)?;
-            let (result, failed) = {
+            let (result, failed, pending_events) = {
                 let mut txn = WriteTxn {
-                    conn,
+                    conn: &mut *conn,
                     actor: actor.clone(),
                     now,
                     failed: false,
                     state_dir: state_dir_effect.clone(),
                     uid: uid_effect,
+                    pending_events: Vec::new(),
                 };
                 let result = operation(&mut txn);
-                (result, txn.failed)
+                (result, txn.failed, std::mem::take(&mut txn.pending_events))
             };
             match result {
                 Ok(value) => {
                     if failed {
                         let _ = conn.execute_batch("ROLLBACK");
                         return Err(StoreError::TransactionFailed);
+                    }
+                    if let Err(error) = flush_pending_events(conn, now, &pending_events) {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(error);
                     }
                     match conn.execute_batch("COMMIT") {
                         Ok(()) => Ok(value),
@@ -3195,6 +3361,7 @@ mod unit_tests {
             failed: false,
             state_dir: std::path::PathBuf::new(),
             uid: 0,
+            pending_events: Vec::new(),
         };
         let caught = catch_unwind(AssertUnwindSafe(|| {
             let _ = txn.run_op::<()>(|_| panic!("operation panic"));
@@ -3217,6 +3384,7 @@ mod unit_tests {
             failed: false,
             state_dir: std::path::PathBuf::new(),
             uid: 0,
+            pending_events: Vec::new(),
         };
         let caught = catch_unwind(AssertUnwindSafe(|| {
             let _ = txn.run_effect(|_| panic!("effect panic"));
@@ -3238,6 +3406,7 @@ mod unit_tests {
             failed: false,
             state_dir: std::path::PathBuf::new(),
             uid: 0,
+            pending_events: Vec::new(),
         };
         let result = crate::effect::reject_execution_strict(&txn, "exec-missing-table");
         assert!(

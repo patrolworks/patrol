@@ -8,6 +8,7 @@ mod error;
 mod inspect;
 mod migrations;
 mod model;
+mod rand;
 mod read;
 mod security;
 mod sqlite;
@@ -153,6 +154,12 @@ impl Store {
         sqlite::configure_writer(&mut conn, config.busy_timeout_ms)?;
         security::secure_sidecars(&state_dir, uid)?;
         apply_migrations(&conn, &state_dir, uid, now, migrations_slice)?;
+        if migrations_slice.iter().any(|migration| {
+            migration.version >= 2 && migration.sql.contains("CREATE TABLE stream_epoch")
+        }) {
+            migrations::validate_stream_epoch(&conn)
+                .map_err(|_| StoreError::Corrupt("stream_epoch missing or invalid".to_string()))?;
+        }
         security::secure_sidecars(&state_dir, uid)?;
         if marker_present {
             std::fs::remove_file(&marker_path).map_err(StoreError::Io)?;
@@ -215,7 +222,20 @@ impl Store {
     pub fn backup_to(&self, destination: &Path) -> Result<(), StoreError> {
         let destination = destination.to_path_buf();
         let uid = self.uid;
-        self.run_writer(move |conn| backup::backup_connection_to(conn, &destination, uid))
+        self.run_writer(move |conn| {
+            let schema_version: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(error::map_sqlite)?;
+            if schema_version >= 2 {
+                migrations::validate_stream_epoch(conn)
+                    .map_err(|_| StoreError::BackupFailed("stream_epoch invalid".to_string()))?;
+            }
+            backup::backup_connection_to(conn, &destination, uid)
+        })
     }
 
     /// Open a read-only (`SQLITE_OPEN_READ_ONLY`, `query_only=ON`) reader honoring the configured

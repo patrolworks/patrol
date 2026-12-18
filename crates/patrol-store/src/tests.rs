@@ -409,8 +409,24 @@ fn fresh_open_creates_secure_layout_and_pragmas() {
     .unwrap();
     assert_eq!(checksum, INITIAL_CHECKSUM);
     assert_eq!(migrations::checksum(INITIAL_SQL), INITIAL_CHECKSUM);
-    assert_eq!(EMBEDDED_MIGRATIONS.len(), 1);
-    assert!(query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap() == 1);
+    assert_eq!(EMBEDDED_MIGRATIONS.len(), 2);
+    assert_eq!(
+        query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
+        2
+    );
+    let v2_checksum = query_string(
+        &store,
+        "SELECT checksum FROM schema_migrations WHERE version=2",
+    )
+    .unwrap();
+    assert_eq!(
+        v2_checksum,
+        migrations::checksum(include_str!("../migrations/0002_card_events.sql"))
+    );
+    let epoch_len: i64 =
+        query_i64(&store, "SELECT length(epoch) FROM stream_epoch WHERE id=1").unwrap();
+    assert_eq!(epoch_len, 16);
+    assert!(query_i64(&store, "SELECT count(*) FROM card_events").unwrap() == 0);
 
     drop(store);
     assert_eq!(mode_of(&state.join(DB_FILENAME)), 0o600);
@@ -441,7 +457,7 @@ fn reopen_is_idempotent_and_does_not_reapply_or_backup() {
         );
         assert_eq!(
             query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
-            1
+            2
         );
     }
     assert!(!state.join(BACKUPS_DIRNAME).exists());
@@ -591,7 +607,7 @@ fn kill9_child_mid_transaction_recovers_without_partial_effect() {
     );
     assert_eq!(
         query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
-        1
+        2
     );
     insert_card(&store, CardInsert::root("committed", "repo", "R1", "wave")).unwrap();
     assert_eq!(count_rows(&store, "cards"), 1);
@@ -1021,22 +1037,26 @@ fn migration_checksum_future_and_gap_are_refused_without_mutation() {
         };
         let v2 = Migration {
             version: 2,
+            sql: migrations::CARD_EVENTS_SQL,
+        };
+        let v3 = Migration {
+            version: 3,
             sql: "CREATE TABLE upgrade_marker (id TEXT PRIMARY KEY) STRICT;",
         };
         {
-            let store = Store::open_with_migrations(StoreConfig::new(&state), NOW, &[v1, v2])
-                .expect("v2 store");
+            let store = Store::open_with_migrations(StoreConfig::new(&state), NOW, &[v1, v2, v3])
+                .expect("v3 store");
             assert_eq!(
                 query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
-                2
+                3
             );
         }
         let bytes_before = fs::read(state.join(DB_FILENAME)).unwrap();
         assert!(matches!(
             Store::open(StoreConfig::new(&state), LATER),
             Err(StoreError::MigrationFuture {
-                version: 2,
-                supported: 1
+                version: 3,
+                supported: 2
             })
         ));
         assert_eq!(fs::read(state.join(DB_FILENAME)).unwrap(), bytes_before);
@@ -1095,14 +1115,14 @@ fn migration_checksum_future_and_gap_are_refused_without_mutation() {
 fn migration_failure_rolls_back_partial_schema_and_preserves_backup() {
     let temp = TestDir::new();
     let state = temp.state_path();
-    {
-        let store = open_store(&state);
-        insert_card(&store, CardInsert::root("keep", "repo", "R1", "wave")).unwrap();
-    }
     let v1 = Migration {
         version: 1,
         sql: INITIAL_SQL,
     };
+    {
+        let store = Store::open_with_migrations(StoreConfig::new(&state), NOW, &[v1]).unwrap();
+        insert_card(&store, CardInsert::root("keep", "repo", "R1", "wave")).unwrap();
+    }
     let bad_v2 = Migration {
         version: 2,
         sql: "CREATE TABLE partial_marker (id TEXT PRIMARY KEY) STRICT; THIS IS NOT SQL;",
@@ -1115,7 +1135,7 @@ fn migration_failure_rolls_back_partial_schema_and_preserves_backup() {
     assert_eq!(count_rows(&store, "cards"), 1);
     assert_eq!(
         query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
-        1
+        2
     );
     assert!(!table_names(&store).contains(&"partial_marker".to_string()));
     assert_eq!(
@@ -1132,8 +1152,9 @@ fn migration_failure_rolls_back_partial_schema_and_preserves_backup() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.len(), 2);
     assert_eq!(mode_of(&entries[0]), 0o600);
+    assert_eq!(mode_of(&entries[1]), 0o600);
     let backup = Connection::open_with_flags(
         &entries[0],
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1712,6 +1733,8 @@ fn schema_tables_strict_no_repo_scope_all_fk_restrict_and_no_sql_clock() {
         "sessions",
         "tokens",
         "audit_log",
+        "card_events",
+        "stream_epoch",
     ]
     .into_iter()
     .map(str::to_string)
@@ -4125,17 +4148,17 @@ fn empty_history_with_tables_and_future_wal_backup_are_refused_logically() {
         let source_state = temp.path().join("source");
         DirBuilder::new().mode(0o700).create(&source_state).unwrap();
         let source_db = source_state.join(DB_FILENAME);
-        let future_v2_sql = "CREATE TABLE v2_marker (id TEXT PRIMARY KEY) STRICT;";
-        let expected_v2_checksum = crate::migrations::checksum(future_v2_sql);
+        let future_v3_sql = "CREATE TABLE v3_marker (id TEXT PRIMARY KEY) STRICT;";
+        let expected_v3_checksum = crate::migrations::checksum(future_v3_sql);
         {
             let raw = create_raw_db(&source_db);
             raw.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
                 .unwrap();
             setup_raw_v1(&raw, NOW);
-            raw.execute_batch(future_v2_sql).unwrap();
+            raw.execute_batch(future_v3_sql).unwrap();
             raw.execute(
-                "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (2, ?1, ?2)",
-                params![expected_v2_checksum, NOW],
+                "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (3, ?1, ?2)",
+                params![expected_v3_checksum, NOW],
             )
             .unwrap();
             raw.execute(
@@ -4160,8 +4183,8 @@ fn empty_history_with_tables_and_future_wal_backup_are_refused_logically() {
                 matches!(
                     result,
                     Some(StoreError::MigrationFuture {
-                        version: 2,
-                        supported: 1
+                        version: 3,
+                        supported: 2
                     })
                 ),
                 "future WAL DB must be refused: {result:?}"
@@ -4176,14 +4199,14 @@ fn empty_history_with_tables_and_future_wal_backup_are_refused_logically() {
                     row.get(0)
                 })
                 .unwrap();
-            assert_eq!(max_version, 2);
+            assert_eq!(max_version, 3);
             let cards: i64 = conn
                 .query_row("SELECT count(*) FROM cards", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(cards, 1);
             let marker: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name='v2_marker'",
+                    "SELECT count(*) FROM sqlite_master WHERE name='v3_marker'",
                     [],
                     |row| row.get(0),
                 )
@@ -4442,6 +4465,19 @@ fn schema_columns_and_not_null_flags_are_pinned() {
             ],
         ),
         (
+            "card_events",
+            &[
+                ("seq", 0, 1),
+                ("card_id", 1, 0),
+                ("version", 1, 0),
+                ("cursor_id", 1, 0),
+                ("visibility", 1, 0),
+                ("kind", 1, 0),
+                ("repo", 1, 0),
+                ("created_at", 1, 0),
+            ],
+        ),
+        (
             "cards",
             &[
                 ("id", 1, 1),
@@ -4628,6 +4664,7 @@ fn schema_columns_and_not_null_flags_are_pinned() {
                 ("revoked_at", 0, 0),
             ],
         ),
+        ("stream_epoch", &[("id", 0, 1), ("epoch", 1, 0)]),
         (
             "tokens",
             &[
@@ -4920,4 +4957,768 @@ fn restore_rejects_each_backup_sqlite_sidecar_suffix() {
             format!("sidecar-{suffix}").into_bytes()
         );
     }
+}
+
+fn collect_card_events(store: &Store) -> Vec<crate::model::CardEventRecord> {
+    let view = store.read_view().unwrap();
+    let mut out = Vec::new();
+    let mut seq = 0i64;
+    loop {
+        let page = view.events_after(seq, None, 512).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        seq = page.last().unwrap().seq;
+        out.extend(page);
+    }
+    out
+}
+
+fn create_public_card(store: &Store, id: &str, repo: &str, key: &str, now: i64) {
+    use crate::model::{ActorContext, ActorKind, AuditRecord, CardKind, NewCard, Origin};
+    let actor = ActorContext::new("system", ActorKind::System, Origin::System);
+    let mut audit = AuditRecord::new(format!("aud-create-{id}"), "card.create", "card", "ok");
+    audit.target_id = Some(id.to_string());
+    let mut card = NewCard::new(
+        id.to_string(),
+        repo.to_string(),
+        key.to_string(),
+        CardKind::Card,
+    );
+    card.title = "Card".to_string();
+    card.version = 0;
+    store
+        .write(actor, now, move |txn| txn.create_card(&audit, card))
+        .unwrap();
+}
+
+fn update_public_card(
+    store: &Store,
+    id: &str,
+    expected_version: i64,
+    title: &str,
+    now: i64,
+) -> Result<crate::model::Card, StoreError> {
+    use crate::model::{ActorContext, ActorKind, AuditRecord, CardState, CardUpdate, Origin};
+    let actor = ActorContext::new("system", ActorKind::System, Origin::System);
+    let mut audit = AuditRecord::new(
+        format!("aud-update-{id}-{expected_version}"),
+        "card.update",
+        "card",
+        "ok",
+    );
+    audit.target_id = Some(id.to_string());
+    let update = CardUpdate {
+        id: id.to_string(),
+        expected_version,
+        title: title.to_string(),
+        state: CardState::Backlog,
+        stage: None,
+        attempt: None,
+        workflow: None,
+        payload: "{}".to_string(),
+    };
+    store.write(actor, now, move |txn| txn.update_card(&audit, update))
+}
+
+#[test]
+fn migration_0001_upgrade_v2_refusal_checksum_and_restore_epoch() {
+    use crate::inspect_state;
+    let v1 = Migration {
+        version: 1,
+        sql: INITIAL_SQL,
+    };
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    {
+        let store =
+            Store::open_with_migrations(StoreConfig::new(&state), NOW, &[v1]).expect("v1 store");
+        assert_eq!(
+            query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
+            1
+        );
+        assert_eq!(
+            query_i64(
+                &store,
+                "SELECT count(*) FROM sqlite_master WHERE name='card_events'"
+            )
+            .unwrap(),
+            0
+        );
+        insert_card(&store, CardInsert::root("old-card", "repo", "OLD", "card")).unwrap();
+    }
+    let backup_v1 = temp.path().join("backup-v1.db");
+    {
+        let store = Store::open_with_migrations(StoreConfig::new(&state), NOW, &[v1])
+            .expect("v1 store reopen");
+        store.backup_to(&backup_v1).unwrap();
+    }
+    // New binary migrates an existing 0001 DB once, seeds a 16-byte CSPRNG epoch and does not
+    // backfill old cards.
+    let (epoch_v2, events_after_update) = {
+        let store = Store::open(StoreConfig::new(&state), LATER).expect("migrate v1 to v2");
+        assert_eq!(
+            query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
+            2
+        );
+        let v2_checksum = query_string(
+            &store,
+            "SELECT checksum FROM schema_migrations WHERE version=2",
+        )
+        .unwrap();
+        assert_eq!(
+            v2_checksum,
+            migrations::checksum(migrations::CARD_EVENTS_SQL)
+        );
+        assert_eq!(count_rows(&store, "cards"), 1);
+        assert_eq!(count_rows(&store, "card_events"), 0);
+        let epoch = store.read_view().unwrap().stream_epoch().unwrap();
+        assert_ne!(epoch, [0u8; 16]);
+        let inspection = inspect_state(&state).unwrap();
+        assert!(inspection.valid_database);
+        assert_eq!(inspection.schema_version, 2);
+        assert_eq!(inspection.stream_epoch, Some(epoch));
+        let _ = inspection;
+        // New public update after migration creates the first event at seq 1 (head was 0).
+        update_public_card(&store, "old-card", 1, "Updated", LATER + 1).unwrap();
+        let events = collect_card_events(&store);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[0].card_id, "old-card");
+        assert_eq!(events[0].version, 2);
+        assert_eq!(
+            events[0].visibility,
+            crate::model::CardEventVisibility::Public
+        );
+        assert_eq!(events[0].kind, crate::model::CardEventKind::StateTransition);
+        assert_eq!(events[0].repo, "repo");
+        (epoch, events.len())
+    };
+    assert_eq!(events_after_update, 1);
+    // Reopen is idempotent and does not reapply or create an automatic backup.
+    {
+        let store = open_store(&state);
+        assert_eq!(
+            query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
+            2
+        );
+        assert_eq!(store.read_view().unwrap().stream_epoch().unwrap(), epoch_v2);
+        assert_eq!(count_rows(&store, "card_events"), 1);
+        let backup_entries: Vec<_> = fs::read_dir(state.join(BACKUPS_DIRNAME))
+            .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            backup_entries.len(),
+            1,
+            "upgrade must keep one pre-migration backup"
+        );
+        store.backup_to(&temp.path().join("backup-v2.db")).unwrap();
+    }
+
+    // Restoring a v1 backup migrates it to v2 and seeds/rotates epoch before opening.
+    let restored_v1 = temp.path().join("restored-v1");
+    let report = restore_backup(&backup_v1, &restored_v1, LATER + 10).unwrap();
+    assert!(report.revoked_sessions <= 1);
+    {
+        let store = open_store(&restored_v1);
+        assert_eq!(
+            query_i64(&store, "SELECT count(*) FROM schema_migrations").unwrap(),
+            2
+        );
+        assert_eq!(count_rows(&store, "cards"), 1);
+        assert_eq!(count_rows(&store, "card_events"), 0);
+        let epoch = store.read_view().unwrap().stream_epoch().unwrap();
+        assert_ne!(epoch, [0u8; 16]);
+        let inspection = inspect_state(&restored_v1).unwrap();
+        assert_eq!(inspection.schema_version, 2);
+        assert_eq!(inspection.stream_epoch, Some(epoch));
+    }
+    // Restoring a v2 backup preserves durable events and rotates the stream epoch.
+    let restored_v2 = temp.path().join("restored-v2");
+    restore_backup(&temp.path().join("backup-v2.db"), &restored_v2, LATER + 20).unwrap();
+    {
+        let store = open_store(&restored_v2);
+        let epoch = store.read_view().unwrap().stream_epoch().unwrap();
+        assert_ne!(epoch, epoch_v2);
+        assert_eq!(count_rows(&store, "card_events"), 1);
+        let events = collect_card_events(&store);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[0].card_id, "old-card");
+    }
+
+    // Old binary (only v1 embedded) refuses a v2 DB by version.
+    assert!(matches!(
+        Store::open_with_migrations(StoreConfig::new(&state), LATER + 30, &[v1]),
+        Err(StoreError::MigrationFuture {
+            version: 2,
+            supported: 1
+        })
+    ));
+
+    // Checksum mismatch on v2 is refused without mutation.
+    let tampered = TestDir::new();
+    let tampered_state = tampered.state_path();
+    {
+        let _store = open_store(&tampered_state);
+    }
+    let db_path = tampered_state.join(DB_FILENAME);
+    {
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE schema_migrations SET checksum=?1 WHERE version=2",
+            params!["0".repeat(64)],
+        )
+        .unwrap();
+    }
+    chmod(&db_path, 0o600);
+    for sidecar in [WAL_FILENAME, SHM_FILENAME] {
+        let path = tampered_state.join(sidecar);
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    assert!(matches!(
+        Store::open(StoreConfig::new(&tampered_state), LATER + 40),
+        Err(StoreError::MigrationChecksumMismatch { version: 2 })
+    ));
+
+    // Zero/missing stream epoch fails closed on open.
+    let bad_epoch = TestDir::new();
+    let bad_epoch_state = bad_epoch.state_path();
+    {
+        let _store = open_store(&bad_epoch_state);
+    }
+    let bad_db = bad_epoch_state.join(DB_FILENAME);
+    {
+        let conn = Connection::open_with_flags(
+            &bad_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE stream_epoch SET epoch=?1 WHERE id=1",
+            params![[0u8; 16].as_slice()],
+        )
+        .unwrap();
+    }
+    chmod(&bad_db, 0o600);
+    for sidecar in [WAL_FILENAME, SHM_FILENAME] {
+        let path = bad_epoch_state.join(sidecar);
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    assert!(matches!(
+        Store::open(StoreConfig::new(&bad_epoch_state), LATER + 50),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn card_events_600_plus_500_rollback_replay_unique_and_no_reuse() {
+    use crate::model::{
+        ActorContext, ActorKind, AuditRecord, CardState, CardUpdate, Origin, RequestInput,
+    };
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    let store = open_store(&state);
+    create_public_card(&store, "card-persist", "repo-p", "PERSIST", NOW);
+    let events = collect_card_events(&store);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].seq, 1);
+    assert_eq!(events[0].version, 0);
+    assert_eq!(
+        events[0].visibility,
+        crate::model::CardEventVisibility::Public
+    );
+    assert_eq!(events[0].kind, crate::model::CardEventKind::StateTransition);
+    assert_eq!(events[0].cursor_id.len(), 16);
+    assert!(events[0].cursor_id.iter().any(|byte| *byte != 0));
+
+    // 600 public logical versions, one persisted event each, none lost.
+    let mut version = 0i64;
+    for index in 0..600i64 {
+        let updated = update_public_card(
+            &store,
+            "card-persist",
+            version,
+            &format!("V{index}"),
+            NOW + index + 1,
+        )
+        .unwrap();
+        version = updated.version;
+        assert_eq!(version, index + 1);
+    }
+    let events = collect_card_events(&store);
+    assert_eq!(events.len(), 601);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.card_id == "card-persist")
+            .count(),
+        601
+    );
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.version, index as i64);
+    }
+
+    // Rollback produces no card event/seq and leaves version unchanged.
+    let before_rollback = collect_card_events(&store).len();
+    let actor = ActorContext::new("system", ActorKind::System, Origin::System);
+    let rollback_result: Result<(), StoreError> =
+        store.write(actor.clone(), NOW + 1000, move |txn| {
+            let mut audit = AuditRecord::new("aud-rollback", "card.update", "card", "ok");
+            audit.target_id = Some("card-persist".to_string());
+            let update = CardUpdate {
+                id: "card-persist".to_string(),
+                expected_version: 600,
+                title: "ROLLBACK".to_string(),
+                state: CardState::Backlog,
+                stage: None,
+                attempt: None,
+                workflow: None,
+                payload: "{}".to_string(),
+            };
+            txn.update_card(&audit, update)?;
+            Err(StoreError::Conflict("forced rollback".to_string()))
+        });
+    assert!(matches!(rollback_result, Err(StoreError::Conflict(_))));
+    assert_eq!(collect_card_events(&store).len(), before_rollback);
+    let card = store
+        .read_view()
+        .unwrap()
+        .card_by_id("card-persist")
+        .unwrap()
+        .unwrap();
+    assert_eq!(card.version, 600);
+    assert_eq!(card.title, "V599");
+
+    // 500 additional public events committed in one burst transaction (all versions preserved).
+    let burst_result = store.write(actor.clone(), NOW + 2000, move |txn| {
+        let mut current = txn
+            .card_by_id("card-persist")?
+            .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+        for index in 0..500 {
+            let mut audit =
+                AuditRecord::new(format!("aud-burst-{index}"), "card.update", "card", "ok");
+            audit.target_id = Some(current.id.clone());
+            current = txn.update_card(
+                &audit,
+                CardUpdate {
+                    id: current.id.clone(),
+                    expected_version: current.version,
+                    title: format!("B{index}"),
+                    state: CardState::Backlog,
+                    stage: None,
+                    attempt: None,
+                    workflow: None,
+                    payload: "{}".to_string(),
+                },
+            )?;
+        }
+        Ok(current)
+    });
+    let burst_card = burst_result.unwrap();
+    assert_eq!(burst_card.version, 1100);
+    let events = collect_card_events(&store);
+    assert_eq!(events.len(), 1101);
+    let mut versions = BTreeSet::new();
+    let mut seqs = BTreeSet::new();
+    for event in &events {
+        assert!(
+            versions.insert(event.version),
+            "duplicate version {}",
+            event.version
+        );
+        assert!(seqs.insert(event.seq), "duplicate seq {}", event.seq);
+    }
+    assert_eq!(versions.len(), 1101);
+    for version in 0..=1100 {
+        assert!(versions.contains(&version), "missing version {version}");
+    }
+
+    // Request replay returns the persisted result without creating another event.
+    create_public_card(&store, "card-replay", "repo-p", "REPLAY", NOW + 3000);
+    let before_replay = collect_card_events(&store).len();
+    let make_input = || RequestInput {
+        id: "req-replay-1".to_string(),
+        request_id: "replay-1".to_string(),
+        card_id: Some("card-replay".to_string()),
+        action: "card.update".to_string(),
+        expected_version: Some(0),
+        payload: "{}".to_string(),
+    };
+    let audit = AuditRecord::new("aud-req-replay-1", "card.update", "card", "ok");
+    let first = store
+        .write(actor.clone(), NOW + 3001, move |txn| {
+            txn.execute_request(&audit, make_input(), "result", None, |_| Ok(()))
+        })
+        .unwrap();
+    assert!(!first.replayed);
+    assert_eq!(collect_card_events(&store).len(), before_replay + 1);
+    let audit2 = AuditRecord::new("aud-req-replay-2", "card.update", "card", "ok");
+    let second = store
+        .write(actor.clone(), NOW + 3002, move |txn| {
+            txn.execute_request(&audit2, make_input(), "result", None, |_| Ok(()))
+        })
+        .unwrap();
+    assert!(second.replayed);
+    let after_replay_events = collect_card_events(&store);
+    assert_eq!(after_replay_events.len(), before_replay + 1);
+    assert_eq!(after_replay_events.last().unwrap().card_id, "card-replay");
+    assert_eq!(after_replay_events.last().unwrap().version, 1);
+
+    // UNIQUE(card_id, version) constraint is enforced in SQLite.
+    let duplicate = writer(&store, |conn| {
+        conn.execute(
+            "INSERT INTO card_events (card_id, version, cursor_id, visibility, kind, repo, created_at) VALUES ('card-replay', 1, ?1, 'public', 'state_transition', 'repo-p', ?2)",
+            params![[7u8; 16].as_slice(), NOW],
+        )
+        .map_err(map_sqlite)?;
+        Ok(())
+    });
+    assert_constraint(duplicate, "duplicate card/version");
+
+    // AUTOINCREMENT never reuses a committed/deleted sequence number.
+    let last_seq = collect_card_events(&store).last().unwrap().seq;
+    writer(&store, move |conn| {
+        conn.execute("DELETE FROM card_events WHERE seq = ?1", params![last_seq])
+            .map_err(map_sqlite)?;
+        Ok(())
+    })
+    .unwrap();
+    update_public_card(&store, "card-replay", 1, "AfterDelete", NOW + 3003).unwrap();
+    let newest = collect_card_events(&store).last().unwrap().clone();
+    assert!(
+        newest.seq > last_seq,
+        "seq {} <= deleted {}",
+        newest.seq,
+        last_seq
+    );
+
+    // Persisted across close/reopen; no event lost.
+    let total = collect_card_events(&store).len();
+    drop(store);
+    let reopened = open_store(&state);
+    let events = collect_card_events(&reopened);
+    assert_eq!(events.len(), total);
+    assert_eq!(
+        query_i64(&reopened, "SELECT count(*) FROM card_events").unwrap() as usize,
+        total
+    );
+    assert_eq!(events.len(), 1103);
+}
+
+#[test]
+fn card_event_writer_enumeration_choke_point_and_no_trigger() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let migration_sql = migrations::CARD_EVENTS_SQL;
+    assert!(
+        !migration_sql
+            .to_ascii_uppercase()
+            .contains("CREATE TRIGGER"),
+        "card_events must not use a generic trigger"
+    );
+    assert!(
+        !INITIAL_SQL.contains("card_events"),
+        "initial migration must remain byte-for-byte frozen without card_events"
+    );
+    let read = |relative: &str| -> String {
+        fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|error| panic!("read {relative}: {error}"))
+    };
+    let allowed: BTreeSet<&str> = [
+        "backup.rs",
+        "effect.rs",
+        "write.rs",
+        "api.rs",
+        "engine_core.rs",
+        "spec.rs",
+    ]
+    .into_iter()
+    .collect();
+    for dir in ["crates/patrol-store/src", "crates/patrol-server/src"] {
+        for entry in fs::read_dir(root.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|value| value.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if name == "tests.rs" || name == "api_tests.rs" {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            // Only production code counts; inline #[cfg(test)] modules may use store APIs.
+            let production = text.split("#[cfg(test)]").next().unwrap_or("");
+            let mutates_cards = production.contains("UPDATE cards")
+                || production.contains("INSERT INTO cards")
+                || production.contains("create_card(")
+                || production.contains("record_card_add(")
+                || production.contains(".update_card(");
+            if mutates_cards {
+                assert!(
+                    allowed.contains(name),
+                    "unexpected card writer in {dir}/{name}; enumerate it and publish events"
+                );
+            }
+        }
+    }
+    let write = read("crates/patrol-store/src/write.rs");
+    assert!(write.contains("pub fn append_public_card_event("));
+    // Every direct card-table writer in write.rs must publish through the choke point.
+    let mut insert_cards_sites = 0;
+    for (index, _) in write.match_indices("INSERT INTO cards") {
+        insert_cards_sites += 1;
+        let window = &write[index..(index + 4000).min(write.len())];
+        assert!(
+            window.contains("append_public_card_event"),
+            "card insert writer #{insert_cards_sites} misses append_public_card_event"
+        );
+    }
+    assert_eq!(insert_cards_sites, 2);
+    let update_inner_start = write.find("fn update_card_inner(").unwrap();
+    let update_inner_end = write[update_inner_start..]
+        .find("pub fn update_card(")
+        .map(|offset| update_inner_start + offset)
+        .unwrap_or(write.len());
+    let update_inner = &write[update_inner_start..update_inner_end.max(update_inner_start + 1)];
+    assert!(
+        update_inner.contains("UPDATE cards SET")
+            && update_inner.contains("append_public_card_event"),
+        "update_card_inner must publish public events"
+    );
+    let execute_start = write.find("fn execute_request_inner<").unwrap();
+    let execute_end = write[execute_start..]
+        .find("// ---------------- outbox ----------------")
+        .map(|offset| execute_start + offset)
+        .unwrap_or(write.len());
+    let execute = &write[execute_start..execute_end];
+    assert!(
+        execute.contains("UPDATE cards SET") && execute.contains("append_public_card_event"),
+        "execute_request direct card updates must publish events"
+    );
+
+    let backup = read("crates/patrol-store/src/backup.rs");
+    let backup_site = backup.find("UPDATE cards SET state='blocked'").unwrap();
+    let backup_window = &backup[backup_site..(backup_site + 3000).min(backup.len())];
+    assert!(
+        backup_window.contains("INSERT INTO card_events"),
+        "restore quarantine card updates must append events"
+    );
+
+    let effect = read("crates/patrol-store/src/effect.rs");
+    let effect_sites: Vec<usize> = effect
+        .match_indices("UPDATE cards SET")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        effect_sites.len(),
+        2,
+        "enumerate strict effect card writers"
+    );
+    for site in effect_sites {
+        let window = &effect[site..(site + 2000).min(effect.len())];
+        assert!(
+            window.contains("append_public_card_event"),
+            "strict effect card writer at byte {site} misses publish"
+        );
+    }
+
+    let spec = read("crates/patrol-server/src/spec.rs");
+    let start_site = spec.find("pub fn start_or_retry(").unwrap();
+    let start_end = spec[start_site..]
+        .find("fn round_for(")
+        .map(|offset| start_site + offset)
+        .unwrap();
+    let start_fn = &spec[start_site..start_end];
+    assert!(
+        start_fn.contains("update_card(") && start_fn.contains("append_public_card_event("),
+        "spec start/retry must publish"
+    );
+    let helper_site = spec.find("fn card_update_spec(").unwrap();
+    let helper = &spec[helper_site..(helper_site + 4000).min(spec.len())];
+    assert!(
+        helper.contains("append_public_card_event("),
+        "card_update_spec choke point must publish classified events"
+    );
+    for required in [
+        "\"spec.score\" | \"admin.quota\" => None",
+        "\"spec.barrier\"",
+        "\"spec.decision\"",
+        "\"spec.decision.rework\"",
+        "\"card.unblock\"",
+        "\"card.stop\"",
+        "\"card.approve\"",
+    ] {
+        assert!(
+            helper.contains(required),
+            "card_update_spec classification missing {required}"
+        );
+    }
+    // Legacy handlers only auto-publish through update_card_inner; they never have direct SQL.
+    for relative in [
+        "crates/patrol-server/src/api.rs",
+        "crates/patrol-server/src/engine_core.rs",
+    ] {
+        let text = read(relative);
+        assert!(
+            !text.contains("UPDATE cards") && !text.contains("INSERT INTO cards"),
+            "{relative} must not bypass the store choke point with direct card SQL"
+        );
+    }
+}
+
+#[test]
+fn blind_events_coalesce_per_transaction_and_same_version_merges() {
+    use crate::model::{
+        ActorContext, ActorKind, AuditRecord, CardEventKind, CardEventVisibility, CardKind,
+        CardState, CardUpdate, NewCard, Origin,
+    };
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    let store = open_store(&state);
+    let actor = ActorContext::new("system", ActorKind::System, Origin::System);
+    let audit = AuditRecord::new("aud-blind-create", "card.create", "card", "ok");
+    let mut card = NewCard::new("blind-card", "repo-b", "BLIND", CardKind::Card);
+    card.title = "Blind".to_string();
+    card.version = 0;
+    card.workflow = Some("spec-multi-v1".to_string());
+    store
+        .write(actor.clone(), NOW, move |txn| txn.create_card(&audit, card))
+        .unwrap();
+    // Two blind logical versions in one transaction coalesce to a single row at the final
+    // version, visibility blind_public and highest kind (barrier > state_transition).
+    store
+        .write(actor.clone(), NOW + 1, move |txn| {
+            let current = txn.card_by_id("blind-card")?.unwrap();
+            let audit1 = AuditRecord::new("aud-blind-v1", "card.update", "card", "ok");
+            let v1 = txn.update_card(
+                &audit1,
+                CardUpdate {
+                    id: "blind-card".to_string(),
+                    expected_version: current.version,
+                    title: "V1".to_string(),
+                    state: CardState::Running,
+                    stage: Some(crate::model::Stage::Spec),
+                    attempt: Some(1),
+                    workflow: current.workflow.clone(),
+                    payload: "{}".to_string(),
+                },
+            )?;
+            txn.append_public_card_event(
+                &v1.id,
+                CardEventVisibility::BlindPublic,
+                CardEventKind::StateTransition,
+            )?;
+            let audit2 = AuditRecord::new("aud-blind-v2", "card.update", "card", "ok");
+            let v2 = txn.update_card(
+                &audit2,
+                CardUpdate {
+                    id: "blind-card".to_string(),
+                    expected_version: v1.version,
+                    title: "V2".to_string(),
+                    state: CardState::Running,
+                    stage: Some(crate::model::Stage::SpecReview),
+                    attempt: Some(1),
+                    workflow: v1.workflow.clone(),
+                    payload: "{}".to_string(),
+                },
+            )?;
+            txn.append_public_card_event(
+                &v2.id,
+                CardEventVisibility::BlindPublic,
+                CardEventKind::Barrier,
+            )?;
+            Ok(v2)
+        })
+        .unwrap();
+    let rows = collect_card_events(&store);
+    assert_eq!(
+        rows.len(),
+        2,
+        "create row + one coalesced blind row: {rows:?}"
+    );
+    assert_eq!(rows[0].version, 0);
+    assert_eq!(rows[0].visibility, CardEventVisibility::Public);
+    assert_eq!(rows[1].version, 2);
+    assert_eq!(rows[1].visibility, CardEventVisibility::BlindPublic);
+    assert_eq!(rows[1].kind, CardEventKind::Barrier);
+    // Same logical version: repeated publication merges (public visibility wins, reveal kind
+    // wins over collective/state_transition) into exactly one row.
+    store
+        .write(actor.clone(), NOW + 2, move |txn| {
+            let current = txn.card_by_id("blind-card")?.unwrap();
+            let audit3 = AuditRecord::new("aud-blind-v3", "card.update", "card", "ok");
+            let v3 = txn.update_card(
+                &audit3,
+                CardUpdate {
+                    id: "blind-card".to_string(),
+                    expected_version: current.version,
+                    title: "V3".to_string(),
+                    state: CardState::Blocked,
+                    stage: Some(crate::model::Stage::SpecReview),
+                    attempt: Some(1),
+                    workflow: current.workflow.clone(),
+                    payload: "{}".to_string(),
+                },
+            )?;
+            txn.append_public_card_event(
+                &v3.id,
+                CardEventVisibility::BlindPublic,
+                CardEventKind::StateTransition,
+            )?;
+            txn.append_public_card_event(
+                &v3.id,
+                CardEventVisibility::BlindPublic,
+                CardEventKind::Reveal,
+            )?;
+            txn.append_public_card_event(
+                &v3.id,
+                CardEventVisibility::Public,
+                CardEventKind::Collective,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let rows = collect_card_events(&store);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2].version, 3);
+    assert_eq!(rows[2].visibility, CardEventVisibility::Public);
+    assert_eq!(rows[2].kind, CardEventKind::Reveal);
+}
+
+#[test]
+fn backup_to_refuses_invalid_stream_epoch() {
+    let temp = TestDir::new();
+    let state = temp.state_path();
+    let store = open_store(&state);
+    let external = Connection::open(state.join(DB_FILENAME)).unwrap();
+    external
+        .busy_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    external
+        .execute(
+            "UPDATE stream_epoch SET epoch=?1 WHERE id=1",
+            params![[0u8; 16].as_slice()],
+        )
+        .unwrap();
+    let destination = temp.path().join("backup-bad-epoch.db");
+    let result = store.backup_to(&destination);
+    assert!(
+        matches!(result, Err(StoreError::BackupFailed(_))),
+        "unexpected backup result: {result:?}"
+    );
+    assert!(
+        !destination.exists(),
+        "failed backup must not publish destination"
+    );
 }

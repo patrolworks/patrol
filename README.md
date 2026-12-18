@@ -249,39 +249,45 @@ only by `patrol-cli`.
     Optional `user_id` query must be non-empty (unknown/duplicate query params 400); known admin paths
     with wrong methods return 405, unknown admin paths 404. Role changes/disable revoke target
     sessions/tokens (store behavior); last-active-admin demote/disable is 403.
-- SSE minimal (`R1.6.3`, `GET /api/events`): web session cookie `patrol_session_<port>` + canonical
-  Host only; Origin absent accepted, present must match exact `http://<host>` (divergent/`null`/
-  duplicate 403); Authorization/Admin-Key/mixed Cookie+Bearer rejected 403 (missing cookie 401).
-  No cursor/replay/`Last-Event-ID` (ignored; no initial data events, only live events). Response is
-  `text/event-stream` + `no-store`/`nosniff` with a `: connected` comment. Each `data:` JSON event is
-  exactly `{card_id, version}` published by the in-process `EventHub` after committed card changes
-  (add v0, start/retry/stop/approve, worker accepted/failed settlement, periodic-recovery settlement);
-  replays publish nothing. Revalidation runs periodically (`SSE_REVALIDATION_INTERVAL` = 200 ms) and
-  before forwarding an event via read-only `AuthService::revalidate_sse_session` (active non-revoked,
-  unexpired/non-idle, same user/role, active user) WITHOUT `authenticate_session`/`touch_session`
-  (never changes `last_seen_at`/idle timeout); logout, session revocation, role change, disable,
-  expiry and shutdown close the stream promptly. Concurrency is capped by exported
-  `MAX_CONCURRENT_SSE_CONNECTIONS = 8` (excess `GET /api/events` returns 503 `unavailable` +
-  `Retry-After: 1` before auth/store work; closing a stream releases its slot) and per user by
-  `MAX_CONCURRENT_SSE_PER_USER = 4` (one account, even a viewer, cannot occupy all 8 slots; excess
-  authenticated stream gets 503 `unavailable` with the per-user limit message, leaving slots for
-  other users); each stream has a bounded outbound queue (`SSE_CHANNEL_CAPACITY = 16`) and
-  `try_send`, so a slow client is closed without blocking API/store/writer, and body drop signals
-  the stream task. SSE streams are exempt from the ordinary 30 s HTTP connection deadline; shutdown
-  closes them via the top-of-loop shutdown check (within the 200ms revalidation tick) and via
-  `serve_connection` closing the connection/body (the separate `run_stream` `shutdown.changed()`
-  select branch was redundant and was removed). When `run_stream` ends for any cause (bounded
-  queue full,
-  broadcast `Lagged`, logout/revocation/disable/role change/expiry/shutdown, disconnect), it
-  signals the connection task; hyper gets `SSE_FLUSH_TIMEOUT = 2 s` to flush/close and the daemon
-  then drops the blocked connection, while the global SSE slot and per-user guard stay held in the
-  response body until that body is dropped. A stopped/non-reading client therefore cannot pin a
-  connection slot or pile up replacement SSE connections past `max_connections`; a normal slow
-  client below the queue limit still receives every buffered legitimate event, and health/other
-  connections remain responsive with stopped streams. The disabled-user check inside
-  `revalidate_sse_session` is declared defense-in-depth (disable already revokes target sessions);
-  the heartbeat and the body-drop disconnect signal are overlapping liveness probes (either closes
-  a dropped/slow client).
+- SSE por cursor autenticado (`R2.2.1`, `GET /api/events` e `GET /api/events/head`): web session
+  cookie `patrol_session_<port>` + canonical Host only; Origin absent accepted, present must match
+  exact `http://<host>` (divergent/`null`/duplicate 403); Authorization/Admin-Key/mixed
+  Cookie+Bearer rejected 403 (missing cookie 401). Durable source of truth is `card_events`
+  (migration 0002, `seq` AUTOINCREMENT, `cursor_id` 16-byte CSPRNG UNIQUE, `UNIQUE(card_id,version)`,
+  `visibility` blind_public/public, `kind` state_transition/barrier/reveal/collective, immutable
+  `repo`, index `(repo,seq)`) plus `stream_epoch` singleton; no generic trigger, no backfill
+  (head starts at 0), no prune in MVP. `WriteTxn::append_public_card_event` is the single choke
+  point in the same transaction as card/audit (rollback/replay/recovery never duplicate); internal
+  blind mutations (score/quota/hold/checkpoint/review) do not emit events even though
+  `cards.version` may bump (clients never infer from version gaps; always refetch). During blind
+  SSE frames are always `{card_id, changed:true}` without version/seq/candidate; outside blind the
+  R1 shape `{card_id, version}` is kept and stale rows are reprojected at send time. Cursor wire
+  token is opaque `v1.<epoch>.<cursor_id>.<MAC>`: hex lowercase, no seq/version, HMAC-SHA256 with
+  `blind.key` (never `admin.key`), domain `patrol-sse-cursor:v1`, framing domain/epoch/scope(repo
+  or global)/cursor_id. `GET /api/events?cursor=<token>&repo=<repo optional>`: no cursor starts at
+  current scope head (compat R1); `Last-Event-ID` has precedence over the initial query cursor;
+  malformed/nonexistent/ahead/scope-conflict -> 400 `invalid_cursor`; epoch mismatch -> 410
+  `cursor_expired` (never off-by-one); authenticated sentinel head=0 is valid while no prune exists.
+  `GET /api/events/head?cursor=...&repo=...` (cookie Read) validates cursor/epoch/scope and returns
+  only `{requires_resnapshot: bool, cursor: <opaque head>}` (no numbers/counts/identities; fixed
+  body shape independent of event count). Board/card snapshots include an opaque `cursor` signed
+  for the same repo scope in the same read snapshot. Replay reads `seq > last` in bounded pages;
+  `EventHub` is only a wake signal plus 50 ms bounded safety poll (lost wake/lag inclusive), wake
+  subscribed before head read, so replay->live has no gap/duplicate. Revalidation stays read-only
+  (`SSE_REVALIDATION_INTERVAL` = 200 ms) before each page/frame without `touch_session`; logout,
+  revocation, disable, role change, expiry and shutdown drop pending frames and close promptly.
+  Caps are preserved: `MAX_CONCURRENT_SSE_CONNECTIONS = 8` (excess 503 `unavailable` +
+  `Retry-After: 1` pre-auth), `MAX_CONCURRENT_SSE_PER_USER = 4`, `SSE_CHANNEL_CAPACITY = 16`,
+  `SSE_FLUSH_TIMEOUT = 2 s`, heartbeat 1 s; slow clients are closed without blocking API/store/
+  writer and resume from their last processed cursor. Client mechanism is EventSource +
+  validate/head in `web/sse-cursor-client.mjs` (401/403 reauth+clear, 400/410/epoch/resnapshot via
+  board/card snapshot cursor, bounded transient retry with last processed cursor, delayed GET
+  discard, serialized reducer, dedup, blind-state clear on reconnect/logout; no auth in storage/
+  URL). Tests cover 500-event bursts, two sessions, replay->live race, 10 ev/s for 60 s (600 real
+  writes/persisted/delivered), slow full-queue close/resume, 400/410/sentinel/ahead/scope, restart
+  preserving epoch/cursor and restore rotating epoch -> old cursor 410. Migration/epoch details,
+  backup/restore coherence and limitations are in `docs/R2.2.1.md`; SPA/Playwright/Chromium remain
+  R2.2.2.x.
 - Supervisor shutdown contract: `RunningServer::shutdown` signals shutdown, stops the worker, waits
   for accept-loop/connection drain with an internal 30 s timeout then aborts the loop, and then awaits
   the worker join via `spawn_blocking` with no internal timeout (worker polls stop every <=50 ms and
@@ -532,3 +538,15 @@ and `patrol restore --bundle PATH --state-dir DIR` implement a private atomic bu
 (DB+blind.key+archival evidence+closed manifest), global restore quarantine marker, recovery-only
 guard for v2 installations and fail-closed DB-only refusal for strict/blind snapshots. No schema,
 dependency, frozen file or real/network effect changes; SSE coalescing/R6.3 remain out of scope.
+
+### R2.2.1 Durable SSE cursor stream (migration 0002)
+
+Adds `card_events` + `stream_epoch` migration 0002 (0001 byte-for-byte untouched), the single
+`WriteTxn::append_public_card_event` choke point with blind coalescing and no generic trigger,
+opaque HMAC-scoped cursor tokens (sentinel head=0, no prune, no backfill), `Last-Event-ID`
+precedence, durable paginated replay + live wake/safety poll with blind-safe payload reprojection,
+`GET /api/events/head` JSON validation without counts, snapshot cursors in board/card, read-only
+revalidation/caps preserved, restore epoch rotation (old cursor 410), doctor schema/epoch, and the
+EventSource+validate/head web client with Node tests. 600/500-event persistence and sustained
+10 ev/s x 60 s tests prove no loss/duplication; SPA and Playwright/Chromium remain R2.2.2.x.
+

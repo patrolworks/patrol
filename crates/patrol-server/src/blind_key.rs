@@ -341,6 +341,13 @@ impl BlindKey {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_bytes(bytes: [u8; BLIND_KEY_BYTES]) -> Self {
+        Self {
+            bytes: Zeroizing::new(bytes),
+        }
+    }
+
     /// Public short fingerprint (`16` lowercase hex); never secret.
     pub fn fingerprint(&self) -> String {
         blind_key_fingerprint(&self.bytes[..]).expect("validated 32-byte key")
@@ -420,6 +427,24 @@ impl BlindKey {
         outbox_id: &str,
     ) -> Result<String, BlindError> {
         patrol_engine::blind::effect_admin_ref(&self.bytes[..], card_id, round, outbox_id)
+    }
+
+    /// Opaque SSE cursor token bound to epoch/scope/cursor_id (never admin.key).
+    pub fn sse_cursor_token(
+        &self,
+        epoch: &[u8; 16],
+        scope: &str,
+        cursor_id: &[u8; 16],
+    ) -> Result<String, BlindError> {
+        patrol_engine::blind::sse_cursor_token(&self.bytes[..], epoch, scope, cursor_id)
+    }
+
+    pub fn verify_sse_cursor_token(
+        &self,
+        scope: &str,
+        token: &str,
+    ) -> Result<patrol_engine::blind::SseCursorToken, BlindError> {
+        patrol_engine::blind::verify_sse_cursor_token(&self.bytes[..], scope, token)
     }
 }
 

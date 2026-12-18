@@ -55,6 +55,8 @@ pub struct StateInspection {
     pub blind_key_marker: bool,
     pub execution_state: bool,
     pub persisted_state: bool,
+    pub schema_version: i64,
+    pub stream_epoch: Option<[u8; 16]>,
 }
 
 impl StateInspection {
@@ -135,6 +137,31 @@ pub fn inspect_state(state_dir: &Path) -> Result<StateInspection, StoreError> {
         {
             inspection.execution_state = true;
             break;
+        }
+    }
+    if table_exists(&conn, "schema_migrations")
+        .map_err(|_| StoreError::Database("state inspection failed".to_string()))?
+    {
+        inspection.schema_version = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| StoreError::Database("state inspection failed".to_string()))?;
+    }
+    if table_exists(&conn, "stream_epoch")
+        .map_err(|_| StoreError::Database("state inspection failed".to_string()))?
+    {
+        let epoch: Vec<u8> = conn
+            .query_row("SELECT epoch FROM stream_epoch WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| StoreError::Database("state inspection failed".to_string()))?;
+        if epoch.len() == 16 {
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&epoch);
+            inspection.stream_epoch = Some(bytes);
         }
     }
     if table_exists(&conn, "audit_log")

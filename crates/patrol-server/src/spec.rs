@@ -1317,6 +1317,11 @@ pub fn start_or_retry(
             payload: card.payload.clone(),
         },
     )?;
+    txn.append_public_card_event(
+        &updated_card.id,
+        patrol_store::CardEventVisibility::BlindPublic,
+        patrol_store::CardEventKind::StateTransition,
+    )?;
     let _ = round_for(
         txn,
         &updated_card,
@@ -2526,8 +2531,9 @@ fn card_update_spec(
     attempt: Option<i64>,
     action: &str,
 ) -> Result<Card, SpecError> {
+    use patrol_store::{CardEventKind, CardEventVisibility};
     let audit = new_audit_record(action, "card", Some(&card.id))?;
-    Ok(txn.update_card(
+    let updated = txn.update_card(
         &audit,
         CardUpdate {
             id: card.id.clone(),
@@ -2539,7 +2545,27 @@ fn card_update_spec(
             workflow: card.workflow.clone(),
             payload: card.payload.clone(),
         },
-    )?)
+    )?;
+    let classified = match action {
+        // Internal blind mutations that only bump cards.version without changing the public
+        // projection never create an event/seq (clients never infer from version gaps).
+        "spec.score" | "admin.quota" => None,
+        "spec.barrier" => Some((CardEventVisibility::BlindPublic, CardEventKind::Barrier)),
+        "spec.decision" => Some((CardEventVisibility::Public, CardEventKind::Reveal)),
+        "spec.decision.rework" => Some((CardEventVisibility::BlindPublic, CardEventKind::Reveal)),
+        "card.unblock" => Some((
+            CardEventVisibility::BlindPublic,
+            CardEventKind::StateTransition,
+        )),
+        "card.stop" => Some((CardEventVisibility::Public, CardEventKind::StateTransition)),
+        // Approval finalizes the collective selection action (public action event).
+        "card.approve" => Some((CardEventVisibility::Public, CardEventKind::Collective)),
+        _ => Some((CardEventVisibility::Public, CardEventKind::StateTransition)),
+    };
+    if let Some((visibility, kind)) = classified {
+        txn.append_public_card_event(&updated.id, visibility, kind)?;
+    }
+    Ok(updated)
 }
 
 fn record_reveal(txn: &mut WriteTxn<'_>, card_id: &str) -> Result<(), SpecError> {
