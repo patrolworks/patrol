@@ -1,0 +1,37 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-art-get-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "artifact.get",
+  "case": "positive",
+  "description": "Read an artifact of this workspace inline with digest verification.",
+  "request": {
+    "v": 1,
+    "id": "req-art-get-0001",
+    "op": "artifact.get",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "artifact_id": "art-5e6f7a8b9c0d1e2f",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+      "content_mode": "inline",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-art-get-0001",
+    "result": {
+      "artifact_id": "art-5e6f7a8b9c0d1e2f",
+      "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+      "bytes": 43,
+      "encoding": "base64",
+      "data": "c3ludGhldGljIHR1cm4gaW5wdXQ7IG5vIHNlY3JldCwgbm8gcHJvbXB0Cg=="
+    }
+  },
+  "notes": "artifact.get is the only channel allowed to carry artifact bytes (contract 12)."
+}

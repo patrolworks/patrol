@@ -5,14 +5,18 @@
   "contract_version": 1,
   "operation": "workspace.delete",
   "case": "positive",
-  "description": "Delete writes a tombstone, tears down only its own workspace and retires the id permanently.",
+  "description": "Delete writes the tombstone before teardown and reports completed teardown.",
   "request": {
     "v": 1,
     "id": "req-ws-delete-0001",
     "op": "workspace.delete",
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
-      "request_id": "req-6d7e8f90123456a8"
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
     }
   },
   "response": {
@@ -21,7 +25,8 @@
     "result": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "deleted": true,
-      "tombstone_id": "ts-7e8f90123456a8b9"
+      "tombstone_id": "ts-9c0d1e2f3a4b5c6d",
+      "teardown": "complete"
     }
   }
 }

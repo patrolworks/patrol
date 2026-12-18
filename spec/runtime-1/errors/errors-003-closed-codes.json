@@ -4,7 +4,7 @@
   "contract": "runtime/1",
   "contract_version": 1,
   "kind": "closed_error_codes",
-  "description": "The closed error-code set with its mandatory retryable flag.",
+  "description": "The closed error-code set with its mandatory retryable flag and its retry condition.",
   "codes": [
     {
       "code": "invalid_request",
@@ -24,7 +24,8 @@
     },
     {
       "code": "backend_unavailable",
-      "retryable": true
+      "retryable": true,
+      "condition": "reconnect/backoff"
     },
     {
       "code": "not_found",
@@ -44,7 +45,8 @@
     },
     {
       "code": "rate_limited",
-      "retryable": true
+      "retryable": true,
+      "condition": "backoff"
     },
     {
       "code": "oversize",
@@ -52,7 +54,8 @@
     },
     {
       "code": "timeout",
-      "retryable": true
+      "retryable": true,
+      "condition": "reconcile first, then identical replay only"
     },
     {
       "code": "cancelled",
@@ -60,12 +63,13 @@
     },
     {
       "code": "uncertain",
-      "retryable": true
+      "retryable": true,
+      "condition": "reconcile first, then identical replay only"
     },
     {
       "code": "internal",
       "retryable": false
     }
   ],
-  "notes": "retryable=true means an identical replay (same request_id, ids and fingerprint) is safe; it never authorizes a new identity."
+  "notes": "retryable=true never authorizes a fresh publish or a new identity (contract 3.4)."
 }

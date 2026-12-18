@@ -1,0 +1,77 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "Absent never launched: unknown without fence, never_launched with a closed window",
+  "description": "The shell closes the publication window; the backend has no anchor and observed no create/start after the fence instant, so it may answer never_launched — the only state that permits a Retry.",
+  "steps": [
+    {
+      "step": 1,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc002-1",
+        "op": "turn.get",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-4d5e6f7a8b9c0d1e",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "unknown"
+        }
+      }
+    },
+    {
+      "step": 2,
+      "action": "shell_action",
+      "action_detail": "close_publication_window",
+      "note": "the shell commits the fence inside its own write transaction"
+    },
+    {
+      "step": 3,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc002-2",
+        "op": "turn.get",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-4d5e6f7a8b9c0d1e",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "absence_fence": {
+            "ledger_epoch": "le-0001",
+            "window": "closed",
+            "fenced_at_ms": 1765900300000
+          },
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "absent_authoritative",
+          "absence_kind": "never_launched"
+        }
+      }
+    },
+    {
+      "step": 4,
+      "action": "oracle",
+      "oracle": {
+        "retry_permitted": true,
+        "anchors_for_id": 0,
+        "late_requests_after_fence": 0
+      }
+    }
+  ]
+}

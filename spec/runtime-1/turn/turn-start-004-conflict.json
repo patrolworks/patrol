@@ -5,7 +5,7 @@
   "contract_version": 1,
   "operation": "turn.start",
   "case": "negative",
-  "description": "Same turn_id with a different input fingerprint is a conflict; no effect is published.",
+  "description": "Same turn_id with a different projected input is a conflict; no effect is published.",
   "request": {
     "v": 1,
     "id": "req-turn-start-0004",
@@ -13,14 +13,18 @@
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "turn_id": "turn-3c4d5e6f7a8b9c0d",
-      "request_id": "req-123456a8ba9c0d21",
-      "dispatch_key": "dk-0001",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "dispatch_ref": "dk-0001",
       "input": {
-        "artifact_id": "art-5e6f7a8b9c0d1e2f",
+        "artifact_id": "art-6f7a8b9c0d1e2f3a",
         "digest": "8b571df8e3c7122db523036a57f50ae85e7e75b4b0d2d742fac3fd87499a5325"
       },
       "deadline_ms": 30000,
-      "input_fingerprint": "8149d2ea17b0463bc6ddc46be961c6bcc0c998c728329c679a2ceaf59cffa021"
+      "input_fingerprint": "f503d43a7cd8d7b8e154491129005e560cc561d2f06fa19be3de966a9bccdea1",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
     }
   },
   "response": {

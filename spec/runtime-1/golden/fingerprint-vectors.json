@@ -4,94 +4,141 @@
   "contract": "runtime/1",
   "contract_version": 1,
   "algorithm": {
-    "name": "sha256-canonical-json",
+    "name": "sha256-canonical-json-projection",
     "digest": "lowercase hex SHA-256",
-    "canonicalization": "UTF-8, no BOM, no trailing newline, object keys sorted by UTF-8 byte order, separators ',' and ':', integers/strings/booleans/null only, minimal string escaping (\", \\\\, short forms \\n \\r \\t \\b \\f, other control characters as \\u00XX), non-ASCII emitted literally, no duplicate keys, no floats",
-    "fingerprint_input": "the operation params with request_id and input_fingerprint removed"
+    "canonicalization": "UTF-8, no BOM, no trailing newline, keys sorted by UTF-8 byte order, separators ',' and ':', integers/strings/booleans/arrays/objects only (no floats, no null values), minimal string escaping, non-ASCII emitted literally, no duplicate keys",
+    "projection": "closed per-operation field list from contract 4.2; never includes input_fingerprint, request_id, envelope id, deadline_ms or inline artifact bytes",
+    "verification": "each vector with source 'fixture:<path>' is recomputable from that fixture's request params through the projection"
   },
   "vectors": [
     {
-      "id": "fp-0001",
-      "description": "workspace.create input without request_id/fingerprint",
-      "input": {
+      "id": "fp-create-001",
+      "source": "fixture:workspace/ws-create-001-positive.json",
+      "operation": "workspace.create",
+      "projection": {
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+        "ownership": {
+          "owner": "patrol",
+          "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+          "labels": {
+            "card": "r3.1.1"
+          }
+        },
         "base": {
           "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
           "branch": "feat/r3.1.1-runtime1-local"
         },
-        "ownership": {
-          "labels": {
-            "card": "r3.1.1",
-            "turn": "none"
-          },
-          "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
-          "owner": "patrol"
-        },
-        "root_ref": "allowlist-ref-8b9c0d1e",
-        "workspace_id": "ws-1a2b3c4d5e6f7a8b"
+        "root_ref": "allowlist-ref-8b9c0d1e"
       },
-      "canonical_json": "{\"base\":{\"base_sha\":\"1f0a9c8b7d6e5f40312233445566778899aabbcc\",\"branch\":\"feat/r3.1.1-runtime1-local\"},\"ownership\":{\"labels\":{\"card\":\"r3.1.1\",\"turn\":\"none\"},\"namespace\":\"rt1-ns-7a8b9c0d1e2f3a4b\",\"owner\":\"patrol\"},\"root_ref\":\"allowlist-ref-8b9c0d1e\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
-      "sha256": "08043d940c4826747c5431306c83b346239ab97e0208e995d92e6ceecfc41978"
+      "canonical_json": "{\"base\":{\"base_sha\":\"1f0a9c8b7d6e5f40312233445566778899aabbcc\",\"branch\":\"feat/r3.1.1-runtime1-local\"},\"ownership\":{\"labels\":{\"card\":\"r3.1.1\"},\"namespace\":\"rt1-ns-7a8b9c0d1e2f3a4b\",\"owner\":\"patrol\"},\"root_ref\":\"allowlist-ref-8b9c0d1e\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
+      "sha256": "96b6ab609b3e4b701158d49dbae43b4e39566ec1d4cd6957606e818571d1d1fb",
+      "note": "workspace.create projection: workspace_id, ownership, base, root_ref"
     },
     {
-      "id": "fp-0002",
-      "description": "turn.start input without request_id/fingerprint",
-      "input": {
-        "deadline_ms": 30000,
-        "dispatch_key": "dk-0001",
+      "id": "fp-turn-start-001",
+      "source": "fixture:turn/turn-start-001-positive.json",
+      "operation": "turn.start",
+      "projection": {
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+        "turn_id": "turn-3c4d5e6f7a8b9c0d",
+        "ownership": {
+          "owner": "patrol",
+          "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+        },
+        "dispatch_ref": "dk-0001",
         "input": {
-          "artifact_id": "art-4d5e6f7a8b9c0d1e",
+          "artifact_id": "art-5e6f7a8b9c0d1e2f",
+          "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+        }
+      },
+      "canonical_json": "{\"dispatch_ref\":\"dk-0001\",\"input\":{\"artifact_id\":\"art-5e6f7a8b9c0d1e2f\",\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\"},\"ownership\":{\"namespace\":\"rt1-ns-7a8b9c0d1e2f3a4b\",\"owner\":\"patrol\"},\"turn_id\":\"turn-3c4d5e6f7a8b9c0d\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
+      "sha256": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+      "note": "turn.start projection includes dispatch_ref and input, excludes deadline_ms"
+    },
+    {
+      "id": "fp-artifact-put-001",
+      "source": "fixture:artifact/art-put-001-positive.json",
+      "operation": "artifact.put",
+      "projection": {
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+        "artifact_id": "art-5e6f7a8b9c0d1e2f",
+        "ownership": {
+          "owner": "patrol",
+          "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+        },
+        "kind": "input",
+        "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+      },
+      "canonical_json": "{\"artifact_id\":\"art-5e6f7a8b9c0d1e2f\",\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\",\"kind\":\"input\",\"ownership\":{\"namespace\":\"rt1-ns-7a8b9c0d1e2f3a4b\",\"owner\":\"patrol\"},\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
+      "sha256": "a5d23f0efaef5844284fe897ff15e6bb70f253571dd48253b909b87165d360c5",
+      "note": "artifact.put projection excludes inline bytes; digest is the content identity"
+    },
+    {
+      "id": "fp-turn-start-002",
+      "source": "edge:required-boundary",
+      "operation": "turn.start",
+      "projection": {
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+        "turn_id": "turn-3c4d5e6f7a8b9c0d",
+        "ownership": {
+          "owner": "patrol",
+          "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+        },
+        "dispatch_ref": "dk-0001",
+        "input": {
+          "artifact_id": "art-5e6f7a8b9c0d1e2f",
           "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
         },
-        "turn_id": "turn-3c4d5e6f7a8b9c0d",
-        "workspace_id": "ws-1a2b3c4d5e6f7a8b"
+        "required_boundary": "local-trusted"
       },
-      "canonical_json": "{\"deadline_ms\":30000,\"dispatch_key\":\"dk-0001\",\"input\":{\"artifact_id\":\"art-4d5e6f7a8b9c0d1e\",\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\"},\"turn_id\":\"turn-3c4d5e6f7a8b9c0d\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
-      "sha256": "a19bb4a2adeefba2de22e3279410e7d55eef2d2f0a4360e6ae6e3009ccbe729a"
+      "canonical_json": "{\"dispatch_ref\":\"dk-0001\",\"input\":{\"artifact_id\":\"art-5e6f7a8b9c0d1e2f\",\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\"},\"ownership\":{\"namespace\":\"rt1-ns-7a8b9c0d1e2f3a4b\",\"owner\":\"patrol\"},\"required_boundary\":\"local-trusted\",\"turn_id\":\"turn-3c4d5e6f7a8b9c0d\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
+      "sha256": "5c7516868a5396df7f544c5b8481918d860a1e4071a36d46b6f8d153901b6ce1",
+      "note": "an optional projected field changes the digest when present and is omitted when absent"
     },
     {
-      "id": "fp-0003",
-      "description": "artifact.put input without request_id/fingerprint (base64 payload)",
-      "input": {
-        "artifact_id": "art-4d5e6f7a8b9c0d1e",
-        "content": {
-          "data": "c3ludGhldGlj",
-          "encoding": "base64"
-        },
-        "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
-        "kind": "input",
-        "workspace_id": "ws-1a2b3c4d5e6f7a8b"
-      },
-      "canonical_json": "{\"artifact_id\":\"art-4d5e6f7a8b9c0d1e\",\"content\":{\"data\":\"c3ludGhldGlj\",\"encoding\":\"base64\"},\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\",\"kind\":\"input\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
-      "sha256": "73fadfe97db45addad156cb38ed6e25edf512ac79087048a4afed0392a656465"
-    },
-    {
-      "id": "fp-0004",
-      "description": "non-ASCII and control characters are emitted literally / minimally escaped",
-      "input": {
-        "note": "linea 1\nlinea 2\ttab",
-        "label": "sao-paulo-café",
-        "count": 2,
-        "flags": [
-          true,
-          false,
-          null
-        ]
-      },
-      "canonical_json": "{\"count\":2,\"flags\":[true,false,null],\"label\":\"sao-paulo-café\",\"note\":\"linea 1\\nlinea 2\\ttab\"}",
-      "sha256": "c7485e1c12fef6aa68ab0f838a539e86b35416363d1282041f47c563c65b7bab"
-    },
-    {
-      "id": "fp-0005",
-      "description": "key ordering is by UTF-8 bytes, not by insertion",
-      "input": {
+      "id": "fp-edge-0001",
+      "source": "edge:ordering",
+      "operation": null,
+      "projection": {
         "z": 26,
         "A": 1,
         "a": 97,
         "_": 0,
         "0": 10
       },
+      "note": "keys sort by UTF-8 bytes, not insertion order",
       "canonical_json": "{\"0\":10,\"A\":1,\"_\":0,\"a\":97,\"z\":26}",
       "sha256": "efb230d15e2756336d3adcde373bc26fa65d487ddb20d4cf6d84758e255a9d85"
+    },
+    {
+      "id": "fp-edge-0002",
+      "source": "edge:escapes",
+      "operation": null,
+      "projection": {
+        "note": "linea 1\nlinea 2\ttab",
+        "label": "sao-paulo-café",
+        "count": 2,
+        "flags": [
+          true,
+          false
+        ]
+      },
+      "note": "non-ASCII emitted literally; only quote, backslash and control characters escaped",
+      "canonical_json": "{\"count\":2,\"flags\":[true,false],\"label\":\"sao-paulo-café\",\"note\":\"linea 1\\nlinea 2\\ttab\"}",
+      "sha256": "50fb478967b0adcaf768759f0dd328de05e00aba6eea1cb4b6079babd6207651"
+    },
+    {
+      "id": "fp-edge-0003",
+      "source": "edge:integer-range",
+      "operation": null,
+      "projection": {
+        "min": -9223372036854775808,
+        "max": 9223372036854775807,
+        "zero": 0
+      },
+      "note": "signed 64-bit integers serialize as plain decimal digits; floats are invalid_request",
+      "canonical_json": "{\"max\":9223372036854775807,\"min\":-9223372036854775808,\"zero\":0}",
+      "sha256": "f0312149245bc3a9766e8fe6e878016c359b5b8ea0bb65cf054f49ed68900f99"
     }
   ]
 }

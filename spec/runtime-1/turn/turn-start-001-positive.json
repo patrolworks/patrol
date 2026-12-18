@@ -5,7 +5,7 @@
   "contract_version": 1,
   "operation": "turn.start",
   "case": "positive",
-  "description": "Start a detached turn: input arrives as a bounded artifact, marker is created before launch.",
+  "description": "Start a detached turn: bounded input artifact, create-only anchor written before launch.",
   "request": {
     "v": 1,
     "id": "req-turn-start-0001",
@@ -13,14 +13,28 @@
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "turn_id": "turn-3c4d5e6f7a8b9c0d",
-      "request_id": "req-123456a8ba9c0d1e",
-      "dispatch_key": "dk-0001",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "dispatch_ref": "dk-0001",
       "input": {
-        "artifact_id": "art-4d5e6f7a8b9c0d1e",
+        "artifact_id": "art-5e6f7a8b9c0d1e2f",
         "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
       },
       "deadline_ms": 30000,
-      "input_fingerprint": "a19bb4a2adeefba2de22e3279410e7d55eef2d2f0a4360e6ae6e3009ccbe729a"
+      "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    },
+    "response": {
+      "v": 1,
+      "id": "req-turn-start-0001",
+      "result": {
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+        "turn_id": "turn-3c4d5e6f7a8b9c0d",
+        "state": "running",
+        "marker_id": "mk-a8ba9c0d1e2f3a4b"
+      }
     }
   },
   "response": {
@@ -32,6 +46,5 @@
       "state": "running",
       "marker_id": "mk-a8ba9c0d1e2f3a4b"
     }
-  },
-  "notes": "The create-only marker is written before any process starts; it is the durability anchor for absence proofs."
+  }
 }

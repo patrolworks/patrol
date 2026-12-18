@@ -1,0 +1,49 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-009",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "Unproven identity blocks signalling",
+  "description": "After a restart the start instant of the leader is unknown; stop must answer uncertain and must not signal any process.",
+  "steps": [
+    {
+      "step": 1,
+      "action": "restart_backend",
+      "note": "identity of the previous leader is no longer verifiable"
+    },
+    {
+      "step": 2,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc009-1",
+        "op": "turn.stop",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "mode": "cancel",
+          "deadline_ms": 30000,
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "error": {
+          "code": "uncertain",
+          "retryable": true
+        }
+      }
+    },
+    {
+      "step": 3,
+      "action": "oracle",
+      "oracle": {
+        "signals_sent": 0,
+        "reused_pid_signals": 0
+      }
+    }
+  ]
+}

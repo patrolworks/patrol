@@ -13,7 +13,11 @@
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "turn_id": "turn-3c4d5e6f7a8b9c0d",
-      "request_id": "req-2f3a4b5c6d7e8f90"
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
     }
   },
   "response": {

@@ -5,14 +5,18 @@
   "contract_version": 1,
   "operation": "workspace.get",
   "case": "positive",
-  "description": "A live workspace reports running with unchanged identifiers.",
+  "description": "A live workspace reports running with registration evidence.",
   "request": {
     "v": 1,
     "id": "req-ws-get-0001",
     "op": "workspace.get",
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
-      "request_id": "req-4b5c6d7e8f901234"
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
     }
   },
   "response": {
@@ -21,7 +25,10 @@
     "result": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "state": "running",
-      "workspace_ref": "wsref-c4d5e6f7a8b9"
+      "evidence": {
+        "kind": "registered",
+        "checked_at_ms": 1765900300500
+      }
     }
   }
 }

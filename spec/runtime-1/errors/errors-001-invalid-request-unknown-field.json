@@ -12,8 +12,12 @@
     "op": "workspace.get",
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
-      "request_id": "req-456a8ba9c0d1e2f3",
-      "verbose": true
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "verbose": true,
+      "request_id": "req-8b9c0d1e2f3a4b5c"
     }
   },
   "response": {

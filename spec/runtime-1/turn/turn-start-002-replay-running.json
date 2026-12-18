@@ -1,0 +1,41 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-start-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.start",
+  "case": "positive",
+  "description": "Replay with the same request_id and fingerprint while running returns running with the same anchor.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-start-0002b",
+    "op": "turn.start",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "dispatch_ref": "dk-0001",
+      "input": {
+        "artifact_id": "art-5e6f7a8b9c0d1e2f",
+        "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+      },
+      "deadline_ms": 30000,
+      "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-start-0002b",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "state": "running",
+      "marker_id": "mk-a8ba9c0d1e2f3a4b"
+    }
+  },
+  "notes": "Replay never returns absent_authoritative: absence is not a turn.start outcome (contract 6.10)."
+}

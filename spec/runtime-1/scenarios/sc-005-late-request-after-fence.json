@@ -1,0 +1,79 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-005",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "A late publication request invalidates the closed-window assertion",
+  "description": "A create/start request that was in flight arrives after the fence instant; the backend must refuse absence and report a stale fence instead.",
+  "steps": [
+    {
+      "step": 1,
+      "action": "shell_action",
+      "action_detail": "close_publication_window"
+    },
+    {
+      "step": 2,
+      "action": "late_request",
+      "request": {
+        "v": 1,
+        "id": "req-sc005-late",
+        "op": "workspace.create",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+            "labels": {
+              "card": "r3.1.1"
+            }
+          },
+          "base": {
+            "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+            "branch": "feat/r3.1.1-runtime1-local"
+          },
+          "root_ref": "allowlist-ref-8b9c0d1e",
+          "input_fingerprint": "96b6ab609b3e4b701158d49dbae43b4e39566ec1d4cd6957606e818571d1d1fb",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "note": "queued before the fence, delivered after it"
+    },
+    {
+      "step": 3,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc005-1",
+        "op": "workspace.get",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "absence_fence": {
+            "ledger_epoch": "le-0001",
+            "window": "closed",
+            "fenced_at_ms": 1765900300000
+          },
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "error": {
+          "code": "conflict",
+          "retryable": false,
+          "param": "absence_fence"
+        }
+      }
+    },
+    {
+      "step": 4,
+      "action": "oracle",
+      "oracle": {
+        "absence_claimed": false,
+        "late_requests_after_fence": 1
+      }
+    }
+  ]
+}

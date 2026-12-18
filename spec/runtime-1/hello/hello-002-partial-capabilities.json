@@ -5,7 +5,7 @@
   "contract_version": 1,
   "operation": "hello",
   "case": "positive",
-  "description": "Sandbox backend that honestly declares a subset: no workspace.stop, no artifact.list, tighter caps.",
+  "description": "Sandbox backend that honestly declares a subset (no workspace.stop, no artifact.list, tighter caps).",
   "request": {
     "v": 1,
     "id": "req-hello-0002",
@@ -37,13 +37,15 @@
           "version": 1,
           "features": [
             "labels",
-            "provider-name"
+            "ownership",
+            "tombstone"
           ]
         },
         "workspace.get": {
           "version": 1,
           "features": [
-            "authoritative-absence"
+            "authoritative-absence",
+            "running-evidence"
           ]
         },
         "workspace.delete": {
@@ -52,10 +54,23 @@
             "tombstone"
           ]
         },
+        "artifact.put": {
+          "version": 1,
+          "features": [
+            "digest",
+            "staging-allowlist"
+          ]
+        },
+        "artifact.get": {
+          "version": 1,
+          "features": [
+            "digest"
+          ]
+        },
         "turn.start": {
           "version": 1,
           "features": [
-            "detached-supervisor",
+            "detached",
             "create-only-marker"
           ]
         },
@@ -81,8 +96,12 @@
         "max_events_bytes_per_poll": 262144,
         "max_artifact_bytes": 131072,
         "max_input_bytes": 131072,
+        "max_list_limit": 256,
         "default_deadline_ms": 30000,
         "max_deadline_ms": 300000,
+        "stale_after_ms": 60000,
+        "event_retention_events": 4096,
+        "event_retention_ms": 86400000,
         "close_grace_ms": 5000,
         "idle_close_ms": 600000
       }

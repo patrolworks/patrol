@@ -19,6 +19,5 @@
       "code": "rate_limited",
       "retryable": true
     }
-  },
-  "notes": "The cap is per connection; a caller must pipeline at most 8 requests and correlate by id."
+  }
 }

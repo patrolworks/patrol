@@ -1,0 +1,39 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-create-007",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.create",
+  "case": "negative",
+  "description": "Workspace known to the provider with teardown in progress: workspace_unavailable, not absence.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-create-0007",
+    "op": "workspace.create",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+        "labels": {
+          "card": "r3.1.1"
+        }
+      },
+      "base": {
+        "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+        "branch": "feat/r3.1.1-runtime1-local"
+      },
+      "root_ref": "allowlist-ref-8b9c0d1e",
+      "input_fingerprint": "96b6ab609b3e4b701158d49dbae43b4e39566ec1d4cd6957606e818571d1d1fb",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-create-0007",
+    "error": {
+      "code": "workspace_unavailable",
+      "retryable": false
+    }
+  }
+}

@@ -5,7 +5,7 @@
   "contract_version": 1,
   "operation": "hello",
   "case": "positive",
-  "description": "First message on a connection: local-trusted backend, full capability map and numeric limits.",
+  "description": "First message on a connection: local-trusted backend, closed capability features and numeric limits.",
   "request": {
     "v": 1,
     "id": "req-hello-0001",
@@ -38,27 +38,31 @@
           "features": [
             "labels",
             "base-sha",
-            "ownership"
+            "ownership",
+            "tombstone"
           ]
         },
         "workspace.get": {
           "version": 1,
           "features": [
+            "authoritative-absence",
             "tombstone",
-            "authoritative-absence"
+            "running-evidence"
           ]
         },
         "workspace.stop": {
           "version": 1,
           "features": [
             "cancel",
-            "interrupt"
+            "interrupt",
+            "group-proof"
           ]
         },
         "workspace.delete": {
           "version": 1,
           "features": [
-            "tombstone"
+            "tombstone",
+            "teardown-status"
           ]
         },
         "artifact.put": {
@@ -71,7 +75,8 @@
         "artifact.get": {
           "version": 1,
           "features": [
-            "digest"
+            "digest",
+            "staging-ref"
           ]
         },
         "artifact.list": {
@@ -82,13 +87,16 @@
           "version": 1,
           "features": [
             "detached",
-            "create-only-marker"
+            "create-only-marker",
+            "heartbeat"
           ]
         },
         "turn.get": {
           "version": 1,
           "features": [
-            "authoritative-absence"
+            "authoritative-absence",
+            "heartbeat",
+            "tombstone"
           ]
         },
         "turn.events": {
@@ -96,14 +104,16 @@
           "features": [
             "cursor",
             "gap-detection",
-            "expiry"
+            "expiry",
+            "post-exit"
           ]
         },
         "turn.stop": {
           "version": 1,
           "features": [
             "cancel",
-            "interrupt"
+            "interrupt",
+            "group-proof"
           ]
         }
       },
@@ -115,8 +125,12 @@
         "max_events_bytes_per_poll": 262144,
         "max_artifact_bytes": 262144,
         "max_input_bytes": 262144,
+        "max_list_limit": 256,
         "default_deadline_ms": 30000,
         "max_deadline_ms": 300000,
+        "stale_after_ms": 120000,
+        "event_retention_events": 4096,
+        "event_retention_ms": 86400000,
         "close_grace_ms": 5000,
         "idle_close_ms": 600000
       }

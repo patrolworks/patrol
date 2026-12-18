@@ -12,7 +12,11 @@
     "op": "workspace.stop",
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
-      "request_id": "req-1e2f3a4b5c6d7e8f",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c",
       "mode": "cancel"
     }
   },
@@ -21,8 +25,9 @@
     "id": "req-hello-0004",
     "error": {
       "code": "capability_missing",
-      "retryable": false
+      "retryable": false,
+      "param": "op"
     }
   },
-  "notes": "See hello-002: this sandbox backend does not declare workspace.stop. Optional capabilities degrade observably only."
+  "notes": "hello-002 shows the same backend without workspace.stop in its capability map."
 }

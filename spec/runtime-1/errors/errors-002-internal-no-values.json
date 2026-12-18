@@ -13,7 +13,11 @@
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "turn_id": "turn-3c4d5e6f7a8b9c0d",
-      "request_id": "req-456a8ba9c0d1e2f4"
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
     }
   },
   "response": {
@@ -23,6 +27,5 @@
       "code": "internal",
       "retryable": false
     }
-  },
-  "notes": "Sanitized diagnostics may go to stderr only; error objects stay closed and value-free."
+  }
 }

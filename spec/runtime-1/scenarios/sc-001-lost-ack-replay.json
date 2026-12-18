@@ -1,0 +1,111 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "Lost acknowledgement: adapter dies after publishing, replay must not create twice",
+  "description": "workspace.create succeeds in the backend, the response is lost, the adapter is restarted; the replay keeps the logical request_id and must return the existing workspace, with a single workspace in the backend.",
+  "steps": [
+    {
+      "step": 1,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc001-1",
+        "op": "workspace.create",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+            "labels": {
+              "card": "r3.1.1"
+            }
+          },
+          "base": {
+            "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+            "branch": "feat/r3.1.1-runtime1-local"
+          },
+          "root_ref": "allowlist-ref-8b9c0d1e",
+          "input_fingerprint": "96b6ab609b3e4b701158d49dbae43b4e39566ec1d4cd6957606e818571d1d1fb",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "state": "running"
+        }
+      }
+    },
+    {
+      "step": 2,
+      "action": "crash_adapter",
+      "note": "response lost before the caller saw it"
+    },
+    {
+      "step": 3,
+      "action": "restart_adapter"
+    },
+    {
+      "step": 4,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc001-2",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1"
+        }
+      }
+    },
+    {
+      "step": 5,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc001-3",
+        "op": "workspace.create",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+            "labels": {
+              "card": "r3.1.1"
+            }
+          },
+          "base": {
+            "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+            "branch": "feat/r3.1.1-runtime1-local"
+          },
+          "root_ref": "allowlist-ref-8b9c0d1e",
+          "input_fingerprint": "96b6ab609b3e4b701158d49dbae43b4e39566ec1d4cd6957606e818571d1d1fb",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "state": "running"
+        },
+        "dynamic": [
+          "result.workspace_ref"
+        ]
+      }
+    },
+    {
+      "step": 6,
+      "action": "oracle",
+      "oracle": {
+        "workspaces_created": 1,
+        "anchors_for_id": 1,
+        "distinct_transport_ids": 2,
+        "stable_request_ids": 1
+      }
+    }
+  ]
+}

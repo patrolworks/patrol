@@ -5,7 +5,7 @@
   "contract_version": 1,
   "operation": "hello",
   "case": "negative",
-  "description": "Envelope version 2 is refused before any op/params interpretation; no downgrade is attempted.",
+  "description": "Envelope version 2 is refused before op/params are interpreted; the response carries the backend's version.",
   "request": {
     "v": 2,
     "id": "req-hello-0003",
@@ -17,8 +17,9 @@
     "id": "req-hello-0003",
     "error": {
       "code": "version_unsupported",
-      "retryable": false
+      "retryable": false,
+      "param": "v"
     }
   },
-  "notes": "A backend MUST NOT interpret op/params when v is unsupported, and MUST NOT fall back to runtime/1 semantics."
+  "notes": "version_unsupported is the only response whose v is the backend's version instead of the request's (contract 1.1)."
 }

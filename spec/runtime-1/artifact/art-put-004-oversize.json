@@ -1,37 +1,22 @@
 {
-  "schema": "patrol.runtime1.fixture.v1",
+  "schema": "patrol.runtime1.reference.v1",
   "id": "rt1-art-put-004",
   "contract": "runtime/1",
   "contract_version": 1,
-  "operation": "artifact.put",
-  "case": "negative",
-  "description": "Decoded size above max_artifact_bytes is refused as oversize; nothing is truncated or stored.",
-  "request": {
-    "v": 1,
-    "id": "req-art-put-0004",
-    "op": "artifact.put",
-    "params": {
-      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
-      "artifact_id": "art-4d5e6f7a8b9c0d1e",
-      "request_id": "req-8f90123456a8ba9f",
-      "kind": "input",
-      "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
-      "content": {
-        "encoding": "base64",
-        "data": "c3ludGhldGljIHR1cm4gaW5wdXQ7IG5vIHNlY3JldCwgbm8gcHJvbXB0Cg=="
-      },
-      "input_fingerprint": "c25b1d21d468b5fe3a4298279fb9dda21e68435acc36737ade057ca496141a76",
-      "declared_bytes": 262145
-    }
+  "kind": "size_case",
+  "description": "Decoded payload under max_artifact_bytes but encoded envelope over max_line_bytes: oversize.",
+  "case": {
+    "operation": "artifact.put",
+    "decoded_bytes": 200000,
+    "encoded_envelope_bytes": 271912,
+    "max_artifact_bytes": 262144,
+    "max_line_bytes": 262144,
+    "verdict": "oversize"
   },
-  "response": {
-    "v": 1,
-    "id": "req-art-put-0004",
-    "error": {
-      "code": "oversize",
-      "retryable": false,
-      "param": "content"
-    }
+  "error": {
+    "code": "oversize",
+    "retryable": false,
+    "param": "content"
   },
-  "notes": "Base64/JSON overhead also counts against max_line_bytes: an envelope that cannot fit one line is oversize even when the decoded bytes would fit."
+  "notes": "Base64 expansion plus JSON overhead is counted against the line cap; a backend must never split a message."
 }

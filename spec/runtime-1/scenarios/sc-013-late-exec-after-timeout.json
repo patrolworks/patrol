@@ -1,0 +1,109 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-013",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "Timeout is not an outcome: reconcile, do not redispatch",
+  "description": "turn.start times out, the effect did happen, and turn.get reconciles it as running. No second execution.",
+  "steps": [
+    {
+      "step": 1,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc013-1",
+        "op": "turn.start",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "dispatch_ref": "dk-0001",
+          "input": {
+            "artifact_id": "art-5e6f7a8b9c0d1e2f",
+            "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+          },
+          "deadline_ms": 30000,
+          "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "error": {
+          "code": "timeout",
+          "retryable": true
+        }
+      }
+    },
+    {
+      "step": 2,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc013-2",
+        "op": "turn.get",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "running"
+        },
+        "dynamic": [
+          "result.evidence"
+        ]
+      }
+    },
+    {
+      "step": 3,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc013-3",
+        "op": "turn.start",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "dispatch_ref": "dk-0001",
+          "input": {
+            "artifact_id": "art-5e6f7a8b9c0d1e2f",
+            "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+          },
+          "deadline_ms": 30000,
+          "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "running"
+        },
+        "dynamic": [
+          "result.marker_id"
+        ]
+      }
+    },
+    {
+      "step": 4,
+      "action": "oracle",
+      "oracle": {
+        "executions": 1,
+        "redispatches": 0,
+        "publishes_after_timeout": 0
+      }
+    }
+  ]
+}

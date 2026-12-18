@@ -5,25 +5,30 @@
   "contract_version": 1,
   "operation": "workspace.stop",
   "case": "positive",
-  "description": "Repeated stop on an already-exited workspace returns the identical receipt.",
+  "description": "Repeated stop with the same request_id and mode returns the identical receipt.",
   "request": {
     "v": 1,
-    "id": "req-ws-stop-0002",
+    "id": "req-ws-stop-0002b",
     "op": "workspace.stop",
     "params": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
-      "request_id": "req-5c6d7e8f90123457",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
       "mode": "cancel",
-      "deadline_ms": 30000
+      "deadline_ms": 30000,
+      "request_id": "req-8b9c0d1e2f3a4b5c"
     }
   },
   "response": {
     "v": 1,
-    "id": "req-ws-stop-0002",
+    "id": "req-ws-stop-0002b",
     "result": {
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "state": "exited",
       "receipt": {
+        "kind": "workspace",
         "receipt_version": 1,
         "backend": {
           "name": "local",
@@ -31,7 +36,7 @@
         },
         "boundary": "local-trusted",
         "workspace_id": "ws-1a2b3c4d5e6f7a8b",
-        "request_id": "req-0d1e2f3a4b5c6d7e",
+        "request_id": "req-8b9c0d1e2f3a4b5c",
         "outcome": "cancelled",
         "ended_at_ms": 1765900100000,
         "provider_proof": {
@@ -45,5 +50,6 @@
         }
       }
     }
-  }
+  },
+  "notes": "Idempotency key for stop has no fingerprint: (workspace_id, ownership, request_id)."
 }

@@ -1,0 +1,43 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-get-010",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.get",
+  "case": "positive",
+  "description": "After delete the workspace is absent_authoritative with absence_kind retired and the completed tombstone.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-get-0010",
+    "op": "workspace.get",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "absence_fence": {
+        "ledger_epoch": "le-0001",
+        "window": "closed",
+        "fenced_at_ms": 1765900300000
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-get-0010",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "state": "absent_authoritative",
+      "absence_kind": "retired",
+      "anchor": "absent",
+      "tombstone": {
+        "tombstone_id": "ts-9c0d1e2f3a4b5c6d",
+        "retired_at_ms": 1765900200000,
+        "teardown": "complete"
+      },
+      "checked_at_ms": 1765900303000
+    }
+  }
+}

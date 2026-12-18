@@ -3,19 +3,23 @@
   "id": "rt1-limits-001",
   "contract": "runtime/1",
   "contract_version": 1,
-  "kind": "line_limit_case",
-  "description": "An envelope that cannot fit max_line_bytes is oversize; base64 expansion and JSON overhead count.",
+  "kind": "framing_case",
+  "description": "A request line above max_line_bytes with an unrecoverable id: oversize with a null-id error and a close.",
   "case": {
     "operation": "artifact.put",
-    "decoded_bytes": 200000,
-    "encoded_envelope_bytes": 271912,
+    "raw_line_bytes": 271912,
     "max_line_bytes": 262144,
-    "verdict": "oversize"
+    "recoverable_id": false,
+    "response_envelope": {
+      "v": 1,
+      "id": null,
+      "error": {
+        "code": "oversize",
+        "retryable": false
+      }
+    },
+    "close_connection": true,
+    "caller_action": "re-send as a staging_ref upload or reduce the payload; never assume the put happened"
   },
-  "error": {
-    "code": "oversize",
-    "retryable": false,
-    "param": "content"
-  },
-  "notes": "The decoded payload is under max_artifact_bytes (262144) but the single-line envelope is over the cap. A backend must refuse, never split a message across lines or truncate silently."
+  "notes": "If the id is recoverable the backend MUST echo it instead of null (contract 2.2)."
 }
