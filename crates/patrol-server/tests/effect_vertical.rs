@@ -55,6 +55,36 @@ impl EngineHooks for AlwaysAbortAtGate {
     }
 }
 
+struct AlwaysAbortAtGateSignal {
+    signal: Arc<AtomicBool>,
+}
+
+impl EngineHooks for AlwaysAbortAtGateSignal {
+    fn checkpoint(&self, point: EngineCheckpoint) -> HookAction {
+        if point == EngineCheckpoint::AfterEffectGate {
+            self.signal.store(true, Ordering::SeqCst);
+            HookAction::Abort
+        } else {
+            HookAction::Continue
+        }
+    }
+}
+
+struct AbortAllBeforeLinkSignal {
+    signal: Arc<AtomicBool>,
+}
+
+impl EngineHooks for AbortAllBeforeLinkSignal {
+    fn witness_before_link(
+        &self,
+        _temp: &std::path::Path,
+        _final_path: &std::path::Path,
+    ) -> HookAction {
+        self.signal.store(true, Ordering::SeqCst);
+        HookAction::Abort
+    }
+}
+
 struct AbortOnceBeforeLink {
     aborted: AtomicBool,
     signal: Option<Arc<AtomicBool>>,
@@ -66,17 +96,6 @@ impl AbortOnceBeforeLink {
             aborted: AtomicBool::new(false),
             signal: None,
         }
-    }
-
-    fn new_signal() -> (Self, Arc<AtomicBool>) {
-        let signal = Arc::new(AtomicBool::new(false));
-        (
-            Self {
-                aborted: AtomicBool::new(false),
-                signal: Some(Arc::clone(&signal)),
-            },
-            signal,
-        )
     }
 }
 
@@ -1044,8 +1063,10 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
         let state = dir.state();
         seed_default_users(&state);
         let mut config = scoped_server(&state);
-        let (hook, aborted) = AbortOnceAtGate::new();
-        config.hooks = Arc::new(hook);
+        let gate_aborted = Arc::new(AtomicBool::new(false));
+        config.hooks = Arc::new(AlwaysAbortAtGateSignal {
+            signal: Arc::clone(&gate_aborted),
+        });
         config.engine_lease_ms = 5000;
         let server = start(config).await.unwrap();
         let addr = server.local_addr();
@@ -1058,7 +1079,10 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
             &json!({"request_id": "start-1", "expected_version_token": token}),
         );
         assert_eq!(start_resp.status, 200, "{}", start_resp.body_text());
-        wait_for(|| aborted.load(Ordering::SeqCst), "gate abort before stop");
+        wait_for(
+            || gate_aborted.load(Ordering::SeqCst),
+            "gate abort before stop",
+        );
         let show = get(addr, &admin, &format!("/api/cards/{card_id}")).json();
         let current = show["version_token"].as_str().unwrap().to_string();
         let stop = post(
@@ -1076,21 +1100,19 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
             patrol_store::CardState::Stopped
         );
         let executions = view.executions_by_card(&card_id).unwrap();
-        let claimed_exec = executions
-            .iter()
-            .find(|e| {
-                view.outbox_by_dispatch_key(&e.dispatch_key)
-                    .unwrap()
-                    .is_some_and(|o| o.effect_type == EFFECT_STRICT_V2)
-            })
-            .unwrap();
-        let outbox = view
-            .outbox_by_dispatch_key(&claimed_exec.dispatch_key)
-            .unwrap()
-            .unwrap();
-        assert_eq!(outbox.status, OutboxStatus::Done);
-        assert_eq!(outbox.result.as_deref(), Some("cancelled_before_publish"));
-        assert_eq!(claimed_exec.state, ExecState::Cancelled);
+        assert_eq!(executions.len(), 3);
+        for execution in &executions {
+            let outbox = view
+                .outbox_by_dispatch_key(&execution.dispatch_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(outbox.effect_type, EFFECT_STRICT_V2);
+            assert_eq!(outbox.status, OutboxStatus::Done);
+            assert_eq!(outbox.result.as_deref(), Some("cancelled_before_publish"));
+            assert_eq!(execution.state, ExecState::Cancelled);
+            let metas = view.artifacts_for_execution(&execution.id).unwrap();
+            assert!(metas.iter().all(|m| m.kind != "effect-window-v2"));
+        }
         let files = fs::read_dir(state.join("fake-effects"))
             .map(|it| it.count())
             .unwrap_or(0);
@@ -1103,6 +1125,13 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
                 .count(),
             3
         );
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|e| e.action == "effect.window_opened")
+                .count(),
+            0
+        );
         drop(view);
         drop(store);
 
@@ -1111,8 +1140,10 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
         let state = dir.state();
         seed_default_users(&state);
         let mut config = scoped_server(&state);
-        let (hook, abort_signal) = AbortOnceBeforeLink::new_signal();
-        config.hooks = Arc::new(hook);
+        let abort_signal = Arc::new(AtomicBool::new(false));
+        config.hooks = Arc::new(AbortAllBeforeLinkSignal {
+            signal: Arc::clone(&abort_signal),
+        });
         config.engine_lease_ms = 5000;
         let server = start(config).await.unwrap();
         let addr = server.local_addr();
@@ -1144,29 +1175,73 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
         let card = view.card_by_id(&card_id).unwrap().unwrap();
         assert_eq!(card.state, patrol_store::CardState::Stopped);
         let executions = view.executions_by_card(&card_id).unwrap();
-        let uncertain = executions
-            .iter()
-            .filter(|e| {
-                view.outbox_by_dispatch_key(&e.dispatch_key)
-                    .unwrap()
-                    .is_some_and(|o| {
-                        o.effect_type == EFFECT_STRICT_V2 && o.status == OutboxStatus::Uncertain
+        assert_eq!(executions.len(), 3);
+        let mut uncertain = 0usize;
+        let mut cancelled = 0usize;
+        for execution in &executions {
+            let outbox = view
+                .outbox_by_dispatch_key(&execution.dispatch_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(outbox.effect_type, EFFECT_STRICT_V2);
+            let metas = view.artifacts_for_execution(&execution.id).unwrap();
+            let has_window = metas.iter().any(|m| m.kind == "effect-window-v2");
+            match outbox.status {
+                OutboxStatus::Uncertain => {
+                    assert_eq!(outbox.result.as_deref(), Some("effect_possible"));
+                    assert_eq!(execution.state, ExecState::Uncertain);
+                    assert!(has_window, "post-window uncertain must preserve its marker");
+                    uncertain += 1;
+                }
+                OutboxStatus::Done => {
+                    assert_eq!(outbox.result.as_deref(), Some("cancelled_before_publish"));
+                    assert_eq!(execution.state, ExecState::Cancelled);
+                    assert!(!has_window);
+                    cancelled += 1;
+                }
+                other => panic!("unexpected post-window stop outbox state: {other:?}"),
+            }
+        }
+        assert!(
+            uncertain >= 1,
+            "post-window stop keeps at least the opened strict row uncertain"
+        );
+        assert_eq!(uncertain + cancelled, 3);
+        let finals = fs::read_dir(state.join("fake-effects"))
+            .map(|it| {
+                it.filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
                     })
+                    .count()
             })
-            .count();
-        assert_eq!(uncertain, 1, "post-window stop keeps strict row uncertain");
-        assert!(executions.iter().any(|e| e.state == ExecState::Uncertain));
-        // Marker directory exists but absent final stays absent; stop never deletes evidence.
+            .unwrap_or(0);
+        assert_eq!(
+            finals, 0,
+            "aborted-before-link stop must not publish any final (temps are not effects)"
+        );
         let audit = view.audit_entries().unwrap();
-        assert!(audit.iter().any(|e| e.action == "effect.window_opened"));
-        assert!(audit.iter().any(|e| e.action == "effect.uncertain"));
+        assert!(
+            audit
+                .iter()
+                .filter(|e| e.action == "effect.window_opened")
+                .count()
+                >= uncertain
+        );
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|e| e.action == "effect.uncertain")
+                .count(),
+            uncertain
+        );
         assert_eq!(
             audit
                 .iter()
                 .filter(|e| e.action == "effect.cancel_before_publish")
                 .count(),
-            2,
-            "the two still pre-window sibling jobs cancel; the post-window row stays uncertain"
+            cancelled
         );
     });
 }
