@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+pub mod effect;
 mod error;
 mod inspect;
 mod migrations;
@@ -17,15 +18,20 @@ mod api_tests;
 #[cfg(test)]
 mod tests;
 
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::Connection;
 
-pub use backup::{restore_backup, RestoreReport};
+pub use backup::{
+    restore_backup, restore_bundle, restore_bundle_with_hook, BundleBackupReport,
+    BundleRestoreInput, BundleRestorePhase, RestoreReport,
+};
 pub use error::StoreError;
 pub use inspect::{inspect_state, StateInspection, BLIND_KEY_MARKER_ACTIONS};
 pub use model::*;
+pub use security::RESTORE_PENDING_FILENAME;
 pub use write::{sha256_hex, WriteTxn};
 
 use migrations::{apply_migrations, Migration, EMBEDDED_MIGRATIONS};
@@ -107,6 +113,37 @@ impl Store {
 
         // Acquire the lock before opening, creating or migrating the database.
         let lock = security::acquire_instance_lock(&state_dir, uid)?;
+        // A bundle restore installs key/evidence before publishing the DB and keeps this marker
+        // until the final rename/fsync; a marker without a DB must refuse boot instead of
+        // initializing an empty state with partial restored files.
+        let marker_path = state_dir.join(RESTORE_PENDING_FILENAME);
+        let marker_present = match std::fs::symlink_metadata(&marker_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.permissions().mode() & 0o777 != 0o600
+                    || meta.uid() != uid
+                    || meta.nlink() != 1
+                {
+                    return Err(StoreError::RestoreFailed(
+                        "restore pending marker invalid".to_string(),
+                    ));
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => {
+                return Err(StoreError::RestoreFailed(
+                    "restore pending marker unreadable".to_string(),
+                ))
+            }
+        };
+        let db_marker_path = security::database_path(&state_dir);
+        if marker_present && std::fs::symlink_metadata(&db_marker_path).is_err() {
+            return Err(StoreError::RestoreFailed(
+                "incomplete restore staging refuses empty boot".to_string(),
+            ));
+        }
         security::ensure_database_file(&prepared)?;
 
         let db_path = security::database_path(&state_dir);
@@ -117,6 +154,13 @@ impl Store {
         security::secure_sidecars(&state_dir, uid)?;
         apply_migrations(&conn, &state_dir, uid, now, migrations_slice)?;
         security::secure_sidecars(&state_dir, uid)?;
+        if marker_present {
+            std::fs::remove_file(&marker_path).map_err(StoreError::Io)?;
+            std::fs::File::open(&state_dir)
+                .map_err(StoreError::Io)?
+                .sync_all()
+                .map_err(StoreError::Io)?;
+        }
         let writer = WriterHandle::start(conn, state_dir.clone(), uid)?;
         Ok(Self {
             state_dir,
@@ -136,6 +180,10 @@ impl Store {
 
     pub fn database_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn uid(&self) -> u32 {
+        self.uid
     }
 
     pub(crate) fn run_writer<T, F>(&self, task: F) -> Result<T, StoreError>

@@ -69,6 +69,8 @@ pub const SCHEMA_BIND: &str = "patrol.spec.bind.v1";
 pub const SCHEMA_CANDIDATE: &str = "patrol.spec.candidate.v1";
 pub const SCHEMA_DECISION: &str = "patrol.spec.decision.v1";
 pub const EFFECT_SPEC_FAKE: &str = "spec-fake-v1";
+pub const EFFECT_STRICT_V2: &str = "spec-effect-v2";
+pub const KIND_EFFECT_ORIGIN: &str = "effect-origin-v2";
 
 #[derive(Debug)]
 pub enum SpecError {
@@ -1424,23 +1426,144 @@ fn round_for(
                 dispatch_key: dk.clone(),
             },
         )?;
-        insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
-        enqueue_spec_outbox(txn, &card.id, &dk, &exec_id, snapshot, fixture)?;
+        let bind_meta =
+            insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
+        enqueue_spec_outbox(
+            txn,
+            &card.id,
+            &dk,
+            &exec_id,
+            snapshot,
+            &snapshot_meta.digest,
+            &bind,
+            &bind_meta.digest,
+            &round,
+            fixture,
+            key,
+        )?;
     }
     let _ = (now, fixture);
     Ok(round_meta)
 }
 
+fn build_spec_plan(
+    execution_id: &str,
+    dispatch_key: &str,
+    bind_digest: &str,
+    stage: &str,
+    outcome: &str,
+    generation: i64,
+    round: i64,
+    attempt: i64,
+) -> Result<String, SpecError> {
+    serde_json::to_string(&json!({
+        "schema": "patrol.spec.plan.v1",
+        "dispatch_key": dispatch_key,
+        "execution_id": execution_id,
+        "bind_digest": bind_digest,
+        "stage": stage,
+        "outcome": outcome,
+        "generation": generation,
+        "round": round,
+        "attempt": attempt,
+    }))
+    .map_err(|_| SpecError::BlindKey)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_strict_outbox(
+    txn: &mut WriteTxn<'_>,
+    card_id: &str,
+    dispatch_key: &str,
+    execution_id: &str,
+    payload: String,
+    snapshot: &SpecSnapshot,
+    snapshot_digest: &str,
+    bind: &SpecBind,
+    bind_digest: &str,
+    round: &SpecRound,
+    key: &BlindKey,
+) -> Result<(), SpecError> {
+    let outcome = if bind.stage == "spec" {
+        snapshot
+            .fixture
+            .outcome
+            .get(&bind.slot)
+            .cloned()
+            .unwrap_or_else(|| "succeeded".to_string())
+    } else {
+        snapshot
+            .fixture
+            .review_outcome
+            .get(&bind.slot)
+            .cloned()
+            .unwrap_or_else(|| "scored".to_string())
+    };
+    let expected_result = build_spec_plan(
+        execution_id,
+        dispatch_key,
+        bind_digest,
+        &bind.stage,
+        &outcome,
+        round.generation,
+        round.round,
+        round.attempt,
+    )?;
+    let outbox_id = new_id("out")?;
+    let origin = patrol_store::effect::OriginV2 {
+        effect_type: EFFECT_STRICT_V2.to_string(),
+        dispatch_key: dispatch_key.to_string(),
+        outbox_id: outbox_id.clone(),
+        execution_id: execution_id.to_string(),
+        card_id: card_id.to_string(),
+        snapshot_digest: snapshot_digest.to_string(),
+        bind_digest: bind_digest.to_string(),
+        payload_sha256: sha256_hex(payload.as_bytes()),
+        expected_result_sha256: sha256_hex(expected_result.as_bytes()),
+        expected_result: expected_result.into_bytes(),
+        kid: key.key_id(),
+        key_version: "v1".to_string(),
+    };
+    let content = patrol_store::effect::encode_origin(&origin).map_err(|_| SpecError::BlindKey)?;
+    let artifact = NewArtifact {
+        id: patrol_store::effect::origin_artifact_id(dispatch_key),
+        execution_id: Some(execution_id.to_string()),
+        card_id: card_id.to_string(),
+        kind: KIND_EFFECT_ORIGIN.to_string(),
+        digest: sha256_hex(&content),
+        content,
+        metadata: "{}".to_string(),
+    };
+    let mut audit = new_audit_record("effect.origin", "outbox", Some(&outbox_id))?;
+    audit.card_version = None;
+    txn.enqueue_strict_effect(
+        &audit,
+        NewOutbox {
+            id: outbox_id,
+            dispatch_key: dispatch_key.to_string(),
+            effect_type: EFFECT_STRICT_V2.to_string(),
+            payload,
+        },
+        artifact,
+    )
+    .map_err(SpecError::from)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn enqueue_spec_outbox(
     txn: &mut WriteTxn<'_>,
     card_id: &str,
     dk: &str,
     exec_id: &str,
     snapshot: &SpecSnapshot,
+    snapshot_digest: &str,
+    bind: &SpecBind,
+    bind_digest: &str,
+    round: &SpecRound,
     fixture: &SpecFixture,
+    key: &BlindKey,
 ) -> Result<(), SpecError> {
-    let mut audit = new_audit_record("engine.outbox.enqueue", "outbox", Some(dk))?;
-    audit.card_version = None;
     let payload = json!({
         "schema": "patrol.spec.outbox.v1",
         "card_id": card_id,
@@ -1451,27 +1574,35 @@ fn enqueue_spec_outbox(
         "outcome_map": fixture.outcome,
     })
     .to_string();
-    txn.enqueue_outbox(
-        &audit,
-        NewOutbox {
-            id: new_id("out")?,
-            dispatch_key: dk.to_string(),
-            effect_type: EFFECT_SPEC_FAKE.to_string(),
-            payload,
-        },
-    )?;
-    Ok(())
+    enqueue_strict_outbox(
+        txn,
+        card_id,
+        dk,
+        exec_id,
+        payload,
+        snapshot,
+        snapshot_digest,
+        bind,
+        bind_digest,
+        round,
+        key,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_review_outbox(
     txn: &mut WriteTxn<'_>,
     card_id: &str,
     dk: &str,
     exec_id: &str,
     snapshot: &SpecSnapshot,
+    snapshot_digest: &str,
+    bind: &SpecBind,
+    bind_digest: &str,
+    round: &SpecRound,
     fixture: &SpecFixture,
+    key: &BlindKey,
 ) -> Result<(), SpecError> {
-    let audit = new_audit_record("engine.outbox.enqueue", "outbox", Some(dk))?;
     let payload = json!({
         "schema": "patrol.spec.outbox.v1",
         "card_id": card_id,
@@ -1483,16 +1614,19 @@ fn enqueue_review_outbox(
         "scores": fixture.scores,
     })
     .to_string();
-    txn.enqueue_outbox(
-        &audit,
-        NewOutbox {
-            id: new_id("out")?,
-            dispatch_key: dk.to_string(),
-            effect_type: EFFECT_SPEC_FAKE.to_string(),
-            payload,
-        },
-    )?;
-    Ok(())
+    enqueue_strict_outbox(
+        txn,
+        card_id,
+        dk,
+        exec_id,
+        payload,
+        snapshot,
+        snapshot_digest,
+        bind,
+        bind_digest,
+        round,
+        key,
+    )
 }
 
 fn create_retry_producer(
@@ -1501,6 +1635,7 @@ fn create_retry_producer(
     ctx: &SpecContext,
     slot: &str,
     infra_retry: i64,
+    key: &BlindKey,
 ) -> Result<String, SpecError> {
     let snapshot = ctx.snapshot().ok_or(SpecError::BlindKey)?;
     let round_meta = &ctx.round.as_ref().ok_or(SpecError::BlindKey)?.0;
@@ -1559,8 +1694,22 @@ fn create_retry_producer(
         },
     )?;
     let _ = execution;
-    insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
-    enqueue_spec_outbox(txn, &card.id, &dk, &exec_id, snapshot, &snapshot.fixture)?;
+    let bind_meta =
+        insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
+    let snapshot_meta = &ctx.snapshot.as_ref().ok_or(SpecError::BlindKey)?.0;
+    enqueue_spec_outbox(
+        txn,
+        &card.id,
+        &dk,
+        &exec_id,
+        snapshot,
+        &snapshot_meta.meta.digest,
+        &bind,
+        &bind_meta.digest,
+        round,
+        &snapshot.fixture,
+        key,
+    )?;
     Ok(dk)
 }
 
@@ -1651,9 +1800,23 @@ fn create_review_execution_keyed(
             dispatch_key: dk.clone(),
         },
     )?;
-    insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
+    let bind_meta =
+        insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
     if snapshot.fixture.review_mode == "fake-auto" {
-        enqueue_review_outbox(txn, &card.id, &dk, &exec_id, snapshot, &snapshot.fixture)?;
+        let snapshot_meta = &ctx.snapshot.as_ref().ok_or(SpecError::BlindKey)?.0;
+        enqueue_review_outbox(
+            txn,
+            &card.id,
+            &dk,
+            &exec_id,
+            snapshot,
+            &snapshot_meta.meta.digest,
+            &bind,
+            &bind_meta.digest,
+            round,
+            &snapshot.fixture,
+            key,
+        )?;
     }
     Ok(exec_id)
 }
@@ -2048,18 +2211,16 @@ pub fn spec_plan_for_execution<R: SpecRead>(
         .find(|(_, b)| b.execution_id == execution_id)
         .map(|(a, _)| a.meta.digest.clone())
         .unwrap_or_default();
-    serde_json::to_string(&json!({
-        "schema": "patrol.spec.plan.v1",
-        "dispatch_key": execution.dispatch_key,
-        "execution_id": execution.id,
-        "bind_digest": bind_digest,
-        "stage": execution.stage.as_str(),
-        "outcome": outcome,
-        "generation": round.generation,
-        "round": round.round,
-        "attempt": round.attempt,
-    }))
-    .map_err(|_| SpecError::BlindKey)
+    build_spec_plan(
+        &execution.id,
+        &execution.dispatch_key,
+        &bind_digest,
+        execution.stage.as_str(),
+        &outcome,
+        round.generation,
+        round.round,
+        round.attempt,
+    )
 }
 
 fn mark_outbox_done(
@@ -2071,6 +2232,12 @@ fn mark_outbox_done(
     let Some(outbox) = txn.outbox_by_dispatch_spec(dispatch_key)? else {
         return Ok(());
     };
+    if outbox.effect_type == EFFECT_STRICT_V2 {
+        if outbox.status == OutboxStatus::Done {
+            return Ok(());
+        }
+        return Err(SpecError::Conflict("strict_effect_required".to_string()));
+    }
     if outbox.status == OutboxStatus::Done {
         return Ok(());
     }
@@ -2084,6 +2251,29 @@ fn mark_outbox_done(
     }
     let audit = new_audit_record("engine.outbox.done", "outbox", Some(&outbox.id))?;
     txn.settle_outbox(&audit, dispatch_key, claim_id, result)?;
+    Ok(())
+}
+
+fn settle_update_execution(
+    txn: &mut WriteTxn<'_>,
+    execution: &Execution,
+    audit: &patrol_store::AuditRecord,
+    update: ExecutionUpdate,
+) -> Result<(), SpecError> {
+    let strict = txn
+        .outbox_by_dispatch_spec(&execution.dispatch_key)?
+        .is_some_and(|o| o.effect_type == EFFECT_STRICT_V2);
+    if strict {
+        txn.settle_strict_execution_state(
+            audit,
+            &execution.dispatch_key,
+            update.expected_state,
+            update.state,
+            update.result_status.as_deref(),
+        )?;
+    } else {
+        txn.update_execution(audit, update)?;
+    }
     Ok(())
 }
 
@@ -2173,7 +2363,9 @@ pub fn settle_spec_execution(
         } else {
             ExecState::Failed
         };
-        txn.update_execution(
+        settle_update_execution(
+            txn,
+            execution,
             &exec_audit,
             ExecutionUpdate {
                 id: execution.id.clone(),
@@ -2234,7 +2426,9 @@ pub fn settle_spec_execution(
             validate_review_wire_and_store(txn, &card, snapshot, round, bind, execution, &wire)?;
         let exec_audit =
             new_audit_record("engine.execution.settle", "execution", Some(&execution.id))?;
-        txn.update_execution(
+        settle_update_execution(
+            txn,
+            execution,
             &exec_audit,
             ExecutionUpdate {
                 id: execution.id.clone(),
@@ -2271,7 +2465,9 @@ pub fn settle_spec_execution(
         },
     )?;
     let exec_audit = new_audit_record("engine.execution.settle", "execution", Some(&execution.id))?;
-    txn.update_execution(
+    settle_update_execution(
+        txn,
+        execution,
         &exec_audit,
         ExecutionUpdate {
             id: execution.id.clone(),
@@ -2407,7 +2603,7 @@ pub fn advance_spec_txn(
         for slot in ["A", "B", "C"] {
             match latest_execution(&items, "spec", slot) {
                 None => {
-                    create_retry_producer(txn, &card, &ctx, slot, 0)?;
+                    create_retry_producer(txn, &card, &ctx, slot, 0, key)?;
                     wants = true;
                 }
                 Some((exec, bind)) => {
@@ -2484,7 +2680,7 @@ pub fn advance_spec_txn(
                             })
                             .count() as i64;
                         if infra_count <= MAX_INFRA_RETRIES {
-                            create_retry_producer(txn, &card, &ctx, slot, next_retry)?;
+                            create_retry_producer(txn, &card, &ctx, slot, next_retry, key)?;
                             wants = true;
                         }
                     }
@@ -2996,7 +3192,56 @@ pub fn stop_spec_txn(
     let ctx = load_context(txn, card, key)?;
     let executions = txn.executions_spec(&card.id)?;
     for execution in executions {
-        if !execution.state.is_terminal() && execution.state != ExecState::Uncertain {
+        if execution.state.is_terminal() || execution.state == ExecState::Uncertain {
+            continue;
+        }
+        if let Some(outbox) = txn.outbox_by_dispatch_spec(&execution.dispatch_key)? {
+            if outbox.effect_type == EFFECT_STRICT_V2 {
+                let audit = new_audit_record("effect.stop", "outbox", Some(&outbox.id))?;
+                if outbox.status == OutboxStatus::Uncertain {
+                    continue;
+                }
+                if matches!(outbox.status, OutboxStatus::Pending | OutboxStatus::Claimed) {
+                    let state = txn.strict_recovery_state(&execution.dispatch_key)?;
+                    match state {
+                        patrol_store::effect::StrictRecoveryState::NeverOpenedAbsent => {
+                            txn.cancel_strict_before_publish(&audit, &execution.dispatch_key)?;
+                        }
+                        patrol_store::effect::StrictRecoveryState::WindowLedgerValid
+                            if outbox.status == OutboxStatus::Claimed =>
+                        {
+                            let claim = outbox.claim_id.as_deref().ok_or_else(|| {
+                                SpecError::Conflict("invalid_transition".to_string())
+                            })?;
+                            let confirm = txn.confirm_strict_effect(
+                                &audit,
+                                &execution.dispatch_key,
+                                claim,
+                                outbox.attempts,
+                            )?;
+                            let _ =
+                                txn.finalize_strict_late(&execution.dispatch_key, &confirm.result)?;
+                        }
+                        _ => {
+                            txn.mark_strict_uncertain(
+                                &audit,
+                                &execution.dispatch_key,
+                                "effect_possible",
+                                outbox.claim_id.as_deref(),
+                                Some(outbox.attempts),
+                            )
+                            .map_err(|_| SpecError::Conflict("invalid_transition".to_string()))?;
+                        }
+                    }
+                    continue;
+                }
+                if outbox.status == OutboxStatus::Done {
+                    if let Some(result) = outbox.result.as_deref() {
+                        let _ = txn.finalize_strict_late(&execution.dispatch_key, result);
+                    }
+                }
+                continue;
+            }
             let audit =
                 new_audit_record("engine.execution.cancel", "execution", Some(&execution.id))?;
             txn.update_execution(
@@ -3009,12 +3254,23 @@ pub fn stop_spec_txn(
                     candidate_sha: None,
                 },
             )?;
-            if let Some(outbox) = txn.outbox_by_dispatch_spec(&execution.dispatch_key)? {
-                if matches!(outbox.status, OutboxStatus::Pending | OutboxStatus::Claimed) {
-                    let oa = new_audit_record("engine.outbox.cancel", "outbox", Some(&outbox.id))?;
-                    let _ = txn.cancel_outbox(&oa, &execution.dispatch_key, "cancelled");
-                }
+            if matches!(outbox.status, OutboxStatus::Pending | OutboxStatus::Claimed) {
+                let oa = new_audit_record("engine.outbox.cancel", "outbox", Some(&outbox.id))?;
+                let _ = txn.cancel_outbox(&oa, &execution.dispatch_key, "cancelled");
             }
+        } else {
+            let audit =
+                new_audit_record("engine.execution.cancel", "execution", Some(&execution.id))?;
+            txn.update_execution(
+                &audit,
+                patrol_store::ExecutionUpdate {
+                    id: execution.id.clone(),
+                    expected_state: execution.state,
+                    state: ExecState::Cancelled,
+                    result_status: Some("cancelled".to_string()),
+                    candidate_sha: None,
+                },
+            )?;
         }
     }
     for hold in txn.holds_spec(&card.id)? {
@@ -3865,6 +4121,9 @@ pub fn audit_projection(
     for e in &executions {
         ids.insert(e.id.clone());
         ids.insert(e.dispatch_key.clone());
+        if let Some(outbox) = read.outbox_by_dispatch_spec(&e.dispatch_key)? {
+            ids.insert(outbox.id.clone());
+        }
     }
     for a in &artifacts {
         ids.insert(a.id.clone());
@@ -3949,6 +4208,7 @@ pub fn audit_projection(
                     "target_type": projected.target_type,
                     "target_id": projected.target_id,
                     "result": projected.result,
+                    "reason": if entry.action.starts_with("effect.resolve") { Value::Null } else { json!(projected.reason) },
                     "origin": projected.origin,
                     "created_at": entry.created_at,
                 })

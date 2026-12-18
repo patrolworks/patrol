@@ -1946,3 +1946,107 @@ pub fn admin_quota(
     write_json_line(ctx.out, &parsed.to_string())?;
     flush_out(ctx.out)
 }
+
+pub fn admin_outbox_show(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    card_id: &str,
+) -> Result<(), CliError> {
+    require_non_empty("card-id", card_id)?;
+    let path = format!("/api/admin/cards/{}/outbox", percent_encode(card_id));
+    let response = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "GET",
+        &path,
+        None,
+        false,
+    )?;
+    let parsed: Value = serde_json::from_str(&response)
+        .map_err(|_| CliError::Failed("invalid JSON response".to_string()))?;
+    write_json_line(ctx.out, &parsed.to_string())?;
+    flush_out(ctx.out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_outbox_resolve(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    card_id: &str,
+    token: Option<&str>,
+    version: Option<&str>,
+    effect_ref: Option<&str>,
+    resolution: &str,
+    reason: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("card-id", card_id)?;
+    if !matches!(resolution, "done" | "retry") {
+        return Err(CliError::Usage("resolution must be done|retry".to_string()));
+    }
+    require_non_empty("reason", reason)?;
+    let request_id = admin_request_id(request_id)?;
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "expected_state".to_string(),
+        Value::String("uncertain".to_string()),
+    );
+    fields.insert(
+        "resolution".to_string(),
+        Value::String(resolution.to_string()),
+    );
+    fields.insert("reason".to_string(), Value::String(reason.to_string()));
+    if let Some(token) = token {
+        require_non_empty("expected-version-token", token)?;
+        fields.insert(
+            "expected_version_token".to_string(),
+            Value::String(token.to_string()),
+        );
+    } else if let Some(version) = version {
+        let parsed: i64 = version
+            .parse()
+            .map_err(|_| CliError::Usage("invalid --expected-version".to_string()))?;
+        if parsed < 0 {
+            return Err(CliError::Usage(
+                "--expected-version must be non-negative".to_string(),
+            ));
+        }
+        fields.insert("expected_version".to_string(), json!(parsed));
+    } else {
+        return Err(CliError::Usage(
+            "resolve requires --expected-version-token or --expected-version".to_string(),
+        ));
+    }
+    if let Some(effect_ref) = effect_ref {
+        require_non_empty("effect-ref", effect_ref)?;
+        fields.insert(
+            "effect_ref".to_string(),
+            Value::String(effect_ref.to_string()),
+        );
+    }
+    let body = admin_mutation_body(&request_id, fields);
+    let path = format!(
+        "/api/admin/cards/{}/outbox/resolve",
+        percent_encode(card_id)
+    );
+    let response = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    )?;
+    let parsed: Value = serde_json::from_str(&response)
+        .map_err(|_| CliError::Failed("invalid JSON response".to_string()))?;
+    write_json_line(ctx.out, &parsed.to_string())?;
+    flush_out(ctx.out)
+}

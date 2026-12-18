@@ -411,6 +411,16 @@ impl BlindKey {
             token,
         )
     }
+
+    /// Opaque admin outbox ref (`e-16hex`) bound to card/round/outbox id.
+    pub fn effect_admin_ref(
+        &self,
+        card_id: &str,
+        round: i64,
+        outbox_id: &str,
+    ) -> Result<String, BlindError> {
+        patrol_engine::blind::effect_admin_ref(&self.bytes[..], card_id, round, outbox_id)
+    }
 }
 
 /// Record a durable blind-key lifecycle marker in the append-only audit log (under the same

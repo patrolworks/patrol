@@ -512,3 +512,23 @@ hold/release/close/fallback admin actions, problems/stats/audit projections, SSE
 and n8 marker backfill. R1 legacy cards, frozen contract/kernel/conformance and existing single-slot
 fake behavior remain unchanged. Blind SSE coalescing/frame-count side channel is deferred to R2.2;
 audit/problems list endpoints cap `limit` at 100 (default 50) and `offset` at 10000.
+
+
+### R2.1.3 Strict fake-effect outbox, admin resolution and offline bundle backup/restore
+
+See `docs/R2.1.3.md` and `docs/OPERATIONS.md` (logbook contract in `docs/cards/R2.1.3-contract.md`).
+New automatic `spec-multi-v1` fake producer/reviewer enqueues use `outbox.effect_type =
+spec-effect-v2` with a closed per-execution origin artifact in the same enqueue transaction, a
+one-way window marker committed under the effect gate before any I/O, explicit fence attempts and
+a single create-only `patrol-spec-effect-v2` ledger in `fake-effects/`. Proof is validated inside
+the strict writer methods; legacy mutators/selectors are type-armed to reject v2 while R1 `fake`
+and R2.1.2 `spec-fake-v1` rows keep their legacy path. Recovery/stop distinguish proven
+NeverOpened pre-window absence from post-window/possible effects (which become `uncertain` and are
+never auto-retried). Admin dual-credential `patrol admin outbox show|resolve` exposes only blind
+`requires_resolution` + CAS token during blind, opaque `e-16hex` refs after reveal, replay-before-CAS
+and closed 409 codes; Done validates the real ledger in the writer and Retry requires positive
+pre-window absence/exclusion/no restore. Offline `patrol backup --state-dir DIR --destination PATH`
+and `patrol restore --bundle PATH --state-dir DIR` implement a private atomic bundle
+(DB+blind.key+archival evidence+closed manifest), global restore quarantine marker, recovery-only
+guard for v2 installations and fail-closed DB-only refusal for strict/blind snapshots. No schema,
+dependency, frozen file or real/network effect changes; SSE coalescing/R6.3 remain out of scope.

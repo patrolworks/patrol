@@ -15,6 +15,8 @@ pub(crate) const LOCK_FILENAME: &str = "patrol.lock";
 pub(crate) const BACKUPS_DIRNAME: &str = "backups";
 pub(crate) const OWNER_PROBE_PREFIX: &str = ".patrol-owner-probe-";
 pub(crate) const RESTORE_STAGING_PREFIX: &str = ".patrol-restore-staging-";
+pub const RESTORE_PENDING_FILENAME: &str = ".patrol-restore-pending";
+pub(crate) const BUNDLE_STAGING_PREFIX: &str = ".patrol-restore-bundle-";
 const BACKUP_FILE_PREFIX: &str = "patrol-before-";
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);

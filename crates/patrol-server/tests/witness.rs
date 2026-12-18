@@ -207,3 +207,189 @@ fn witness_record_validation_rejects_tampered_fields_and_unknown_fields() {
     fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(witness.classify("dk"), WitnessState::Indeterminate);
 }
+
+struct V2Hook {
+    point: &'static str,
+}
+
+impl patrol_server::hooks::EngineHooks for V2Hook {
+    fn witness_mid_write(
+        &self,
+        _t: &std::path::Path,
+        _f: &std::path::Path,
+    ) -> patrol_server::hooks::HookAction {
+        if self.point == "mid_write" {
+            patrol_server::hooks::HookAction::Abort
+        } else {
+            patrol_server::hooks::HookAction::Continue
+        }
+    }
+    fn witness_before_link(
+        &self,
+        _t: &std::path::Path,
+        _f: &std::path::Path,
+    ) -> patrol_server::hooks::HookAction {
+        if self.point == "before_link" {
+            patrol_server::hooks::HookAction::Abort
+        } else {
+            patrol_server::hooks::HookAction::Continue
+        }
+    }
+    fn witness_after_link(
+        &self,
+        _t: &std::path::Path,
+        _f: &std::path::Path,
+    ) -> patrol_server::hooks::HookAction {
+        if self.point == "after_link" {
+            patrol_server::hooks::HookAction::Abort
+        } else {
+            patrol_server::hooks::HookAction::Continue
+        }
+    }
+    fn witness_after_dir_sync(
+        &self,
+        _t: &std::path::Path,
+        _f: &std::path::Path,
+    ) -> patrol_server::hooks::HookAction {
+        if self.point == "after_dir_sync" {
+            patrol_server::hooks::HookAction::Abort
+        } else {
+            patrol_server::hooks::HookAction::Continue
+        }
+    }
+}
+
+fn strict_ledger(dk: &str, result: &str) -> Vec<u8> {
+    let result_bytes = result.as_bytes().to_vec();
+    let ledger = patrol_store::effect::LedgerV2 {
+        dispatch_key: dk.to_string(),
+        execution_id: "exec-v2".to_string(),
+        card_id: "card-v2".to_string(),
+        outbox_id: "out-v2".to_string(),
+        origin_digest: "a".repeat(64),
+        window_digest: "b".repeat(64),
+        claim_id: "claim-v2".to_string(),
+        fence: 1,
+        payload_sha256: patrol_store::sha256_hex(b"{}"),
+        result_sha256: patrol_store::sha256_hex(&result_bytes),
+        result: result_bytes,
+    };
+    patrol_store::effect::encode_ledger(&ledger).unwrap()
+}
+
+#[test]
+fn witness_v2_publish_is_strict_create_only_and_crash_hooks_recover() {
+    use patrol_server::hooks::{EngineHooks, HookAction};
+    use patrol_server::witness::PublishOutcomeV2;
+    let dir = TestDir::new("v2");
+    let witness = dir.witness();
+    let dk = "card_v2:spec:1:spec:A:0";
+    let bytes = strict_ledger(dk, "{\"outcome\":\"succeeded\"}");
+    // R1 JSON / malformed bytes are never accepted as v2.
+    assert_eq!(
+        witness.publish_v2(dk, b"{\"magic\":\"patrol-fake-effect-v1\"}", &NoopHooks),
+        Err(WitnessError::InvalidRecord)
+    );
+    // Abort at mid-write leaves only a temp; cleanup removes it and publish succeeds later.
+    assert_eq!(
+        witness
+            .publish_v2(dk, &bytes, &V2Hook { point: "mid_write" })
+            .unwrap(),
+        PublishOutcomeV2::Aborted
+    );
+    assert_eq!(witness.classify(dk), WitnessState::Absent);
+    assert!(witness.cleanup_temps().unwrap() >= 1);
+    // Abort before link also leaves no final; cleanup removes own temp.
+    assert_eq!(
+        witness
+            .publish_v2(
+                dk,
+                &bytes,
+                &V2Hook {
+                    point: "before_link"
+                }
+            )
+            .unwrap(),
+        PublishOutcomeV2::Aborted
+    );
+    assert_eq!(witness.classify(dk), WitnessState::Absent);
+    assert!(witness.cleanup_temps().unwrap() >= 1);
+    // Success publishes exactly one 0600 nlink=1 final with exact bytes.
+    assert_eq!(
+        witness.publish_v2(dk, &bytes, &NoopHooks).unwrap(),
+        PublishOutcomeV2::Published
+    );
+    let final_path = witness.final_path(dk);
+    let meta = fs::symlink_metadata(&final_path).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(fs::read(&final_path).unwrap(), bytes);
+    let inode = meta.ino();
+    // EEXIST with exact bytes returns ExistingValid without overwrite/inode change.
+    assert_eq!(
+        witness
+            .publish_v2(
+                dk,
+                &bytes,
+                &V2Hook {
+                    point: "after_dir_sync"
+                }
+            )
+            .unwrap(),
+        PublishOutcomeV2::ExistingValid
+    );
+    assert_eq!(fs::symlink_metadata(&final_path).unwrap().ino(), inode);
+    // EEXIST with different bytes is Indeterminate and never overwrites.
+    let other = strict_ledger(dk, "{\"outcome\":\"blocked\"}");
+    assert_eq!(
+        witness.publish_v2(dk, &other, &NoopHooks).unwrap(),
+        PublishOutcomeV2::Indeterminate
+    );
+    assert_eq!(fs::read(&final_path).unwrap(), bytes);
+    // Symlink at final is indeterminate and untouched.
+    let other_dk = "card_v2:spec:1:spec:B:0";
+    let other_bytes = strict_ledger(other_dk, "{\"outcome\":\"succeeded\"}");
+    let other_path = witness.final_path(other_dk);
+    let target = dir.root.join("target-v2");
+    fs::write(&target, &other_bytes).unwrap();
+    std::os::unix::fs::symlink(&target, &other_path).unwrap();
+    assert_eq!(
+        witness
+            .publish_v2(other_dk, &other_bytes, &NoopHooks)
+            .unwrap(),
+        PublishOutcomeV2::Indeterminate
+    );
+    assert_eq!(fs::read(&target).unwrap(), other_bytes);
+    assert!(fs::symlink_metadata(&other_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    fs::remove_file(&other_path).unwrap();
+    // Abort after link leaves temp (nlink=2); cleanup temp then ExistingValid proves final.
+    let third_dk = "card_v2:spec:1:spec:C:0";
+    let third_bytes = strict_ledger(third_dk, "{\"outcome\":\"succeeded\"}");
+    assert_eq!(
+        witness
+            .publish_v2(
+                third_dk,
+                &third_bytes,
+                &V2Hook {
+                    point: "after_link"
+                }
+            )
+            .unwrap(),
+        PublishOutcomeV2::Aborted
+    );
+    let third_path = witness.final_path(third_dk);
+    assert!(fs::symlink_metadata(&third_path).is_ok());
+    assert!(witness.cleanup_temps().unwrap() >= 1);
+    assert_eq!(fs::symlink_metadata(&third_path).unwrap().nlink(), 1);
+    assert_eq!(
+        witness
+            .publish_v2(third_dk, &third_bytes, &NoopHooks)
+            .unwrap(),
+        PublishOutcomeV2::ExistingValid
+    );
+    let _: &dyn EngineHooks = &NoopHooks;
+    let _ = HookAction::Continue;
+}

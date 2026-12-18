@@ -6,6 +6,8 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
 use crate::{CliContext, CliError};
 use patrol_auth::{
     generate_pat_token, hash_password, hash_token, is_valid_pat, random_hex_bytes,
@@ -979,6 +981,349 @@ pub fn token_revoke_all(
         .map_err(map_store_error)?;
     write_line(ctx.out, &format!("revoked tokens: {revoked}"))?;
     flush_out(ctx.out)
+}
+
+// ---------------- R2.1.3 offline bundle backup / restore ----------------
+
+fn sha256_file(path: &Path) -> Result<(Vec<u8>, String), CliError> {
+    let bytes =
+        fs::read(path).map_err(|_| CliError::Failed("bundle file unreadable".to_string()))?;
+    let digest = patrol_store::sha256_hex(&bytes);
+    Ok((bytes, digest))
+}
+
+fn is_hex64(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_hex16(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_bundle_file(path: &Path, expected_uid: u32, max_bytes: u64) -> Result<u64, CliError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| CliError::Failed("bundle file missing".to_string()))?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != expected_uid
+        || meta.permissions().mode() & 0o777 != 0o600
+        || meta.len() > max_bytes
+    {
+        return Err(CliError::Failed("bundle file metadata invalid".to_string()));
+    }
+    Ok(meta.len())
+}
+
+fn exact_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+}
+
+fn parse_bundle_manifest(
+    bundle_dir: &Path,
+    expected_uid: u32,
+) -> Result<patrol_store::BundleRestoreInput, CliError> {
+    let manifest_path = bundle_dir.join("manifest.json");
+    validate_bundle_file(&manifest_path, expected_uid, 1024 * 1024)?;
+    let manifest_bytes = fs::read(&manifest_path)
+        .map_err(|_| CliError::Failed("manifest unreadable".to_string()))?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|_| CliError::Failed("manifest invalid".to_string()))?;
+    let top = manifest
+        .as_object()
+        .ok_or_else(|| CliError::Failed("manifest invalid".to_string()))?;
+    if !exact_keys(
+        top,
+        &[
+            "format",
+            "schema_version",
+            "database",
+            "key",
+            "evidence",
+            "refs",
+        ],
+    ) || top["format"].as_str() != Some("patrol-bundle-v2")
+        || top["schema_version"].as_i64() != Some(1)
+    {
+        return Err(CliError::Failed("manifest format invalid".to_string()));
+    }
+    let database = top["database"]
+        .as_object()
+        .ok_or_else(|| CliError::Failed("manifest database invalid".to_string()))?;
+    if !exact_keys(database, &["file", "sha256", "size", "schema_version"])
+        || database["file"].as_str() != Some("patrol.db")
+        || database["sha256"].as_str().is_none_or(|s| !is_hex64(s))
+        || database["schema_version"].as_i64().is_none_or(|v| v < 1)
+    {
+        return Err(CliError::Failed("manifest database invalid".to_string()));
+    }
+    let db_size = database["size"]
+        .as_u64()
+        .ok_or_else(|| CliError::Failed("manifest database invalid".to_string()))?;
+    let db_path = bundle_dir.join("patrol.db");
+    let actual_db_size = validate_bundle_file(&db_path, expected_uid, 256 * 1024 * 1024)?;
+    if actual_db_size != db_size {
+        return Err(CliError::Failed(
+            "bundle database size mismatch".to_string(),
+        ));
+    }
+    let (_, db_sha) = sha256_file(&db_path)?;
+    if Some(db_sha.as_str()) != database["sha256"].as_str() {
+        return Err(CliError::Failed(
+            "bundle database digest mismatch".to_string(),
+        ));
+    }
+    let key = top["key"]
+        .as_object()
+        .ok_or_else(|| CliError::Failed("manifest key invalid".to_string()))?;
+    if !exact_keys(key, &["file", "sha256", "size", "kid", "fingerprint"])
+        || key["file"].as_str() != Some("blind.key")
+        || key["size"].as_u64() != Some(32)
+        || key["sha256"].as_str().is_none_or(|s| !is_hex64(s))
+        || key["kid"].as_str().is_none()
+        || key["fingerprint"].as_str().is_none_or(|s| !is_hex16(s))
+    {
+        return Err(CliError::Failed("manifest key invalid".to_string()));
+    }
+    let key_path = bundle_dir.join("blind.key");
+    validate_bundle_file(&key_path, expected_uid, 32)?;
+    let loaded_key = BlindKey::load_from_state_dir(bundle_dir, expected_uid)
+        .map_err(|_| CliError::Failed("bundle blind key invalid".to_string()))?;
+    let fingerprint = key["fingerprint"].as_str().unwrap().to_string();
+    let kid = key["kid"].as_str().unwrap().to_string();
+    if loaded_key.fingerprint() != fingerprint
+        || loaded_key.key_id() != kid
+        || kid != format!("v1:{fingerprint}")
+    {
+        return Err(CliError::Failed(
+            "bundle blind key metadata mismatch".to_string(),
+        ));
+    }
+    let (_, key_sha) = sha256_file(&key_path)?;
+    if Some(key_sha.as_str()) != key["sha256"].as_str() {
+        return Err(CliError::Failed(
+            "bundle blind key digest mismatch".to_string(),
+        ));
+    }
+    let evidence_entries = top["evidence"]
+        .as_array()
+        .ok_or_else(|| CliError::Failed("manifest evidence invalid".to_string()))?;
+    if evidence_entries.len() > 4096 {
+        return Err(CliError::Failed(
+            "manifest evidence exceeds cap".to_string(),
+        ));
+    }
+    let evidence_dir = bundle_dir.join("evidence");
+    let evidence_meta = fs::symlink_metadata(&evidence_dir)
+        .map_err(|_| CliError::Failed("bundle evidence directory missing".to_string()))?;
+    if evidence_meta.file_type().is_symlink()
+        || !evidence_meta.is_dir()
+        || evidence_meta.uid() != expected_uid
+        || evidence_meta.permissions().mode() & 0o777 != 0o700
+    {
+        return Err(CliError::Failed(
+            "bundle evidence directory invalid".to_string(),
+        ));
+    }
+    let mut evidence_files: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_names = std::collections::BTreeSet::new();
+    for entry in evidence_entries {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| CliError::Failed("manifest evidence invalid".to_string()))?;
+        if !exact_keys(obj, &["file", "sha256", "size"]) {
+            return Err(CliError::Failed("manifest evidence invalid".to_string()));
+        }
+        let file = obj["file"]
+            .as_str()
+            .ok_or_else(|| CliError::Failed("manifest evidence invalid".to_string()))?;
+        let Some(name) = file.strip_prefix("evidence/") else {
+            return Err(CliError::Failed("manifest evidence invalid".to_string()));
+        };
+        if !is_hex64(name) || !seen_names.insert(name.to_string()) {
+            return Err(CliError::Failed("manifest evidence invalid".to_string()));
+        }
+        let size = obj["size"]
+            .as_u64()
+            .ok_or_else(|| CliError::Failed("manifest evidence invalid".to_string()))?;
+        let sha = obj["sha256"]
+            .as_str()
+            .ok_or_else(|| CliError::Failed("manifest evidence invalid".to_string()))?;
+        if !is_hex64(sha) || size == 0 || size > 64 * 1024 {
+            return Err(CliError::Failed("manifest evidence invalid".to_string()));
+        }
+        let path = bundle_dir.join(file);
+        let actual = validate_bundle_file(&path, expected_uid, 64 * 1024)?;
+        if actual != size {
+            return Err(CliError::Failed(
+                "bundle evidence size mismatch".to_string(),
+            ));
+        }
+        let (_, digest) = sha256_file(&path)?;
+        if digest != sha {
+            return Err(CliError::Failed(
+                "bundle evidence digest mismatch".to_string(),
+            ));
+        }
+        evidence_files.push((path, name.to_string()));
+    }
+    let dir_entries = fs::read_dir(&evidence_dir)
+        .map_err(|_| CliError::Failed("bundle evidence unreadable".to_string()))?;
+    let mut dir_names = std::collections::BTreeSet::new();
+    for entry in dir_entries {
+        let entry =
+            entry.map_err(|_| CliError::Failed("bundle evidence unreadable".to_string()))?;
+        let entry_name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| CliError::Failed("bundle evidence invalid".to_string()))?;
+        if !dir_names.insert(entry_name) {
+            return Err(CliError::Failed("bundle evidence invalid".to_string()));
+        }
+    }
+    if dir_names != seen_names {
+        return Err(CliError::Failed("bundle evidence set mismatch".to_string()));
+    }
+    let refs = top["refs"]
+        .as_array()
+        .ok_or_else(|| CliError::Failed("manifest refs invalid".to_string()))?;
+    let mut ref_present = std::collections::BTreeMap::new();
+    for entry in refs {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| CliError::Failed("manifest refs invalid".to_string()))?;
+        if !exact_keys(obj, &["ref", "present"]) {
+            return Err(CliError::Failed("manifest refs invalid".to_string()));
+        }
+        let r = obj["ref"]
+            .as_str()
+            .ok_or_else(|| CliError::Failed("manifest refs invalid".to_string()))?;
+        let present = obj["present"]
+            .as_bool()
+            .ok_or_else(|| CliError::Failed("manifest refs invalid".to_string()))?;
+        if !is_hex64(r) || ref_present.insert(r.to_string(), present).is_some() {
+            return Err(CliError::Failed("manifest refs invalid".to_string()));
+        }
+    }
+    let present_set: std::collections::BTreeSet<String> = ref_present
+        .iter()
+        .filter(|(_, present)| **present)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if present_set != seen_names {
+        return Err(CliError::Failed("manifest refs mismatch".to_string()));
+    }
+    Ok(patrol_store::BundleRestoreInput {
+        database_file: db_path,
+        key_file: key_path,
+        key_fingerprint: fingerprint,
+        key_id: kid,
+        evidence_files,
+    })
+}
+
+pub fn backup(
+    ctx: &mut CliContext<'_>,
+    state_dir: &Path,
+    destination: &Path,
+) -> Result<(), CliError> {
+    let uid = ctx.euid;
+    validate_existing_store(state_dir, uid)?;
+    let key = BlindKey::load_from_state_dir(state_dir, uid)
+        .map_err(|_| CliError::Failed("blind key is missing or invalid".to_string()))?;
+    let key_path = state_dir.join("blind.key");
+    let mut raw_key =
+        fs::read(&key_path).map_err(|_| CliError::Failed("blind key is unreadable".to_string()))?;
+    if raw_key.len() != 32 {
+        raw_key.fill(0);
+        return Err(CliError::Failed("blind key length invalid".to_string()));
+    }
+    let fingerprint = key.fingerprint();
+    let kid = key.key_id();
+    let store = open_existing_store(state_dir, ctx.now, uid)?;
+    let result = store
+        .backup_bundle(destination, ctx.now, &raw_key, &fingerprint, &kid)
+        .map_err(map_store_error);
+    raw_key.fill(0);
+    let report = result?;
+    let line = serde_json::json!({
+        "backup": "ok",
+        "schema_version": report.schema_version,
+        "files": report.files,
+        "evidence": report.evidence,
+        "database_bytes": report.database_bytes,
+    })
+    .to_string();
+    crate::write_line(ctx.out, &line)?;
+    crate::write_line(ctx.out, "")
+}
+
+pub fn restore(ctx: &mut CliContext<'_>, bundle: &Path, state_dir: &Path) -> Result<(), CliError> {
+    let uid = ctx.euid;
+    let bundle_abs = normalize_absolute_path(bundle)?;
+    let meta = fs::symlink_metadata(&bundle_abs)
+        .map_err(|_| CliError::Failed("bundle directory missing".to_string()))?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || meta.uid() != uid
+        || meta.permissions().mode() & 0o777 != 0o700
+    {
+        return Err(CliError::Failed(
+            "bundle directory metadata invalid".to_string(),
+        ));
+    }
+    let entries: std::collections::BTreeSet<String> = fs::read_dir(&bundle_abs)
+        .map_err(|_| CliError::Failed("bundle directory unreadable".to_string()))?
+        .map(|entry| {
+            entry
+                .map_err(|_| CliError::Failed("bundle directory unreadable".to_string()))?
+                .file_name()
+                .into_string()
+                .map_err(|_| CliError::Failed("bundle entry invalid".to_string()))
+        })
+        .collect::<Result<_, _>>()?;
+    let expected_entries: std::collections::BTreeSet<String> =
+        ["manifest.json", "patrol.db", "blind.key", "evidence"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    if entries != expected_entries {
+        return Err(CliError::Failed("bundle entry set invalid".to_string()));
+    }
+    let input = parse_bundle_manifest(&bundle_abs, uid)?;
+    let target_abs = normalize_absolute_path(state_dir)?;
+    if target_abs == bundle_abs {
+        return Err(CliError::Failed(
+            "restore target must differ from bundle".to_string(),
+        ));
+    }
+    let canonical_bundle = fs::canonicalize(&bundle_abs)
+        .map_err(|_| CliError::Failed("bundle path invalid".to_string()))?;
+    if let Ok(canonical_target) = fs::canonicalize(&target_abs) {
+        if canonical_target == canonical_bundle
+            || canonical_target.starts_with(&canonical_bundle)
+            || canonical_bundle.starts_with(&canonical_target)
+        {
+            return Err(CliError::Failed(
+                "restore target aliases bundle".to_string(),
+            ));
+        }
+    } else if target_abs.starts_with(&bundle_abs) || bundle_abs.starts_with(&target_abs) {
+        return Err(CliError::Failed(
+            "restore target aliases bundle".to_string(),
+        ));
+    }
+    let report =
+        patrol_store::restore_bundle(&input, &target_abs, ctx.now).map_err(map_store_error)?;
+    let line = serde_json::json!({
+        "restore": "ok",
+        "revoked_sessions": report.revoked_sessions,
+        "revoked_tokens": report.revoked_tokens,
+        "quarantined_outbox": report.quarantined_outbox,
+    })
+    .to_string();
+    crate::write_line(ctx.out, &line)?;
+    crate::write_line(ctx.out, "")
 }
 
 #[cfg(test)]

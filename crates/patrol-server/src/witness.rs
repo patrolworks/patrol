@@ -99,6 +99,15 @@ pub enum PublishOutcome {
     Aborted,
 }
 
+/// Outcome of publishing/verifying the closed v2 ledger bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishOutcomeV2 {
+    Published,
+    ExistingValid,
+    Indeterminate,
+    Aborted,
+}
+
 fn record_checksum(
     dispatch_key: &str,
     execution_id: &str,
@@ -256,11 +265,19 @@ impl EffectWitness {
             }
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).map_err(|_| WitnessError::Io)?;
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != self.uid {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.uid() != self.uid
+                || meta.permissions().mode() & 0o777 != 0o600
+            {
                 return Err(WitnessError::InvalidTemporary);
             }
             fs::remove_file(&path).map_err(|_| WitnessError::Io)?;
             removed += 1;
+        }
+        if removed > 0 {
+            let dir_file = File::open(&dir).map_err(|_| WitnessError::Io)?;
+            dir_file.sync_all().map_err(|_| WitnessError::Io)?;
         }
         Ok(removed)
     }
@@ -423,6 +440,214 @@ impl EffectWitness {
                 match classification {
                     WitnessState::Valid(existing) => Ok(PublishOutcome::ExistingValid(existing)),
                     _ => Ok(PublishOutcome::Indeterminate),
+                }
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&temp_path);
+                Err(WitnessError::Io)
+            }
+        }
+    }
+}
+
+impl EffectWitness {
+    fn ensure_dir_synced(&self) -> Result<PathBuf, WitnessError> {
+        self.validate_state_dir()?;
+        let dir = self.dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => {
+                self.validate_dir_meta(&dir)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(WitnessError::Io),
+                }
+                self.validate_dir_meta(&dir)?;
+                File::open(&self.state_dir)
+                    .map_err(|_| WitnessError::Io)?
+                    .sync_all()
+                    .map_err(|_| WitnessError::Io)?;
+            }
+            Err(_) => return Err(WitnessError::InvalidDirectory),
+        }
+        Ok(dir)
+    }
+
+    fn validate_final_bytes(
+        &self,
+        dispatch_key: &str,
+        expected: &[u8],
+    ) -> Result<Option<Vec<u8>>, WitnessError> {
+        self.validate_state_dir()?;
+        let dir = self.dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => self.validate_dir_meta(&dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(WitnessError::InvalidDirectory),
+        }
+        let path = self.final_path(dispatch_key);
+        let before = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(WitnessError::Io),
+        };
+        if before.file_type().is_symlink()
+            || !before.is_file()
+            || before.permissions().mode() & 0o777 != 0o600
+            || before.uid() != self.uid
+            || before.nlink() != 1
+            || before.len() != expected.len() as u64
+            || before.len() as u64 > MAX_RECORD_BYTES
+        {
+            return Err(WitnessError::InvalidRecord);
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&path)
+            .map_err(|_| WitnessError::Io)?;
+        let after = file.metadata().map_err(|_| WitnessError::Io)?;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || after.nlink() != 1
+            || after.permissions().mode() & 0o777 != 0o600
+            || after.uid() != self.uid
+            || after.len() != before.len()
+        {
+            return Err(WitnessError::InvalidRecord);
+        }
+        let mut bytes = Vec::new();
+        Read::take(&mut file, MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| WitnessError::Io)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(WitnessError::InvalidRecord);
+        }
+        Ok(Some(bytes))
+    }
+
+    fn remove_own_temp_and_sync(&self, dir: &Path, temp_path: &Path) -> Result<(), WitnessError> {
+        let meta = fs::symlink_metadata(temp_path).map_err(|_| WitnessError::Io)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.uid() != self.uid
+            || meta.permissions().mode() & 0o777 != 0o600
+        {
+            return Err(WitnessError::InvalidTemporary);
+        }
+        fs::remove_file(temp_path).map_err(|_| WitnessError::Io)?;
+        File::open(dir)
+            .map_err(|_| WitnessError::Io)?
+            .sync_all()
+            .map_err(|_| WitnessError::Io)?;
+        Ok(())
+    }
+
+    /// Publish closed v2 ledger bytes create-only. Unlike R1, every fsync/cleanup failure is
+    /// surfaced (never ignored); EEXIST only validates exact equality and never overwrites.
+    pub fn publish_v2(
+        &self,
+        dispatch_key: &str,
+        bytes: &[u8],
+        hooks: &dyn EngineHooks,
+    ) -> Result<PublishOutcomeV2, WitnessError> {
+        let decoded =
+            patrol_store::effect::decode_ledger(bytes).map_err(|_| WitnessError::InvalidRecord)?;
+        if decoded.dispatch_key != dispatch_key
+            || bytes.is_empty()
+            || bytes.len() > MAX_RECORD_BYTES as usize
+        {
+            return Err(WitnessError::InvalidRecord);
+        }
+        let dir = self.ensure_dir_synced()?;
+        let final_path = self.final_path(dispatch_key);
+        if let Ok(Some(existing)) = self.validate_final_bytes(dispatch_key, bytes) {
+            return Ok(if existing == bytes {
+                PublishOutcomeV2::ExistingValid
+            } else {
+                PublishOutcomeV2::Indeterminate
+            });
+        }
+        if fs::symlink_metadata(&final_path).is_ok() {
+            return Ok(PublishOutcomeV2::Indeterminate);
+        }
+        let mut temp_path = None;
+        for _ in 0..8 {
+            let suffix = patrol_auth::random_hex_bytes(8).map_err(|_| WitnessError::Io)?;
+            let candidate = dir.join(format!(".tmp-{}-{suffix}", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(O_NOFOLLOW)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    temp_path = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(WitnessError::Io),
+            }
+        }
+        let Some((temp_path, mut file)) = temp_path else {
+            return Err(WitnessError::Io);
+        };
+        let meta = file.metadata().map_err(|_| WitnessError::Io)?;
+        if !meta.is_file()
+            || meta.permissions().mode() & 0o777 != 0o600
+            || meta.nlink() != 1
+            || meta.uid() != self.uid
+        {
+            let _ = fs::remove_file(&temp_path);
+            return Err(WitnessError::InvalidDirectory);
+        }
+        let mid = bytes.len() / 2;
+        if file.write_all(&bytes[..mid]).is_err() || file.flush().is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            return Err(WitnessError::Io);
+        }
+        match hooks.witness_mid_write(&temp_path, &final_path) {
+            HookAction::Continue => {}
+            HookAction::Abort => return Ok(PublishOutcomeV2::Aborted),
+        }
+        if file.write_all(&bytes[mid..]).is_err() || file.sync_all().is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temp_path);
+            return Err(WitnessError::Io);
+        }
+        drop(file);
+        match hooks.witness_before_link(&temp_path, &final_path) {
+            HookAction::Continue => {}
+            HookAction::Abort => return Ok(PublishOutcomeV2::Aborted),
+        }
+        match fs::hard_link(&temp_path, &final_path) {
+            Ok(()) => {
+                match hooks.witness_after_link(&temp_path, &final_path) {
+                    HookAction::Continue => {}
+                    HookAction::Abort => return Ok(PublishOutcomeV2::Aborted),
+                }
+                self.remove_own_temp_and_sync(&dir, &temp_path)?;
+                match hooks.witness_after_dir_sync(&temp_path, &final_path) {
+                    HookAction::Continue => {}
+                    HookAction::Abort => return Ok(PublishOutcomeV2::Aborted),
+                }
+                match self.validate_final_bytes(dispatch_key, bytes)? {
+                    Some(actual) if actual == bytes => Ok(PublishOutcomeV2::Published),
+                    _ => Ok(PublishOutcomeV2::Indeterminate),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing = self.validate_final_bytes(dispatch_key, bytes);
+                self.remove_own_temp_and_sync(&dir, &temp_path)?;
+                match existing {
+                    Ok(Some(actual)) if actual == bytes => Ok(PublishOutcomeV2::ExistingValid),
+                    _ => Ok(PublishOutcomeV2::Indeterminate),
                 }
             }
             Err(_) => {

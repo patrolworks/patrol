@@ -2,6 +2,7 @@
 //! artifacts, selections/approvals, credentials and audit-only denial commits.
 
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
@@ -35,7 +36,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-fn sql_error(error: rusqlite::Error) -> StoreError {
+pub(crate) fn sql_error(error: rusqlite::Error) -> StoreError {
     let extended = error.sqlite_extended_error_code();
     match map_sqlite(error) {
         StoreError::Constraint(message) => match extended {
@@ -102,7 +103,10 @@ fn fetch_card(conn: &Connection, id: &str) -> Result<Option<Card>, StoreError> {
     )
 }
 
-fn fetch_execution(conn: &Connection, id: &str) -> Result<Option<Execution>, StoreError> {
+pub(crate) fn fetch_execution(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<Execution>, StoreError> {
     crate::read::query_optional(
         conn,
         &format!("SELECT {EXECUTION_COLUMNS} FROM executions WHERE id = ?1"),
@@ -120,7 +124,10 @@ fn fetch_request_by_id(conn: &Connection, id: &str) -> Result<Option<RequestReco
     )
 }
 
-fn fetch_outbox_by_id(conn: &Connection, id: &str) -> Result<Option<OutboxEntry>, StoreError> {
+pub(crate) fn fetch_outbox_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<OutboxEntry>, StoreError> {
     crate::read::query_optional(
         conn,
         &format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id = ?1"),
@@ -129,7 +136,7 @@ fn fetch_outbox_by_id(conn: &Connection, id: &str) -> Result<Option<OutboxEntry>
     )
 }
 
-fn fetch_outbox_by_key(
+pub(crate) fn fetch_outbox_by_key(
     conn: &Connection,
     dispatch_key: &str,
 ) -> Result<Option<OutboxEntry>, StoreError> {
@@ -218,7 +225,7 @@ fn id_string_from_row(row: &Row<'_>) -> rusqlite::Result<String> {
     row.get(0)
 }
 
-fn insert_audit(
+pub(crate) fn insert_audit(
     conn: &Connection,
     actor: &ActorContext,
     now: i64,
@@ -260,10 +267,12 @@ fn audit_with_version(audit: &AuditRecord, version: i64) -> AuditRecord {
 /// Typed transaction handle. Constructed only by `Store::write`; it never exposes rusqlite types
 /// and every effect method requires an `AuditRecord` alongside the transaction's `ActorContext`.
 pub struct WriteTxn<'a> {
-    conn: &'a mut Connection,
-    actor: ActorContext,
-    now: i64,
-    failed: bool,
+    pub(crate) conn: &'a mut Connection,
+    pub(crate) actor: ActorContext,
+    pub(crate) now: i64,
+    pub(crate) failed: bool,
+    pub(crate) state_dir: PathBuf,
+    uid: u32,
 }
 
 impl WriteTxn<'_> {
@@ -282,11 +291,19 @@ impl WriteTxn<'_> {
         self.now
     }
 
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub(crate) fn uid(&self) -> u32 {
+        self.uid
+    }
+
     pub fn is_failed(&self) -> bool {
         self.failed
     }
 
-    fn run_op<T>(
+    pub(crate) fn run_op<T>(
         &mut self,
         operation: impl FnOnce(&mut WriteTxn<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
@@ -1038,10 +1055,13 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         outbox: NewOutbox,
     ) -> Result<OutboxEntry, StoreError> {
+        if outbox.effect_type == crate::effect::EFFECT_STRICT_V2 {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         self.run_op(|txn| txn.enqueue_outbox_inner(audit, outbox))
     }
 
-    fn enqueue_outbox_inner(
+    pub(crate) fn enqueue_outbox_inner(
         &mut self,
         audit: &AuditRecord,
         outbox: NewOutbox,
@@ -1093,7 +1113,7 @@ impl WriteTxn<'_> {
         let id: Option<String> = self
             .conn
             .query_row(
-                "SELECT id FROM outbox WHERE status = 'pending' ORDER BY created_at, id LIMIT 1",
+                "SELECT id FROM outbox WHERE status = 'pending' AND effect_type <> 'spec-effect-v2' ORDER BY created_at, id LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -1168,10 +1188,13 @@ impl WriteTxn<'_> {
             .checked_add(lease_ms)
             .ok_or_else(|| validation("lease deadline overflow"))?;
         audit.validate()?;
+        if crate::effect::is_strict_outbox_id(self, outbox_id)? {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         let changed = self
             .conn
             .execute(
-                "UPDATE outbox SET status = 'claimed', claim_id = ?1, claimed_at = ?2, lease_until = ?3, attempts = attempts + 1, updated_at = ?2 WHERE id = ?4 AND status = 'pending'",
+                "UPDATE outbox SET status = 'claimed', claim_id = ?1, claimed_at = ?2, lease_until = ?3, attempts = attempts + 1, updated_at = ?2 WHERE id = ?4 AND status = 'pending' AND effect_type <> 'spec-effect-v2'",
                 params![claim_id, self.now, lease_until, outbox_id],
             )
             .map_err(sql_error)?;
@@ -1205,6 +1228,9 @@ impl WriteTxn<'_> {
         audit.validate()?;
         let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
             .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.effect_type == crate::effect::EFFECT_STRICT_V2 {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         if entry.status != OutboxStatus::Claimed {
             return Err(StoreError::Conflict(
                 "outbox is not in claimed state".to_string(),
@@ -1251,6 +1277,9 @@ impl WriteTxn<'_> {
         audit.validate()?;
         let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
             .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.effect_type == crate::effect::EFFECT_STRICT_V2 {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         if entry.status == OutboxStatus::Uncertain || entry.status == OutboxStatus::Done {
             return Ok(entry);
         }
@@ -1295,6 +1324,9 @@ impl WriteTxn<'_> {
         audit.validate()?;
         let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
             .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.effect_type == crate::effect::EFFECT_STRICT_V2 {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         if let Some(expected) = expected_claim_id {
             if entry.status != OutboxStatus::Claimed || entry.claim_id.as_deref() != Some(expected)
             {
@@ -1347,6 +1379,9 @@ impl WriteTxn<'_> {
         audit.validate()?;
         let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
             .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.effect_type == crate::effect::EFFECT_STRICT_V2 {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         if entry.status == OutboxStatus::Done || entry.status == OutboxStatus::Uncertain {
             return Ok(entry);
         }
@@ -1386,6 +1421,9 @@ impl WriteTxn<'_> {
     ) -> Result<OutboxEntry, StoreError> {
         audit.validate()?;
         let entry = self.verify_current_claim(dispatch_key, claim_id)?;
+        if entry.effect_type == crate::effect::EFFECT_STRICT_V2 {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         let changed = self
             .conn
             .execute(
@@ -1420,6 +1458,9 @@ impl WriteTxn<'_> {
     ) -> Result<OutboxEntry, StoreError> {
         audit.validate()?;
         let entry = self.verify_current_claim(dispatch_key, claim_id)?;
+        if entry.effect_type == crate::effect::EFFECT_STRICT_V2 {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         let changed = self
             .conn
             .execute(
@@ -1449,7 +1490,7 @@ impl WriteTxn<'_> {
         audit.validate()?;
         let ids: Vec<String> = crate::read::query_all(
             self.conn,
-            "SELECT id FROM outbox WHERE status = 'claimed' AND lease_until IS NOT NULL AND lease_until <= ?1 ORDER BY id",
+            "SELECT id FROM outbox WHERE status = 'claimed' AND effect_type <> 'spec-effect-v2' AND lease_until IS NOT NULL AND lease_until <= ?1 ORDER BY id",
             params![self.now],
             id_string_from_row,
         )?;
@@ -1493,6 +1534,9 @@ impl WriteTxn<'_> {
         validate_non_empty("outbox.dispatch_key", dispatch_key)?;
         let entry = fetch_outbox_by_key(self.conn, dispatch_key)?
             .ok_or_else(|| StoreError::NotFound("outbox".to_string()))?;
+        if entry.effect_type == crate::effect::EFFECT_STRICT_V2 {
+            return Err(StoreError::Conflict("strict_effect_required".to_string()));
+        }
         if entry.status != OutboxStatus::Uncertain {
             return Err(StoreError::Conflict(
                 "outbox is not in uncertain state".to_string(),
@@ -1535,7 +1579,7 @@ impl WriteTxn<'_> {
         self.run_op(|txn| txn.insert_artifact_inner(audit, artifact))
     }
 
-    fn insert_artifact_inner(
+    pub(crate) fn insert_artifact_inner(
         &mut self,
         audit: &AuditRecord,
         artifact: NewArtifact,
@@ -2386,6 +2430,7 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         update: ExecutionUpdate,
     ) -> Result<Execution, StoreError> {
+        crate::effect::reject_execution_strict(self, &update.id)?;
         validate_non_empty("execution.id", &update.id)?;
         if update.expected_state.is_terminal() {
             return Err(validation(
@@ -3001,6 +3046,8 @@ impl Store {
         F: FnOnce(&mut WriteTxn<'_>) -> Result<T, StoreError> + Send + 'static,
     {
         actor.validate()?;
+        let state_dir_effect = self.state_dir.clone();
+        let uid_effect = self.uid;
         self.run_writer(move |conn| {
             if !conn.is_autocommit() {
                 return Err(StoreError::Database(
@@ -3014,6 +3061,8 @@ impl Store {
                     actor: actor.clone(),
                     now,
                     failed: false,
+                    state_dir: state_dir_effect.clone(),
+                    uid: uid_effect,
                 };
                 let result = operation(&mut txn);
                 (result, txn.failed)
@@ -3114,6 +3163,8 @@ mod unit_tests {
             actor: actor.clone(),
             now: 0,
             failed: false,
+            state_dir: std::path::PathBuf::new(),
+            uid: 0,
         };
         let caught = catch_unwind(AssertUnwindSafe(|| {
             let _ = txn.run_op::<()>(|_| panic!("operation panic"));
@@ -3134,6 +3185,8 @@ mod unit_tests {
             actor: actor.clone(),
             now: 0,
             failed: false,
+            state_dir: std::path::PathBuf::new(),
+            uid: 0,
         };
         let caught = catch_unwind(AssertUnwindSafe(|| {
             let _ = txn.run_effect(|_| panic!("effect panic"));
