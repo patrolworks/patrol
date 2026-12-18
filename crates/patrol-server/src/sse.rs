@@ -1050,4 +1050,154 @@ mod tests {
             "cancelled body must terminate and drop queued frames, got {polled:?}"
         );
     }
+
+    #[test]
+    fn full_queue_closes_stream_and_resumes_from_last_processed_cursor() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let now = system_now_ms();
+            let temp = TempState::new("queue-full-resume");
+            let (state, raw_session, _session_id) = test_app_state(&temp.root, now);
+            let epoch = state.store.read_view().unwrap().stream_epoch().unwrap();
+            // Commit 4 durable public events directly (no in-memory wake).
+            use patrol_store::{CardKind, NewCard};
+            let store = Arc::clone(&state.store);
+            let card_ids: Vec<String> = (0..4).map(|i| format!("card_qfull_{i}")).collect();
+            let card_ids_write = card_ids.clone();
+            store
+                .write(
+                    ActorContext::new("system", StoreActorKind::System, Origin::System),
+                    now + 1,
+                    move |txn| {
+                        for (i, card_id) in card_ids_write.into_iter().enumerate() {
+                            let audit = AuditRecord::new(
+                                format!("aud-qfull-{i}"),
+                                "card.create",
+                                "card",
+                                "ok",
+                            );
+                            let mut card = NewCard::new(
+                                card_id,
+                                "repo-qfull",
+                                format!("QF{i}"),
+                                CardKind::Card,
+                            );
+                            card.title = "Q".to_string();
+                            card.version = 0;
+                            txn.create_card(&audit, card)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let rows = state
+                .store
+                .read_view()
+                .unwrap()
+                .events_after(0, Some("repo-qfull"), 10)
+                .unwrap();
+            assert_eq!(rows.len(), 4);
+
+            let make_session = || SseSession {
+                raw_token: SecretString::new(raw_session.clone()),
+                user_id: "u-admin".to_string(),
+                role: UserRole::Admin,
+            };
+            // Capacity 2: the connected comment + first event fill the queue; the second event
+            // hits try_send Err and cancels/closes the stream deterministically.
+            let receiver = state.events.subscribe();
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (tx, mut rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
+            let (_disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let task = tokio::spawn(run_stream(
+                Arc::clone(&state),
+                make_session(),
+                EventScope::Repo("repo-qfull".to_string()),
+                0,
+                epoch,
+                receiver,
+                shutdown_rx,
+                tx,
+                disconnect_rx,
+                Arc::clone(&cancelled),
+            ));
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .expect("full-queue stream must terminate")
+                .expect("task join");
+            assert!(cancelled.load(Ordering::SeqCst));
+            let mut first_frames = Vec::new();
+            while let Ok(Ok(frame)) = rx.try_recv() {
+                if let Ok(data) = frame.into_data() {
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    if text.starts_with("id: ") {
+                        first_frames.push(text);
+                    }
+                }
+            }
+            assert_eq!(
+                first_frames.len(),
+                1,
+                "only first event was delivered before queue full"
+            );
+            assert!(first_frames[0].contains("card_qfull_0"));
+            let last_processed_seq = rows[0].seq;
+            // A new stream resuming from the last processed durable seq delivers all remaining
+            // events exactly once (no gap/duplicate).
+            let receiver2 = state.events.subscribe();
+            let (shutdown2, shutdown_rx2) = watch::channel(false);
+            let (tx2, mut rx2) =
+                mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_CHANNEL_CAPACITY);
+            let (_disconnect2, disconnect_rx2) = tokio::sync::oneshot::channel();
+            let cancelled2 = Arc::new(AtomicBool::new(false));
+            let task2 = tokio::spawn(run_stream(
+                Arc::clone(&state),
+                make_session(),
+                EventScope::Repo("repo-qfull".to_string()),
+                last_processed_seq,
+                epoch,
+                receiver2,
+                shutdown_rx2,
+                tx2,
+                disconnect_rx2,
+                cancelled2,
+            ));
+            let mut resumed = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while resumed.len() < 3 && tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(frame))) =
+                    tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await
+                {
+                    if let Ok(data) = frame.into_data() {
+                        let text = String::from_utf8_lossy(&data).to_string();
+                        if text.starts_with("id: ") {
+                            resumed.push(text);
+                        }
+                    }
+                }
+            }
+            let _ = shutdown_tx.send(true);
+            let _ = shutdown2.send(true);
+            let _ = task2.await;
+            assert_eq!(resumed.len(), 3);
+            for (offset, card_id) in card_ids.iter().skip(1).enumerate() {
+                assert!(
+                    resumed[offset].contains(card_id),
+                    "resumed frame {offset} missing {card_id}: {}",
+                    resumed[offset]
+                );
+            }
+            let unique_ids: std::collections::BTreeSet<String> = first_frames
+                .iter()
+                .chain(resumed.iter())
+                .filter_map(|frame| frame.lines().next().map(str::to_string))
+                .collect();
+            assert_eq!(unique_ids.len(), 4, "each durable event delivered once");
+        });
+    }
 }
