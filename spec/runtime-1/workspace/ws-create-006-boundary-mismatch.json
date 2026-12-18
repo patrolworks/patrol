@@ -1,0 +1,52 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-create-006",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.create",
+  "case": "negative",
+  "description": "A local-trusted backend refuses a caller that requires a sandbox boundary; no silent upgrade is claimed.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-create-0006",
+    "op": "workspace.create",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+        "labels": {
+          "card": "r3.1.1"
+        }
+      },
+      "base": {
+        "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+        "branch": "feat/r3.1.1-runtime1-local"
+      },
+      "root_ref": "allowlist-ref-8b9c0d1e",
+      "publish_gate": {
+        "epoch": "pe-0001",
+        "fence": 42,
+        "issued_at_ms": 1765900042000
+      },
+      "required_boundary": "sandbox",
+      "input_fingerprint": "b7625fac0abd08722c8cc308129b9642ccef68a4b32d36b75cd2e9165bd644e2",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-create-0006",
+    "error": {
+      "code": "boundary_mismatch",
+      "retryable": false,
+      "param": "required_boundary"
+    }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    }
+  }
+}

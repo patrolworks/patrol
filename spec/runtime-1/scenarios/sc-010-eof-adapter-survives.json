@@ -1,0 +1,260 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-010",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "EOF kills the adapter only",
+  "description": "A detached turn survives adapter EOF; after reconnect with hello the turn is observable and events resume from the stored cursor.",
+  "prelude": {
+    "owner": "patrol",
+    "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 39
+    },
+    "fence_start": 40,
+    "entities": {
+      "workspaces": [
+        "ws-1a2b3c4d5e6f7a8b"
+      ],
+      "artifacts": [
+        "art-5e6f7a8b9c0d1e2f"
+      ],
+      "turns": []
+    }
+  },
+  "steps": [
+    {
+      "step": 1,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc010-1",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1",
+          "protocol_version": 1
+        }
+      },
+      "capture": [
+        "result.instance_id"
+      ]
+    },
+    {
+      "step": 2,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc010-2",
+        "op": "turn.start",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "dispatch_ref": "dk-0001",
+          "input": {
+            "artifact_id": "art-5e6f7a8b9c0d1e2f",
+            "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+          },
+          "deadline_ms": 30000,
+          "publish_gate": {
+            "epoch": "pe-0001",
+            "fence": 40,
+            "issued_at_ms": 1765900040000
+          },
+          "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "evidence": {
+            "kind": "live-identity",
+            "pgid": 41234,
+            "leader_start": {
+              "mechanism": "starttime",
+              "value": "9876543"
+            }
+          }
+        }
+      }
+    },
+    {
+      "step": 3,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc010-3",
+        "op": "turn.events",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "since_cursor": null,
+          "max_events": 256,
+          "max_bytes": 262144,
+          "deadline_ms": 30000,
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "gap": false,
+          "expired": false,
+          "eof": false
+        }
+      },
+      "capture": [
+        "result.next_cursor"
+      ]
+    },
+    {
+      "step": 4,
+      "action": "inject_fault",
+      "fault": "adapter_eof",
+      "target": "step-3"
+    },
+    {
+      "step": 5,
+      "action": "restart_adapter"
+    },
+    {
+      "step": 6,
+      "action": "effect_completed",
+      "target": "step-2",
+      "note": "the detached turn finished while the adapter was gone"
+    },
+    {
+      "step": 7,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc010-7",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1",
+          "protocol_version": 1
+        }
+      },
+      "capture": [
+        "result.instance_id"
+      ]
+    },
+    {
+      "step": 8,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc010-8",
+        "op": "turn.get",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "exited",
+          "receipt": {
+            "kind": "turn",
+            "receipt_version": 1,
+            "backend": {
+              "name": "local",
+              "version": "0.1.0"
+            },
+            "boundary": "local-trusted",
+            "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+            "turn_id": "turn-3c4d5e6f7a8b9c0d",
+            "request_id": "req-8b9c0d1e2f3a4b5c",
+            "dispatch_ref": "dk-0001",
+            "input_digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+            "artifacts": [
+              {
+                "artifact_id": "art-5e6f7a8b9c0d1e2f",
+                "kind": "input",
+                "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+                "bytes": 43
+              },
+              {
+                "artifact_id": "art-6f7a8b9c0d1e2f3a",
+                "kind": "output",
+                "digest": "8b571df8e3c7122db523036a57f50ae85e7e75b4b0d2d742fac3fd87499a5325",
+                "bytes": 28
+              }
+            ],
+            "outcome": "succeeded",
+            "exit_code": 0,
+            "started_at_ms": 1765900000000,
+            "ended_at_ms": 1765900042000,
+            "provider_proof": {
+              "kind": "process-group",
+              "pgid": 41234,
+              "leader_start": {
+                "mechanism": "starttime",
+                "value": "9876543"
+              },
+              "worktree_ref": "allowlist-ref-8b9c0d1e"
+            }
+          }
+        }
+      }
+    },
+    {
+      "step": 9,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc010-9",
+        "op": "turn.events",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "since_cursor": {
+            "$ref": "step-3.result.next_cursor"
+          },
+          "max_events": 256,
+          "max_bytes": 262144,
+          "deadline_ms": 30000,
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "eof": true,
+          "gap": false
+        }
+      }
+    },
+    {
+      "step": 10,
+      "action": "oracle",
+      "oracle": {
+        "launches": 1,
+        "anchors_for_id": 1,
+        "adapters_started": 2
+      }
+    }
+  ]
+}

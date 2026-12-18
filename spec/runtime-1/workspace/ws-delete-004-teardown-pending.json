@@ -1,0 +1,32 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-delete-004",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.delete",
+  "case": "negative",
+  "description": "Tombstone written but teardown not proven: workspace_unavailable, and the id stays unusable.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-delete-0004",
+    "op": "workspace.delete",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-delete-0004",
+    "error": {
+      "code": "workspace_unavailable",
+      "retryable": false,
+      "param": "workspace_id"
+    }
+  },
+  "notes": "A pending teardown is neither absence nor a completed delete (contract 6.6, 8.3)."
+}

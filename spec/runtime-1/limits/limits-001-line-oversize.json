@@ -1,0 +1,25 @@
+{
+  "schema": "patrol.runtime1.reference.v1",
+  "id": "rt1-limits-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "kind": "framing_case",
+  "description": "A request line above max_line_bytes with an unrecoverable id: oversize with a null-id error and a close.",
+  "case": {
+    "operation": "artifact.put",
+    "raw_line_bytes": 271912,
+    "max_line_bytes": 262144,
+    "recoverable_id": false,
+    "response_envelope": {
+      "v": 1,
+      "id": null,
+      "error": {
+        "code": "oversize",
+        "retryable": false
+      }
+    },
+    "close_connection": true,
+    "caller_action": "re-send as a staging_ref upload or reduce the payload; never assume the put happened"
+  },
+  "notes": "If the id is recoverable the backend MUST echo it instead of null (contract 2.2)."
+}

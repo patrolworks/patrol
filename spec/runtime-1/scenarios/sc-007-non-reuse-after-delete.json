@@ -1,0 +1,185 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-007",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "Non-reuse: a retired workspace id cannot be re-created",
+  "description": "Create with fence 40, delete, then a re-create of the same id with fence 41 is a conflict; a fresh id with fence 42 is accepted.",
+  "prelude": {
+    "owner": "patrol",
+    "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 39
+    },
+    "fence_start": 40,
+    "entities": {
+      "workspaces": [],
+      "artifacts": [],
+      "turns": []
+    }
+  },
+  "steps": [
+    {
+      "step": 1,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc007-1",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1",
+          "protocol_version": 1
+        }
+      },
+      "capture": [
+        "result.instance_id"
+      ]
+    },
+    {
+      "step": 2,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc007-2",
+        "op": "workspace.create",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+            "labels": {
+              "card": "r3.1.1"
+            }
+          },
+          "base": {
+            "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+            "branch": "feat/r3.1.1-runtime1-local"
+          },
+          "root_ref": "allowlist-ref-8b9c0d1e",
+          "publish_gate": {
+            "epoch": "pe-0001",
+            "fence": 40,
+            "issued_at_ms": 1765900040000
+          },
+          "input_fingerprint": "96b6ab609b3e4b701158d49dbae43b4e39566ec1d4cd6957606e818571d1d1fb",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "running"
+        }
+      }
+    },
+    {
+      "step": 3,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc007-3",
+        "op": "workspace.delete",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "deleted": true
+        }
+      }
+    },
+    {
+      "step": 4,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc007-4",
+        "op": "workspace.create",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+            "labels": {
+              "card": "r3.1.1"
+            }
+          },
+          "base": {
+            "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+            "branch": "feat/r3.1.1-runtime1-local"
+          },
+          "root_ref": "allowlist-ref-8b9c0d1e",
+          "publish_gate": {
+            "epoch": "pe-0001",
+            "fence": 41,
+            "issued_at_ms": 1765900041000
+          },
+          "input_fingerprint": "96b6ab609b3e4b701158d49dbae43b4e39566ec1d4cd6957606e818571d1d1fb",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "error": {
+          "code": "conflict",
+          "retryable": false,
+          "param": "workspace_id"
+        }
+      }
+    },
+    {
+      "step": 5,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc007-5",
+        "op": "workspace.create",
+        "params": {
+          "workspace_id": "ws-2b3c4d5e6f7a8b9c",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+            "labels": {
+              "card": "r3.1.1"
+            }
+          },
+          "base": {
+            "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+            "branch": "feat/r3.1.1-runtime1-local"
+          },
+          "root_ref": "allowlist-ref-8b9c0d1e",
+          "publish_gate": {
+            "epoch": "pe-0001",
+            "fence": 42,
+            "issued_at_ms": 1765900042000
+          },
+          "input_fingerprint": "0563de57aa4998556927f5cda0060bdc8b30b903eb5db9e8387e3d319af08d32",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "workspace_id": "ws-2b3c4d5e6f7a8b9c",
+          "state": "running"
+        }
+      }
+    },
+    {
+      "step": 6,
+      "action": "oracle",
+      "oracle": {
+        "recreations": 0,
+        "tombstones_for_id": 1,
+        "workspaces_created": 2
+      }
+    }
+  ]
+}

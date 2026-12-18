@@ -1,0 +1,47 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-get-005",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.get",
+  "case": "positive",
+  "description": "Fence + no anchor + no start after the fence: never_launched, the only kind that permits Retry.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-get-0005",
+    "op": "turn.get",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-4d5e6f7a8b9c0d1e",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "absence_fence": {
+        "epoch": "pe-0001",
+        "window": "closed",
+        "fence": 41,
+        "fenced_at_ms": 1765900300000
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-get-0005",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-4d5e6f7a8b9c0d1e",
+      "state": "absent_authoritative",
+      "absence_kind": "never_launched",
+      "anchor": "absent",
+      "checked_at_ms": 1765900301000
+    }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    }
+  }
+}

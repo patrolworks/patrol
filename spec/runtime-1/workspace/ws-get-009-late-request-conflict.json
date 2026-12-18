@@ -1,0 +1,44 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-get-009",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.get",
+  "case": "negative",
+  "description": "A publish already committed with the same fence: the probe fence is not strictly above the watermark.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-get-0009",
+    "op": "workspace.get",
+    "params": {
+      "workspace_id": "ws-2b3c4d5e6f7a8b9c",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "absence_fence": {
+        "epoch": "pe-0001",
+        "window": "closed",
+        "fence": 41,
+        "fenced_at_ms": 1765900300000
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-get-0009",
+    "error": {
+      "code": "conflict",
+      "retryable": false,
+      "param": "absence_fence"
+    }
+  },
+  "notes": "CAS semantics: only a committed publish is observable, and the probe fence must be strictly above the watermark it advanced; timestamps are never the barrier.",
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 41
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-get-007",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.get",
+  "case": "negative",
+  "description": "Anchor unreadable (IO failure): unknown, no receipt, no redispatch.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-get-0007",
+    "op": "turn.get",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-get-0007",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "state": "unknown"
+    }
+  }
+}

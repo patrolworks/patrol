@@ -1,0 +1,111 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-hello-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "hello",
+  "case": "positive",
+  "description": "Sandbox backend that honestly declares a subset (no workspace.stop, no artifact.list, tighter caps).",
+  "request": {
+    "v": 1,
+    "id": "req-hello-0002",
+    "op": "hello",
+    "params": {}
+  },
+  "response": {
+    "v": 1,
+    "id": "req-hello-0002",
+    "result": {
+      "protocol": "runtime/1",
+      "protocol_version": 1,
+      "backend": {
+        "name": "sandbox-provider",
+        "version": "0.1.9-compat"
+      },
+      "boundary": "sandbox",
+      "instance_id": "inst-b2c3d4e5f6a7",
+      "capabilities": {
+        "hello": {
+          "version": 1,
+          "features": []
+        },
+        "health": {
+          "version": 1,
+          "features": []
+        },
+        "workspace.create": {
+          "version": 1,
+          "features": [
+            "labels",
+            "ownership",
+            "tombstone"
+          ]
+        },
+        "workspace.get": {
+          "version": 1,
+          "features": [
+            "authoritative-absence",
+            "running-evidence"
+          ]
+        },
+        "workspace.delete": {
+          "version": 1,
+          "features": [
+            "tombstone"
+          ]
+        },
+        "artifact.put": {
+          "version": 1,
+          "features": [
+            "digest",
+            "staging-allowlist"
+          ]
+        },
+        "artifact.get": {
+          "version": 1,
+          "features": [
+            "digest"
+          ]
+        },
+        "turn.start": {
+          "version": 1,
+          "features": [
+            "detached",
+            "create-only-marker"
+          ]
+        },
+        "turn.get": {
+          "version": 1,
+          "features": [
+            "authoritative-absence"
+          ]
+        },
+        "turn.events": {
+          "version": 1,
+          "features": [
+            "cursor",
+            "gap-detection"
+          ]
+        }
+      },
+      "limits": {
+        "max_line_bytes": 262144,
+        "max_inflight": 8,
+        "max_events_per_poll": 256,
+        "max_event_bytes": 8192,
+        "max_events_bytes_per_poll": 262144,
+        "max_artifact_bytes": 131072,
+        "max_input_bytes": 131072,
+        "max_list_limit": 256,
+        "default_deadline_ms": 30000,
+        "max_deadline_ms": 300000,
+        "stale_after_ms": 60000,
+        "event_retention_events": 4096,
+        "event_retention_ms": 86400000,
+        "close_grace_ms": 5000,
+        "idle_close_ms": 600000
+      }
+    }
+  },
+  "notes": "Absence in capabilities means 'not supported'. A backend must never list an operation it can only partially serve."
+}
