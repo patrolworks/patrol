@@ -64,9 +64,12 @@ JSONL framing and canonical digests offline as part of `cargo test --workspace -
 ## CI
 
 `.github/workflows/ci.yml` runs the same format, clippy (`-D warnings`), test, build, kernel purity/no_std target check,
-machine-path and gitleaks checks on `ubuntu-latest` and `macos-latest`. The toolchain is pinned to Rust 1.95.0. Gitleaks
-is installed as a pinned, checksum-verified CLI, runs a synthetic self-test, scans the checked-out repository tree and
-scans the PR commits with `gitleaks git` (`fetch-depth: 0`). The CLI version is smoke-tested in CI as well.
+machine-path and gitleaks checks on `ubuntu-latest`. The hosted `macos-latest` job is temporarily disabled by the PM
+decision of 2026-12-18: the matrix still lists the runner and excludes it (`exclude: - os: macos-latest`), so the
+documented shape of the workflow is preserved while only Ubuntu runs. The local macOS gate remains required for every PR
+and hosted macOS is re-enabled in logbook issue `#98`. The toolchain is pinned to Rust 1.95.0. Gitleaks is installed as
+a pinned, checksum-verified CLI, runs a synthetic self-test, scans the checked-out repository tree and scans the PR
+commits with `gitleaks git` (`fetch-depth: 0`). The CLI version is smoke-tested in CI as well.
 
 ## Kernel purity
 
