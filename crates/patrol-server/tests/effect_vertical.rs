@@ -686,7 +686,6 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
         assert_eq!(bad_done.json()["error"]["code"], "evidence_insufficient");
 
         write_prepared_ledger(&prepared);
-        let files_before_done = fs::read_dir(state.join("fake-effects")).unwrap().count();
         let dispatch_key = prepared.dispatch_key.clone();
         let execution_id = prepared.execution_id.clone();
         let ledger_sha = prepared.sha256.clone();
@@ -711,11 +710,13 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
         let good = good_done.json();
         assert_eq!(good["resolution"], "done");
         assert_eq!(good["status"], "confirmed");
+        // B1: blocked-by-uncertain active round is unblocked with CAS and settled via settler .2.
+        assert_eq!(good["card"]["state"], "running", "{good}");
         assert!(!good_done.body_text().contains("confirmed real ledger"));
         for canary in ["exec_", "out_", "dispatch", "patrol-spec-effect", "outbox"] {
             assert!(!good_done.body_text().contains(canary));
         }
-        // Ack-lost replay returns the same projection before CAS and adds no extra effect audit.
+        // Ack-lost replay is reprojected without CAS/effect and creates no extra effect audit.
         let replay = admin_request(
             addr,
             "POST",
@@ -731,7 +732,10 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
             })),
         );
         assert_eq!(replay.status, 200, "{}", replay.body_text());
-        assert_eq!(replay.json(), good);
+        let replayed = replay.json();
+        assert_eq!(replayed["resolution"], "done");
+        assert_eq!(replayed["status"], "confirmed");
+        assert_eq!(replayed["request_id"], "resolve-done-good");
         let mismatch = admin_request(
             addr,
             "POST",
@@ -748,6 +752,21 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
         );
         assert_eq!(mismatch.status, 409);
         assert!(mismatch.body_text().contains("request_mismatch"));
+        // The round advances through review to reveal/awaiting-approval after admin Done.
+        let mut revealed = None;
+        for _ in 0..400 {
+            let body = get(addr, &admin, &format!("/api/cards/{card_id}")).json();
+            if body["card"]["state"] == "awaiting-approval" && body["blind"] == false {
+                revealed = Some(body);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            revealed.is_some(),
+            "admin Done did not advance the active round to reveal"
+        );
+        assert_eq!(revealed.unwrap()["decision"]["winner"]["slot"], "B");
         server.shutdown().await;
 
         let after_meta = fs::symlink_metadata(&final_path).unwrap();
@@ -758,10 +777,18 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
         let execution = view.execution_by_id(&execution_id).unwrap().unwrap();
-        assert!(matches!(
-            execution.state,
-            ExecState::Accepted | ExecState::Failed
-        ));
+        assert_eq!(execution.state, ExecState::Accepted);
+        let receipt = view
+            .receipt_by_execution(&execution_id)
+            .unwrap()
+            .expect("B1: admin Done active round must materialize producer receipt");
+        assert_eq!(receipt.status, "succeeded");
+        let card = view.card_by_id(&card_id).unwrap().unwrap();
+        assert_eq!(card.state, patrol_store::CardState::AwaitingApproval);
+        let selections = view.selections_for_card(&card_id).unwrap();
+        assert_eq!(selections.len(), 1);
+        assert!(!view.scores_by_card(&card_id).unwrap().is_empty());
+        assert_eq!(view.executions_by_card(&card_id).unwrap().len(), 6);
         let outbox = view.outbox_by_dispatch_key(&dispatch_key).unwrap().unwrap();
         assert_eq!(outbox.status, OutboxStatus::Done);
         let audit = view.audit_entries().unwrap();
@@ -770,6 +797,10 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
                 .iter()
                 .filter(|e| e.action == "effect.resolve.done")
                 .count(),
+            1
+        );
+        assert_eq!(
+            audit.iter().filter(|e| e.action == "card.unblock").count(),
             1
         );
         assert!(audit.iter().any(|e| e.action == "effect.resolve.denied"));
@@ -784,16 +815,25 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
         assert!(audit
             .iter()
             .all(|e| e.action != "effect.confirmed" || e.reason.is_none()));
-        // No second final file was published.
+        // Original final was never republished; new round effects each have one unique final.
+        let mut final_names = std::collections::BTreeSet::new();
+        let mut done_execs = 0usize;
+        for exec in view.executions_by_card(&card_id).unwrap() {
+            let ob = view
+                .outbox_by_dispatch_key(&exec.dispatch_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(ob.effect_type, EFFECT_STRICT_V2);
+            assert_eq!(ob.status, OutboxStatus::Done);
+            done_execs += 1;
+            let name = patrol_store::sha256_hex(exec.dispatch_key.as_bytes());
+            assert!(final_names.insert(name));
+        }
         let files: Vec<_> = fs::read_dir(state.join("fake-effects"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
-        assert_eq!(
-            files.len(),
-            files_before_done,
-            "admin Done must never publish an additional final"
-        );
+        assert_eq!(files.len(), done_execs);
     });
 }
 

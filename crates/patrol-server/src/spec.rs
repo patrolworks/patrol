@@ -3321,6 +3321,25 @@ pub fn stop_spec_txn(
     Ok(updated)
 }
 
+/// Unblock a card that was moved to `blocked` only because a strict effect became uncertain,
+/// returning it to `running` with CAS/version increment before applying the `.2` settler in the
+/// same admin-resolution WriteTxn.
+pub fn unblock_spec_txn(txn: &mut WriteTxn<'_>, card: &Card) -> Result<Card, SpecError> {
+    if card.state != CardState::Blocked
+        || !matches!(card.stage, Some(Stage::Spec) | Some(Stage::SpecReview))
+    {
+        return Err(SpecError::Conflict("invalid_transition".to_string()));
+    }
+    card_update_spec(
+        txn,
+        card,
+        CardState::Running,
+        card.stage.unwrap_or(Stage::Spec),
+        card.attempt,
+        "card.unblock",
+    )
+}
+
 pub fn approve_spec_txn(
     txn: &mut WriteTxn<'_>,
     card: &Card,

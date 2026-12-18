@@ -5030,13 +5030,22 @@ fn handle_spec_admin_outbox(
                         .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
                     let current_ctx =
                         spec::load_context(txn, &current, key).map_err(map_spec_to_store)?;
-                    let active_round = current.state == CardState::Running
+                    // A normal card blocked solely by an uncertain strict effect is still an
+                    // active round (stage spec/spec-review, no decision): unblock with CAS and
+                    // apply the `.2` settler in this same WriteTxn. Restored installations stay
+                    // recovery-only and stopped/revealed rounds use late confirmation only.
+                    let restored = txn.is_restore_quarantined()?;
+                    let active_round = !restored
                         && matches!(
                             current.stage,
                             Some(StoreStage::Spec) | Some(StoreStage::SpecReview)
                         )
-                        && current_ctx.decision.is_none();
+                        && current_ctx.decision.is_none()
+                        && matches!(current.state, CardState::Running | CardState::Blocked);
                     let event = if active_round {
+                        if current.state == CardState::Blocked {
+                            spec::unblock_spec_txn(txn, &current).map_err(map_spec_to_store)?;
+                        }
                         spec::settle_spec_execution(
                             txn,
                             &current.id,
