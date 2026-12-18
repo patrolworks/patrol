@@ -22,7 +22,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS hosted CI temporarily disabled by PM decision 2026-12-18; local macOS gate remains required; re-enable follow-up logbook issue #98
         os: [ubuntu-latest, macos-latest]
+        exclude:
+          - os: macos-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
