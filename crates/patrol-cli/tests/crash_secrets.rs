@@ -1439,7 +1439,7 @@ fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
 struct Canary {
     name: &'static str,
     variants: Vec<(&'static str, Vec<u8>)>,
-    raw_db_variants: Vec<(&'static str, Vec<u8>)>,
+    token_hash_exception: bool,
 }
 
 fn build_canary(
@@ -1483,19 +1483,10 @@ fn build_canary(
     for (label, bytes) in extra {
         push(label, bytes.clone());
     }
-    let raw_db_variants = if allow_token_hash {
-        variants
-            .iter()
-            .filter(|(label, _)| *label != "sha256_lower")
-            .cloned()
-            .collect()
-    } else {
-        variants.clone()
-    };
     Canary {
         name,
         variants,
-        raw_db_variants,
+        token_hash_exception: allow_token_hash,
     }
 }
 
@@ -1507,22 +1498,16 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[must_use]
-fn scan_bytes(
+fn scan_variants(
     label: &str,
     bytes: &[u8],
     canaries: &[Canary],
-    raw_db: bool,
-    allow_variant: Option<(&str, &str)>,
+    skip: impl Fn(&Canary, &str) -> bool,
 ) -> Vec<String> {
     let mut hits = Vec::new();
     for canary in canaries {
-        let variants = if raw_db {
-            &canary.raw_db_variants
-        } else {
-            &canary.variants
-        };
-        for (kind, variant) in variants {
-            if allow_variant == Some((canary.name, *kind)) {
+        for (kind, variant) in &canary.variants {
+            if skip(canary, kind) {
                 continue;
             }
             if contains_bytes(bytes, variant) {
@@ -1537,13 +1522,53 @@ fn scan_bytes(
     hits
 }
 
-fn assert_bytes_clean(label: &str, bytes: &[u8], canaries: &[Canary], raw_db: bool) {
-    let hits = scan_bytes(label, bytes, canaries, raw_db, None);
+#[must_use]
+fn scan_bytes(
+    label: &str,
+    bytes: &[u8],
+    canaries: &[Canary],
+    allow_variant: Option<(&str, &str)>,
+) -> Vec<String> {
+    scan_variants(label, bytes, canaries, |canary, kind| {
+        allow_variant == Some((canary.name, kind))
+    })
+}
+
+/// Raw DB/WAL/SHM bytes legitimately contain the design-authorized `tokens.token_hash` /
+/// `sessions.session_hash` values (SHA-256 lower of PAT/session), which cannot be attributed to
+/// a column while scanning raw pages. Skip ONLY that variant for those canaries here; the same
+/// sha256 is scanned for every other surface and every other logical table/field (including
+/// outbox) with per-column/record exceptions in the logical scan below.
+#[must_use]
+fn scan_raw_db_bytes(label: &str, bytes: &[u8], canaries: &[Canary]) -> Vec<String> {
+    scan_variants(label, bytes, canaries, |canary, kind| {
+        canary.token_hash_exception && kind == "sha256_lower"
+    })
+}
+
+fn assert_bytes_clean(label: &str, bytes: &[u8], canaries: &[Canary]) {
+    let hits = scan_bytes(label, bytes, canaries, None);
+    assert!(hits.is_empty(), "{hits:#?}");
+}
+
+fn assert_raw_db_clean(label: &str, bytes: &[u8], canaries: &[Canary]) {
+    let hits = scan_raw_db_bytes(label, bytes, canaries);
     assert!(hits.is_empty(), "{hits:#?}");
 }
 
 fn assert_text_clean(label: &str, text: &str, canaries: &[Canary]) {
-    assert_bytes_clean(label, text.as_bytes(), canaries, false);
+    assert_bytes_clean(label, text.as_bytes(), canaries);
+}
+
+fn assert_text_fields_clean<'a>(
+    table: &str,
+    id: &str,
+    fields: impl IntoIterator<Item = (&'a str, &'a str)>,
+    canaries: &[Canary],
+) {
+    for (field, value) in fields {
+        assert_text_clean(&format!("{table}.{field}[{id}]"), value, canaries);
+    }
 }
 fn assert_bytes_clean_allow_variant(
     label: &str,
@@ -1578,13 +1603,9 @@ fn scan_json_value(
         }
     }
     match value {
-        serde_json::Value::String(text) => scan_bytes(
-            &format!("{label}.{path}"),
-            text.as_bytes(),
-            canaries,
-            false,
-            None,
-        ),
+        serde_json::Value::String(text) => {
+            scan_bytes(&format!("{label}.{path}"), text.as_bytes(), canaries, None)
+        }
         serde_json::Value::Object(map) => {
             let mut hits = Vec::new();
             for (key, child) in map {
@@ -1604,7 +1625,6 @@ fn scan_json_value(
                     &format!("{label}.{child_path}.key"),
                     key.as_bytes(),
                     canaries,
-                    false,
                     None,
                 ));
             }
@@ -1641,7 +1661,6 @@ fn scan_http_response(
                     &format!("{label}.header.set-cookie"),
                     value.as_bytes(),
                     canaries,
-                    false,
                     Some((canary_name, "raw")),
                 ));
                 continue;
@@ -1651,7 +1670,6 @@ fn scan_http_response(
             &format!("{label}.header.{name}"),
             value.as_bytes(),
             canaries,
-            false,
             None,
         ));
     }
@@ -1669,7 +1687,6 @@ fn scan_http_response(
             &format!("{label}.body"),
             &response.body,
             canaries,
-            false,
             None,
         ));
     }
@@ -1740,8 +1757,8 @@ fn canary_scanner_positive_control_fixture() {
     let db_bytes = fs::read(state.join("patrol.db")).unwrap();
     let wal_path = state.join("patrol.db-wal");
     let wal_bytes = fs::read(&wal_path).unwrap_or_default();
-    let db_hits = scan_bytes("positive.db", &db_bytes, &canaries, false, None);
-    let wal_hits = scan_bytes("positive.wal", &wal_bytes, &canaries, false, None);
+    let db_hits = scan_bytes("positive.db", &db_bytes, &canaries, None);
+    let wal_hits = scan_bytes("positive.wal", &wal_bytes, &canaries, None);
     assert!(
         !db_hits.is_empty() || !wal_hits.is_empty(),
         "canary scanner did not find planted DB/WAL canary"
@@ -1749,14 +1766,7 @@ fn canary_scanner_positive_control_fixture() {
     drop(store);
     let db_after_drop = fs::read(state.join("patrol.db")).unwrap();
     assert!(
-        !scan_bytes(
-            "positive.db.after_drop",
-            &db_after_drop,
-            &canaries,
-            false,
-            None
-        )
-        .is_empty()
+        !scan_bytes("positive.db.after_drop", &db_after_drop, &canaries, None).is_empty()
             || !wal_hits.is_empty(),
         "planted canary must be found in DB/WAL"
     );
@@ -1769,7 +1779,7 @@ fn canary_scanner_positive_control_fixture() {
     .unwrap();
     let log_bytes = fs::read(&log_file).unwrap();
     assert!(
-        !scan_bytes("positive.log", &log_bytes, &canaries, false, None).is_empty(),
+        !scan_bytes("positive.log", &log_bytes, &canaries, None).is_empty(),
         "scanner missed planted log canary"
     );
     let child = Command::new("sh")
@@ -1779,7 +1789,7 @@ fn canary_scanner_positive_control_fixture() {
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(
-        !scan_bytes("positive.stdout", &output.stdout, &canaries, false, None).is_empty(),
+        !scan_bytes("positive.stdout", &output.stdout, &canaries, None).is_empty(),
         "scanner missed planted stdout canary"
     );
     // Real Daemon log path positive: captured log is non-empty with real server output both
@@ -1813,7 +1823,6 @@ fn canary_scanner_positive_control_fixture() {
             "positive.daemon-log-path",
             captured_log.as_bytes(),
             &canaries,
-            false,
             None
         )
         .is_empty(),
@@ -1822,14 +1831,7 @@ fn canary_scanner_positive_control_fixture() {
     // Real argv surface positive: planted canary in argv text is detected by the same scanner.
     let planted_argv = format!("patrol add --token-file {canary_text}");
     assert!(
-        !scan_bytes(
-            "positive.argv",
-            planted_argv.as_bytes(),
-            &canaries,
-            false,
-            None
-        )
-        .is_empty(),
+        !scan_bytes("positive.argv", planted_argv.as_bytes(), &canaries, None).is_empty(),
         "argv scanner must detect planted canary"
     );
     // Variant coverage: base64 padded/unpadded/url, percent, sha256 and HMAC representations
@@ -1854,19 +1856,59 @@ fn canary_scanner_positive_control_fixture() {
             .find(|(kind, _)| *kind == label)
             .unwrap_or_else(|| panic!("missing variant label {label}"));
         assert!(
-            !scan_bytes("positive.variant", variant, &variant_canaries, false, None).is_empty(),
+            !scan_bytes("positive.variant", variant, &variant_canaries, None).is_empty(),
             "scanner missed variant {label}"
         );
     }
+    // Raw DB scan keeps every non-authorized variant for PAT/session canaries; only their
+    // sha256_lower token/session hash value is skipped in raw bytes (and still scanned by the
+    // all-fields logical/full scanner with a per-column/record exception).
+    let token_variant_canary = build_canary(
+        "raw_db_token",
+        vec![0xfa, 0xfe, 0x00, 0x11, 0x22],
+        &positive_hmac_key,
+        true,
+        &[],
+    );
+    let token_variant_canaries = vec![token_variant_canary.clone()];
+    for label in ["raw", "hex_lower", "base64", "base64url", "hmac_lower"] {
+        let (_, variant) = token_variant_canary
+            .variants
+            .iter()
+            .find(|(kind, _)| *kind == label)
+            .unwrap_or_else(|| panic!("missing variant label {label}"));
+        assert!(
+            !scan_raw_db_bytes("positive.raw_db_variant", variant, &token_variant_canaries)
+                .is_empty(),
+            "raw DB scanner missed non-authorized variant {label}"
+        );
+    }
+    let (_, token_sha) = token_variant_canary
+        .variants
+        .iter()
+        .find(|(kind, _)| *kind == "sha256_lower")
+        .expect("token sha256_lower variant");
+    assert!(
+        scan_raw_db_bytes(
+            "positive.raw_db_token_sha",
+            token_sha,
+            &token_variant_canaries
+        )
+        .is_empty(),
+        "raw DB token sha256 exception must skip only the authorized hash value"
+    );
+    assert!(
+        !scan_bytes(
+            "positive.logical_token_sha",
+            token_sha,
+            &token_variant_canaries,
+            None
+        )
+        .is_empty(),
+        "all-fields scanner must still detect token sha256_lower"
+    );
     // Clean buffer produces no false positive.
-    assert!(scan_bytes(
-        "clean",
-        b"clean content without canaries",
-        &canaries,
-        false,
-        None
-    )
-    .is_empty());
+    assert!(scan_bytes("clean", b"clean content without canaries", &canaries, None).is_empty());
 }
 
 #[test]
@@ -2242,14 +2284,14 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         String::from_utf8_lossy(&captured_cli_argv).lines().next() == Some("add"),
         "real CLI argv capture missing first arg"
     );
-    assert_bytes_clean("real_cli_argv", &captured_cli_argv, &canaries, false);
+    assert_bytes_clean("real_cli_argv", &captured_cli_argv, &canaries);
 
     // Live process argv (ps) and server log surfaces.
     let ps_out = Command::new("ps")
         .args(["-p", &daemon.pid().to_string(), "-o", "command="])
         .output()
         .expect("ps");
-    assert_bytes_clean("daemon_argv", &ps_out.stdout, &canaries, false);
+    assert_bytes_clean("daemon_argv", &ps_out.stdout, &canaries);
     assert!(
         String::from_utf8_lossy(&ps_out.stdout).contains("patrol-server"),
         "ps must expose the real daemon argv for scanning"
@@ -2263,7 +2305,7 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     for name in ["patrol.db", "patrol.db-wal", "patrol.db-shm"] {
         let path = state.join(name);
         if let Ok(bytes) = fs::read(&path) {
-            assert_bytes_clean(&format!("live.{name}"), &bytes, &canaries, true);
+            assert_raw_db_clean(&format!("live.{name}"), &bytes, &canaries);
             live_scanned += 1;
         }
     }
@@ -2274,7 +2316,7 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
             let path = entry.path();
             if path.is_file() {
                 let bytes = fs::read(&path).unwrap();
-                assert_bytes_clean("fake-effects", &bytes, &canaries, false);
+                assert_bytes_clean("fake-effects", &bytes, &canaries);
             }
         }
     }
@@ -2322,7 +2364,11 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         ("admin_key", "raw"),
     );
 
-    // Logical store scan: exceptions materialized by column/record; scan every other field.
+    // Logical store scan: every text/BLOB field of every row in every applicable logical table
+    // is scanned. The only authorized hash-column exceptions are materialized per column/record
+    // here (tokens.token_hash and sessions.session_hash), never by a global variant filter; all
+    // other fields (including outbox.payload/result and every other table) are scanned for all
+    // variants, including sha256_lower of PATs/sessions.
     let store = Store::open(PatrolStoreConfig::new(&state), now_ms()).unwrap();
     let view = store.read_view().unwrap();
     let mut all_users = view.users().unwrap();
@@ -2330,127 +2376,414 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     for user in &all_users {
         if user.id == canary_user_id {
             has_canary_user = true;
-            assert!(user.password_hash().starts_with("$argon2id$"));
-            let hits = scan_bytes(
-                "users.password_hash",
-                user.password_hash().as_bytes(),
-                &canaries,
-                false,
-                None,
+            assert!(
+                user.password_hash().starts_with("$argon2id$"),
+                "canary user password_hash must remain PHC argon2id"
             );
-            assert!(hits.is_empty(), "{hits:#?}");
         }
-        for field in [
-            user.id.as_str(),
-            user.username.as_str(),
-            &format!("{:?}", user.role),
-        ] {
-            assert_text_clean("users.field", field, &canaries);
-        }
+        assert_text_fields_clean(
+            "users",
+            &user.id,
+            [
+                ("id", user.id.as_str()),
+                ("username", user.username.as_str()),
+                ("password_hash", user.password_hash()),
+                ("role", user.role.as_str()),
+            ],
+            &canaries,
+        );
     }
     assert!(has_canary_user);
-    // Ensure no unexpected extra users beyond fixture + created canary user.
     all_users.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let expected_tokens = [
+        ("admin_pat", admin_pat.as_str()),
+        ("cli_pat", raw_pat_line.as_str()),
+        ("admin_created_pat", created_pat.as_str()),
+    ];
+    let expected_sessions = [("session_token", raw_session.as_str())];
+    let mut seen_token_ids = std::collections::BTreeSet::new();
+    let mut seen_session_ids = std::collections::BTreeSet::new();
     for user in &all_users {
         for session in view.sessions_for_user(&user.id).unwrap() {
-            assert_text_clean("sessions.id", &session.id, &canaries);
-            assert_text_clean("sessions.user_id", &session.user_id, &canaries);
+            assert_text_fields_clean(
+                "sessions",
+                &session.id,
+                [
+                    ("id", session.id.as_str()),
+                    ("user_id", session.user_id.as_str()),
+                ],
+                &canaries,
+            );
+            assert!(
+                seen_session_ids.insert(session.id.clone()),
+                "duplicate session row id {}",
+                session.id
+            );
         }
         for token in view.tokens_for_user(&user.id).unwrap() {
-            assert_text_clean("tokens.label", &token.label, &canaries);
-            assert_text_clean("tokens.user_id", &token.user_id, &canaries);
+            assert_text_fields_clean(
+                "tokens",
+                &token.id,
+                [
+                    ("id", token.id.as_str()),
+                    ("user_id", token.user_id.as_str()),
+                    ("label", token.label.as_str()),
+                ],
+                &canaries,
+            );
+            assert!(
+                seen_token_ids.insert(token.id.clone()),
+                "duplicate token row id {}",
+                token.id
+            );
         }
+    }
+    assert_eq!(
+        seen_token_ids.len(),
+        expected_tokens.len(),
+        "unexpected token row count; every token row must be covered by an authorized record"
+    );
+    assert_eq!(
+        seen_session_ids.len(),
+        expected_sessions.len(),
+        "unexpected session row count; every session row must be covered by an authorized record"
+    );
+    let mut authorized_token_rows = std::collections::BTreeSet::new();
+    for (canary_name, raw) in expected_tokens {
+        let hash = patrol_auth::hash_token(raw);
+        let hits = scan_bytes(
+            &format!("tokens.token_hash[{canary_name}]"),
+            hash.as_bytes(),
+            &canaries,
+            Some((canary_name, "sha256_lower")),
+        );
+        assert!(hits.is_empty(), "{hits:#?}");
+        let token = view
+            .token_by_hash(&hash)
+            .unwrap()
+            .unwrap_or_else(|| panic!("authorized token_hash row missing for {canary_name}"));
+        assert!(
+            seen_token_ids.contains(&token.id),
+            "authorized token_hash must belong to an enumerated token row"
+        );
+        assert!(
+            authorized_token_rows.insert(token.id.clone()),
+            "one token row cannot be authorized for two hashes"
+        );
+    }
+    let mut authorized_session_rows = std::collections::BTreeSet::new();
+    for (canary_name, raw) in expected_sessions {
+        let hash = patrol_auth::hash_token(raw);
+        let hits = scan_bytes(
+            &format!("sessions.session_hash[{canary_name}]"),
+            hash.as_bytes(),
+            &canaries,
+            Some((canary_name, "sha256_lower")),
+        );
+        assert!(hits.is_empty(), "{hits:#?}");
+        let session = view
+            .session_by_hash(&hash)
+            .unwrap()
+            .unwrap_or_else(|| panic!("authorized session_hash row missing for {canary_name}"));
+        assert!(
+            seen_session_ids.contains(&session.id),
+            "authorized session_hash must belong to an enumerated session row"
+        );
+        assert!(
+            authorized_session_rows.insert(session.id.clone()),
+            "one session row cannot be authorized for two hashes"
+        );
+    }
+
+    for user in &all_users {
         for request in view.requests_by_actor(&user.id).unwrap() {
-            for field in [
-                request.id.as_str(),
-                request.actor_id.as_str(),
-                request.request_id.as_str(),
-                request.payload_sha256.as_str(),
-                request.action.as_str(),
-                request.payload.as_str(),
-                request.result.as_deref().unwrap_or(""),
-                request.status.as_str(),
-                &format!("{:?}", request.origin),
-            ] {
-                assert_text_clean("requests.field", field, &canaries);
-            }
-            if let Some(card_id) = &request.card_id {
-                assert_text_clean("requests.card_id", card_id, &canaries);
-            }
+            let card_id = request.card_id.as_deref().unwrap_or("");
+            let result = request.result.as_deref().unwrap_or("");
+            assert_text_fields_clean(
+                "requests",
+                &request.id,
+                [
+                    ("id", request.id.as_str()),
+                    ("actor_id", request.actor_id.as_str()),
+                    ("request_id", request.request_id.as_str()),
+                    ("payload_sha256", request.payload_sha256.as_str()),
+                    ("card_id", card_id),
+                    ("action", request.action.as_str()),
+                    ("payload", request.payload.as_str()),
+                    ("result", result),
+                    ("status", request.status.as_str()),
+                    ("origin", request.origin.as_str()),
+                ],
+                &canaries,
+            );
         }
     }
     for entry in view.audit_entries().unwrap() {
-        for field in [
-            entry.id.as_str(),
-            entry.actor_id.as_str(),
-            entry.action.as_str(),
-            entry.target_type.as_str(),
-            entry.target_id.as_deref().unwrap_or(""),
-            entry.repo.as_deref().unwrap_or(""),
-            entry.request_id.as_deref().unwrap_or(""),
-            entry.result.as_str(),
-            entry.reason.as_deref().unwrap_or(""),
-            entry.session_or_token_id.as_deref().unwrap_or(""),
-            &format!("{:?}", entry.origin),
-        ] {
-            assert_text_clean("audit_log.field", field, &canaries);
-        }
+        let session_or_token_id = entry.session_or_token_id.as_deref().unwrap_or("");
+        let target_id = entry.target_id.as_deref().unwrap_or("");
+        let repo = entry.repo.as_deref().unwrap_or("");
+        let request_id = entry.request_id.as_deref().unwrap_or("");
+        let reason = entry.reason.as_deref().unwrap_or("");
+        assert_text_fields_clean(
+            "audit_log",
+            &entry.id,
+            [
+                ("id", entry.id.as_str()),
+                ("actor_id", entry.actor_id.as_str()),
+                ("actor_kind", entry.actor_kind.as_str()),
+                ("session_or_token_id", session_or_token_id),
+                ("action", entry.action.as_str()),
+                ("target_type", entry.target_type.as_str()),
+                ("target_id", target_id),
+                ("repo", repo),
+                ("request_id", request_id),
+                ("result", entry.result.as_str()),
+                ("reason", reason),
+                ("origin", entry.origin.as_str()),
+            ],
+            &canaries,
+        );
     }
+    let mut seen_artifact_ids = std::collections::BTreeSet::new();
     for card_row in view.cards_by_repo("repo").unwrap() {
-        for field in [
-            card_row.id.as_str(),
-            card_row.repo.as_str(),
-            card_row.key.as_str(),
-            card_row.title.as_str(),
-            card_row.payload.as_str(),
-            card_row.created_by.as_str(),
-        ] {
-            assert_text_clean("cards.field", field, &canaries);
-        }
-        for execution in view.executions_by_card(&card_row.id).unwrap() {
-            for field in [
-                execution.id.as_str(),
-                execution.card_id.as_str(),
-                execution.dispatch_key.as_str(),
-                execution.slot.as_str(),
-                execution.harness.as_str(),
-                execution.model.as_str(),
-            ] {
-                assert_text_clean("executions.field", field, &canaries);
+        let parent_id = card_row.parent_id.as_deref().unwrap_or("");
+        let stage = card_row.stage.map(|value| value.as_str()).unwrap_or("");
+        let workflow = card_row.workflow.as_deref().unwrap_or("");
+        assert_text_fields_clean(
+            "cards",
+            &card_row.id,
+            [
+                ("id", card_row.id.as_str()),
+                ("repo", card_row.repo.as_str()),
+                ("key", card_row.key.as_str()),
+                ("parent_id", parent_id),
+                ("kind", card_row.kind.as_str()),
+                ("title", card_row.title.as_str()),
+                ("state", card_row.state.as_str()),
+                ("stage", stage),
+                ("workflow", workflow),
+                ("payload", card_row.payload.as_str()),
+                ("created_by", card_row.created_by.as_str()),
+            ],
+            &canaries,
+        );
+        let executions = view.executions_by_card(&card_row.id).unwrap();
+        for execution in &executions {
+            let result_status = execution.result_status.as_deref().unwrap_or("");
+            let candidate_sha = execution.candidate_sha.as_deref().unwrap_or("");
+            assert_text_fields_clean(
+                "executions",
+                &execution.id,
+                [
+                    ("id", execution.id.as_str()),
+                    ("card_id", execution.card_id.as_str()),
+                    ("stage", execution.stage.as_str()),
+                    ("slot", execution.slot.as_str()),
+                    ("harness", execution.harness.as_str()),
+                    ("model", execution.model.as_str()),
+                    ("result_status", result_status),
+                    ("candidate_sha", candidate_sha),
+                    ("state", execution.state.as_str()),
+                    ("dispatch_key", execution.dispatch_key.as_str()),
+                ],
+                &canaries,
+            );
+            for meta in view.artifacts_for_execution(&execution.id).unwrap() {
+                if seen_artifact_ids.insert(meta.id.clone()) {
+                    let exec_id = meta.execution_id.as_deref().unwrap_or("");
+                    assert_text_fields_clean(
+                        "artifacts",
+                        &meta.id,
+                        [
+                            ("id", meta.id.as_str()),
+                            ("execution_id", exec_id),
+                            ("card_id", meta.card_id.as_str()),
+                            ("kind", meta.kind.as_str()),
+                            ("digest", meta.digest.as_str()),
+                            ("sha256", meta.sha256.as_str()),
+                            ("metadata", meta.metadata.as_str()),
+                        ],
+                        &canaries,
+                    );
+                    let artifact = view.artifact(&meta.id).unwrap().unwrap();
+                    assert_bytes_clean(
+                        &format!("artifacts.content[{}]", meta.id),
+                        &artifact.content,
+                        &canaries,
+                    );
+                }
             }
+        }
+        for meta in view.artifacts_for_card(&card_row.id).unwrap() {
+            if seen_artifact_ids.insert(meta.id.clone()) {
+                let exec_id = meta.execution_id.as_deref().unwrap_or("");
+                assert_text_fields_clean(
+                    "artifacts",
+                    &meta.id,
+                    [
+                        ("id", meta.id.as_str()),
+                        ("execution_id", exec_id),
+                        ("card_id", meta.card_id.as_str()),
+                        ("kind", meta.kind.as_str()),
+                        ("digest", meta.digest.as_str()),
+                        ("sha256", meta.sha256.as_str()),
+                        ("metadata", meta.metadata.as_str()),
+                    ],
+                    &canaries,
+                );
+                let artifact = view.artifact(&meta.id).unwrap().unwrap();
+                assert_bytes_clean(
+                    &format!("artifacts.content[{}]", meta.id),
+                    &artifact.content,
+                    &canaries,
+                );
+            }
+        }
+        for receipt in view.receipts_by_card(&card_row.id).unwrap() {
+            assert_text_fields_clean(
+                "receipts",
+                &receipt.id,
+                [
+                    ("id", receipt.id.as_str()),
+                    ("execution_id", receipt.execution_id.as_str()),
+                    ("card_id", receipt.card_id.as_str()),
+                    ("status", receipt.status.as_str()),
+                    ("payload", receipt.payload.as_str()),
+                ],
+                &canaries,
+            );
+        }
+        for score in view.scores_by_card(&card_row.id).unwrap() {
+            assert_text_fields_clean(
+                "scores",
+                &score.id,
+                [
+                    ("id", score.id.as_str()),
+                    ("execution_id", score.execution_id.as_str()),
+                    ("card_id", score.card_id.as_str()),
+                    ("category", score.category.as_str()),
+                    ("evidence", score.evidence.as_str()),
+                    ("payload", score.payload.as_str()),
+                ],
+                &canaries,
+            );
+        }
+        for problem in view.problems_by_card(&card_row.id).unwrap() {
+            let card_id = problem.card_id.as_deref().unwrap_or("");
+            let exec_id = problem.execution_id.as_deref().unwrap_or("");
+            assert_text_fields_clean(
+                "problems",
+                &problem.id,
+                [
+                    ("id", problem.id.as_str()),
+                    ("card_id", card_id),
+                    ("execution_id", exec_id),
+                    ("kind", problem.kind.as_str()),
+                    ("signature", problem.signature.as_str()),
+                    ("summary", problem.summary.as_str()),
+                    ("payload", problem.payload.as_str()),
+                ],
+                &canaries,
+            );
+        }
+        for hold in view.quota_holds_for_card(&card_row.id).unwrap() {
+            assert_text_fields_clean(
+                "quota_holds",
+                &hold.id,
+                [
+                    ("id", hold.id.as_str()),
+                    ("card_id", hold.card_id.as_str()),
+                    ("stage", hold.stage.as_str()),
+                    ("slot", hold.slot.as_str()),
+                    ("harness", hold.harness.as_str()),
+                    ("reason", hold.reason.as_str()),
+                ],
+                &canaries,
+            );
+        }
+        for closure in view.quota_closures_for_card(&card_row.id).unwrap() {
+            assert_text_fields_clean(
+                "quota_closures",
+                &closure.id,
+                [
+                    ("id", closure.id.as_str()),
+                    ("card_id", closure.card_id.as_str()),
+                    ("stage", closure.stage.as_str()),
+                    ("slot", closure.slot.as_str()),
+                    ("harness", closure.harness.as_str()),
+                    ("reason", closure.reason.as_str()),
+                ],
+                &canaries,
+            );
         }
         for selection in view.selections_for_card(&card_row.id).unwrap() {
-            for field in [
-                selection.id.as_str(),
-                selection.card_id.as_str(),
-                selection.revision.as_str(),
-                selection.digest.as_str(),
-            ] {
-                assert_text_clean("selections.field", field, &canaries);
-            }
+            let approver_id = selection.approver_id.as_deref().unwrap_or("");
+            assert_text_fields_clean(
+                "selections",
+                &selection.id,
+                [
+                    ("id", selection.id.as_str()),
+                    ("card_id", selection.card_id.as_str()),
+                    ("actor_id", selection.actor_id.as_str()),
+                    ("initiator_id", selection.initiator_id.as_str()),
+                    ("approver_id", approver_id),
+                    ("revision", selection.revision.as_str()),
+                    ("revision_sha256", selection.revision_sha256.as_str()),
+                    ("digest", selection.digest.as_str()),
+                ],
+                &canaries,
+            );
         }
         for approval in view.approvals_for_card(&card_row.id).unwrap() {
-            for field in [
-                approval.id.as_str(),
-                approval.selection_id.as_str(),
-                approval.card_id.as_str(),
-                approval.revision.as_str(),
-                approval.digest.as_str(),
-                approval.initiator_id.as_str(),
-                approval.approver_id.as_str(),
-            ] {
-                assert_text_clean("approvals.field", field, &canaries);
-            }
+            assert_text_fields_clean(
+                "approvals",
+                &approval.id,
+                [
+                    ("id", approval.id.as_str()),
+                    ("selection_id", approval.selection_id.as_str()),
+                    ("card_id", approval.card_id.as_str()),
+                    ("revision", approval.revision.as_str()),
+                    ("revision_sha256", approval.revision_sha256.as_str()),
+                    ("digest", approval.digest.as_str()),
+                    ("initiator_id", approval.initiator_id.as_str()),
+                    ("approver_id", approval.approver_id.as_str()),
+                ],
+                &canaries,
+            );
         }
     }
-    // Admin key and all secrets also absent from final stopped DB files raw bytes (live scan did
-    // this with daemon open; raw_db variants exclude only design-allowed token_hash sha256).
-    for name in ["patrol.db", "patrol.db-wal", "patrol.db-shm"] {
-        let path = state.join(name);
-        if let Ok(bytes) = fs::read(&path) {
-            assert_bytes_clean(&format!("stopped.{name}"), &bytes, &canaries, true);
+    let mut outbox_scanned = 0usize;
+    for status in [
+        OutboxStatus::Pending,
+        OutboxStatus::Claimed,
+        OutboxStatus::Done,
+        OutboxStatus::Uncertain,
+    ] {
+        for outbox in view.outbox_by_status(status).unwrap() {
+            let claim_id = outbox.claim_id.as_deref().unwrap_or("");
+            let result = outbox.result.as_deref().unwrap_or("");
+            assert_text_fields_clean(
+                "outbox",
+                &outbox.id,
+                [
+                    ("id", outbox.id.as_str()),
+                    ("dispatch_key", outbox.dispatch_key.as_str()),
+                    ("effect_type", outbox.effect_type.as_str()),
+                    ("payload", outbox.payload.as_str()),
+                    ("status", outbox.status.as_str()),
+                    ("claim_id", claim_id),
+                    ("result", result),
+                ],
+                &canaries,
+            );
+            outbox_scanned += 1;
         }
     }
+    assert!(
+        outbox_scanned > 0,
+        "outbox logical table must be scanned (no rows found)"
+    );
     // Raw files outside exceptions (new.json/exports etc.) are covered by DB scans above.
     let _ = (server_log, admin_key_hex);
 }
