@@ -1,0 +1,23 @@
+{
+  "schema": "patrol.runtime1.reference.v1",
+  "id": "rt1-hello-006",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "kind": "framing_case",
+  "description": "A line that cannot be decoded far enough to obtain a string id gets a null-id error and a close.",
+  "case": {
+    "raw_line": "{not json",
+    "recoverable_id": false,
+    "response_envelope": {
+      "v": 1,
+      "id": null,
+      "error": {
+        "code": "invalid_request",
+        "retryable": false
+      }
+    },
+    "close_connection": true,
+    "caller_action": "treat connection as failed; reconcile in-flight requests; reconnect with hello"
+  },
+  "notes": "id:null is legal only when the request id cannot be recovered (contract 2.2)."
+}

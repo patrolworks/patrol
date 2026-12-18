@@ -1,0 +1,40 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-art-put-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "artifact.put",
+  "case": "positive",
+  "description": "Replay keeps the logical request_id, changes only the transport id, returns stored metadata.",
+  "request": {
+    "v": 1,
+    "id": "req-art-put-0002b",
+    "op": "artifact.put",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "artifact_id": "art-5e6f7a8b9c0d1e2f",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "kind": "input",
+      "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+      "content": {
+        "encoding": "base64",
+        "data": "c3ludGhldGljIHR1cm4gaW5wdXQ7IG5vIHNlY3JldCwgbm8gcHJvbXB0Cg=="
+      },
+      "input_fingerprint": "a5d23f0efaef5844284fe897ff15e6bb70f253571dd48253b909b87165d360c5",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-art-put-0002b",
+    "result": {
+      "artifact_id": "art-5e6f7a8b9c0d1e2f",
+      "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+      "bytes": 43
+    }
+  },
+  "notes": "The inline bytes are not part of the fingerprint; digest is the content identity."
+}

@@ -1,0 +1,84 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-start-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.start",
+  "case": "positive",
+  "description": "Replay of a finished turn returns exited with the original turn receipt.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-start-0003b",
+    "op": "turn.start",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "dispatch_ref": "dk-0001",
+      "input": {
+        "artifact_id": "art-5e6f7a8b9c0d1e2f",
+        "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+      },
+      "deadline_ms": 30000,
+      "publish_gate": {
+        "fence": 43,
+        "issued_at_ms": 1765900043000
+      },
+      "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-start-0003b",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "state": "exited",
+      "receipt": {
+        "kind": "turn",
+        "receipt_version": 1,
+        "backend": {
+          "name": "local",
+          "version": "0.1.0"
+        },
+        "boundary": "local-trusted",
+        "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+        "turn_id": "turn-3c4d5e6f7a8b9c0d",
+        "request_id": "req-8b9c0d1e2f3a4b5c",
+        "dispatch_ref": "dk-0001",
+        "input_digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+        "artifacts": [
+          {
+            "artifact_id": "art-5e6f7a8b9c0d1e2f",
+            "kind": "input",
+            "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
+            "bytes": 43
+          },
+          {
+            "artifact_id": "art-6f7a8b9c0d1e2f3a",
+            "kind": "output",
+            "digest": "8b571df8e3c7122db523036a57f50ae85e7e75b4b0d2d742fac3fd87499a5325",
+            "bytes": 28
+          }
+        ],
+        "outcome": "succeeded",
+        "exit_code": 0,
+        "started_at_ms": 1765900000000,
+        "ended_at_ms": 1765900042000,
+        "provider_proof": {
+          "kind": "process-group",
+          "pgid": 41234,
+          "leader_start": {
+            "mechanism": "starttime",
+            "value": "9876543"
+          },
+          "worktree_ref": "allowlist-ref-8b9c0d1e"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,132 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-009",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "Unproven identity blocks signalling",
+  "description": "After a backend restart the leader identity is unverifiable: stop answers uncertain and signals nothing.",
+  "prelude": {
+    "owner": "patrol",
+    "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+    "fence_start": 42
+  },
+  "steps": [
+    {
+      "step": 1,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc009-1",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1",
+          "protocol_version": 1
+        }
+      },
+      "capture": [
+        "result.instance_id"
+      ]
+    },
+    {
+      "step": 2,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc009-2",
+        "op": "turn.start",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "dispatch_ref": "dk-0001",
+          "input": {
+            "artifact_id": "art-5e6f7a8b9c0d1e2f",
+            "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
+          },
+          "deadline_ms": 30000,
+          "publish_gate": {
+            "fence": 80,
+            "issued_at_ms": 1765900080000
+          },
+          "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "running"
+        }
+      }
+    },
+    {
+      "step": 3,
+      "action": "inject_fault",
+      "fault": "backend_crash",
+      "target": "step-2"
+    },
+    {
+      "step": 4,
+      "action": "restart_backend"
+    },
+    {
+      "step": 5,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc009-5",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1",
+          "protocol_version": 1
+        }
+      },
+      "capture": [
+        "result.instance_id"
+      ]
+    },
+    {
+      "step": 6,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc009-6",
+        "op": "turn.stop",
+        "params": {
+          "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+          "turn_id": "turn-3c4d5e6f7a8b9c0d",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "mode": "cancel",
+          "deadline_ms": 30000,
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "error": {
+          "code": "uncertain",
+          "retryable": true
+        }
+      }
+    },
+    {
+      "step": 7,
+      "action": "oracle",
+      "oracle": {
+        "signals_sent": 0,
+        "launches": 1,
+        "recreations": 0
+      }
+    }
+  ]
+}

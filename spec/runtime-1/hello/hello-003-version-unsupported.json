@@ -1,0 +1,25 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-hello-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "hello",
+  "case": "negative",
+  "description": "Envelope version 2 is refused before op/params are interpreted; the response carries the backend's version.",
+  "request": {
+    "v": 2,
+    "id": "req-hello-0003",
+    "op": "hello",
+    "params": {}
+  },
+  "response": {
+    "v": 1,
+    "id": "req-hello-0003",
+    "error": {
+      "code": "version_unsupported",
+      "retryable": false,
+      "param": "v"
+    }
+  },
+  "notes": "version_unsupported is the only response whose v is the backend's version instead of the request's (contract 1.1)."
+}

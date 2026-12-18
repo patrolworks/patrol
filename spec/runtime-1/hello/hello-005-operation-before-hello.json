@@ -1,0 +1,32 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-hello-005",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.get",
+  "case": "negative",
+  "description": "Any operation before a successful hello is invalid_request and is not partially served.",
+  "request": {
+    "v": 1,
+    "id": "req-hello-0005",
+    "op": "turn.get",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-hello-0005",
+    "error": {
+      "code": "invalid_request",
+      "retryable": false,
+      "param": "op"
+    }
+  }
+}

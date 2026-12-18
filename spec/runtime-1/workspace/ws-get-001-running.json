@@ -1,0 +1,34 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-get-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.get",
+  "case": "positive",
+  "description": "A live workspace reports running with registration evidence.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-get-0001",
+    "op": "workspace.get",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-get-0001",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "state": "running",
+      "evidence": {
+        "kind": "registered",
+        "checked_at_ms": 1765900300500
+      }
+    }
+  }
+}

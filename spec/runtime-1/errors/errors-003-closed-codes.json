@@ -1,0 +1,75 @@
+{
+  "schema": "patrol.runtime1.reference.v1",
+  "id": "rt1-errors-003",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "kind": "closed_error_codes",
+  "description": "The closed error-code set with its mandatory retryable flag and its retry condition.",
+  "codes": [
+    {
+      "code": "invalid_request",
+      "retryable": false
+    },
+    {
+      "code": "version_unsupported",
+      "retryable": false
+    },
+    {
+      "code": "capability_missing",
+      "retryable": false
+    },
+    {
+      "code": "workspace_unavailable",
+      "retryable": false
+    },
+    {
+      "code": "backend_unavailable",
+      "retryable": true,
+      "condition": "reconnect/backoff"
+    },
+    {
+      "code": "not_found",
+      "retryable": false
+    },
+    {
+      "code": "conflict",
+      "retryable": false
+    },
+    {
+      "code": "ownership_mismatch",
+      "retryable": false
+    },
+    {
+      "code": "boundary_mismatch",
+      "retryable": false
+    },
+    {
+      "code": "rate_limited",
+      "retryable": true,
+      "condition": "backoff"
+    },
+    {
+      "code": "oversize",
+      "retryable": false
+    },
+    {
+      "code": "timeout",
+      "retryable": true,
+      "condition": "reconcile first, then identical replay only"
+    },
+    {
+      "code": "cancelled",
+      "retryable": false
+    },
+    {
+      "code": "uncertain",
+      "retryable": true,
+      "condition": "reconcile first, then identical replay only"
+    },
+    {
+      "code": "internal",
+      "retryable": false
+    }
+  ],
+  "notes": "retryable=true never authorizes a fresh publish or a new identity (contract 3.4)."
+}

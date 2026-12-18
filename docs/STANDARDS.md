@@ -23,7 +23,7 @@ and are linked from its [AGENTS.md](../AGENTS.md); see [README.md](../README.md)
   `CHANGELOG.md`, `.gitattributes`, `.gitignore`, `.gitleaks.toml`, build/lint/tooling config (`Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`), `.github/`. No ad-hoc docs or scripts in root.
 - **Code/specs:** `src/` (single crate) or `crates/<crate>/src/`; approved specs/contracts under `spec/` or `docs/`
-  (e.g. `spec/runtime-1/` in the future R3.1.0 card; absent at this head); frozen legacy assets under `conformance/`
+  (e.g. `spec/runtime-1/`, the frozen `runtime/1` conformance corpus); frozen legacy assets under `conformance/`
   where present (do not move/rename frozen paths). Existing directories/files with approved names (e.g.
   `conformance/`, `.gitattributes`, `crates/<crate>/tests/`) are exceptions to any default naming rule.
 - **Tests:** integration tests in `tests/` or `crates/<crate>/tests/`; synthetic fixtures in `tests/fixtures/`; no

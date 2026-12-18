@@ -1,0 +1,32 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-delete-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.delete",
+  "case": "positive",
+  "description": "Delete replay with the same request_id returns the same tombstone and performs no second teardown.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-delete-0002b",
+    "op": "workspace.delete",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-delete-0002",
+    "result": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "deleted": true,
+      "tombstone_id": "ts-9c0d1e2f3a4b5c6d",
+      "teardown": "complete"
+    }
+  }
+}

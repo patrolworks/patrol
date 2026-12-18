@@ -1,0 +1,41 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-ws-create-005",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "workspace.create",
+  "case": "negative",
+  "description": "A foreign owner/namespace is refused; the backend never adopts or relabels an entity.",
+  "request": {
+    "v": 1,
+    "id": "req-ws-create-0005",
+    "op": "workspace.create",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "ownership": {
+        "owner": "other-owner",
+        "namespace": "rt1-ns-ffffffffffff"
+      },
+      "base": {
+        "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+        "branch": "feat/r3.1.1-runtime1-local"
+      },
+      "root_ref": "allowlist-ref-8b9c0d1e",
+      "publish_gate": {
+        "fence": 42,
+        "issued_at_ms": 1765900042000
+      },
+      "input_fingerprint": "2af37c3895d213f16f609886600f50f118a69cc00693d205f9d65b2ea22906d7",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-ws-create-0005",
+    "error": {
+      "code": "ownership_mismatch",
+      "retryable": false,
+      "param": "ownership"
+    }
+  }
+}

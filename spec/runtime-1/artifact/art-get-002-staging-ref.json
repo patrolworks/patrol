@@ -1,0 +1,34 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-art-get-002",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "artifact.get",
+  "case": "positive",
+  "description": "Large artifact returned as a staging reference instead of inline base64.",
+  "request": {
+    "v": 1,
+    "id": "req-art-get-0002",
+    "op": "artifact.get",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "artifact_id": "art-6f7a8b9c0d1e2f3a",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "content_mode": "staging_ref",
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-art-get-0002",
+    "result": {
+      "artifact_id": "art-6f7a8b9c0d1e2f3a",
+      "digest": "8b571df8e3c7122db523036a57f50ae85e7e75b4b0d2d742fac3fd87499a5325",
+      "bytes": 28,
+      "staging_ref": "allowlist-ref-9c0d1e2f"
+    }
+  }
+}

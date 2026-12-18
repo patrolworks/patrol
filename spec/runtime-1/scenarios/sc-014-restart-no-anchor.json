@@ -1,0 +1,136 @@
+{
+  "schema": "patrol.runtime1.scenario.v1",
+  "id": "rt1-sc-014",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "title": "Restart without a readable watermark answers unknown and refuses to publish",
+  "description": "A backend restart loses anchor and watermark; absence is unknown and publishing is refused rather than launched unguarded.",
+  "prelude": {
+    "owner": "patrol",
+    "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+    "fence_start": 42
+  },
+  "steps": [
+    {
+      "step": 1,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc014-1",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1",
+          "protocol_version": 1
+        }
+      },
+      "capture": [
+        "result.instance_id"
+      ]
+    },
+    {
+      "step": 2,
+      "action": "inject_fault",
+      "fault": "backend_crash",
+      "target": "step-1"
+    },
+    {
+      "step": 3,
+      "action": "restart_backend"
+    },
+    {
+      "step": 4,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc014-4",
+        "op": "hello",
+        "params": {}
+      },
+      "expect": {
+        "result": {
+          "protocol": "runtime/1",
+          "protocol_version": 1
+        }
+      },
+      "capture": [
+        "result.instance_id"
+      ]
+    },
+    {
+      "step": 5,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc014-5",
+        "op": "workspace.get",
+        "params": {
+          "workspace_id": "ws-2b3c4d5e6f7a8b9c",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+          },
+          "absence_fence": {
+            "ledger_epoch": "le-0001",
+            "window": "closed",
+            "fence": 41,
+            "fenced_at_ms": 1765900300000
+          },
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "result": {
+          "state": "unknown"
+        }
+      }
+    },
+    {
+      "step": 6,
+      "action": "request",
+      "request": {
+        "v": 1,
+        "id": "req-sc014-6",
+        "op": "workspace.create",
+        "params": {
+          "workspace_id": "ws-2b3c4d5e6f7a8b9c",
+          "ownership": {
+            "owner": "patrol",
+            "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
+            "labels": {
+              "card": "r3.1.1"
+            }
+          },
+          "base": {
+            "base_sha": "1f0a9c8b7d6e5f40312233445566778899aabbcc",
+            "branch": "feat/r3.1.1-runtime1-local"
+          },
+          "root_ref": "allowlist-ref-8b9c0d1e",
+          "publish_gate": {
+            "fence": 42,
+            "issued_at_ms": 1765900042000
+          },
+          "input_fingerprint": "0563de57aa4998556927f5cda0060bdc8b30b903eb5db9e8387e3d319af08d32",
+          "request_id": "req-8b9c0d1e2f3a4b5c"
+        }
+      },
+      "expect": {
+        "error": {
+          "code": "backend_unavailable",
+          "retryable": true
+        }
+      }
+    },
+    {
+      "step": 7,
+      "action": "oracle",
+      "oracle": {
+        "absence_claimed": false,
+        "recreations": 0,
+        "launches": 0
+      }
+    }
+  ]
+}

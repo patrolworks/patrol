@@ -1,0 +1,67 @@
+{
+  "schema": "patrol.runtime1.fixture.v1",
+  "id": "rt1-turn-events-001",
+  "contract": "runtime/1",
+  "contract_version": 1,
+  "operation": "turn.events",
+  "case": "positive",
+  "description": "Bounded pull of metadata-only events from the start of the stream.",
+  "request": {
+    "v": 1,
+    "id": "req-turn-events-0001",
+    "op": "turn.events",
+    "params": {
+      "workspace_id": "ws-1a2b3c4d5e6f7a8b",
+      "turn_id": "turn-3c4d5e6f7a8b9c0d",
+      "ownership": {
+        "owner": "patrol",
+        "namespace": "rt1-ns-7a8b9c0d1e2f3a4b"
+      },
+      "since_cursor": null,
+      "max_events": 256,
+      "max_bytes": 262144,
+      "deadline_ms": 30000,
+      "request_id": "req-8b9c0d1e2f3a4b5c"
+    }
+  },
+  "response": {
+    "v": 1,
+    "id": "req-turn-events-0001",
+    "result": {
+      "events": [
+        {
+          "seq": 1,
+          "cursor": "c-0001",
+          "at_ms": 1765900000200,
+          "kind": "marker",
+          "bytes": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "truncated": false
+        },
+        {
+          "seq": 2,
+          "cursor": "c-0002",
+          "at_ms": 1765900000300,
+          "kind": "stdout",
+          "bytes": 19,
+          "digest": "d6cc1bf9f28f3da6aaad294e77da48fad866f46207e98687916a32818559f7f5",
+          "truncated": false
+        },
+        {
+          "seq": 3,
+          "cursor": "c-0003",
+          "at_ms": 1765900042000,
+          "kind": "exit",
+          "bytes": 0,
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "truncated": false
+        }
+      ],
+      "next_cursor": "c-0003",
+      "gap": false,
+      "expired": false,
+      "eof": true
+    }
+  },
+  "notes": "Events carry digest/bytes only; the body is read with artifact.get (contract 6.12, 12)."
+}
