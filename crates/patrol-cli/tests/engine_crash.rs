@@ -638,6 +638,8 @@ fn doctor_validates_fake_effects_directory_like_backups() {
     };
     write(&state.join("patrol.db"), 0o600);
     write(&state.join("patrol.lock"), 0o600);
+    fs::write(state.join("blind.key"), [0x5a; 32]).unwrap();
+    fs::set_permissions(state.join("blind.key"), fs::Permissions::from_mode(0o600)).unwrap();
     let effects = state.join("fake-effects");
     DirBuilder::new().mode(0o700).create(&effects).unwrap();
     let effect = effects.join("witness");
@@ -695,6 +697,8 @@ fn doctor_rejects_fake_effects_hardlink_pair_branches_and_inner_symlink() {
         fs::set_permissions(state.join("patrol.db"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(state.join("patrol.lock"), b"").unwrap();
         fs::set_permissions(state.join("patrol.lock"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(state.join("blind.key"), [0x5a; 32]).unwrap();
+        fs::set_permissions(state.join("blind.key"), fs::Permissions::from_mode(0o600)).unwrap();
         let effects = state.join("fake-effects");
         DirBuilder::new().mode(0o700).create(&effects).unwrap();
         let uid = dir.uid();

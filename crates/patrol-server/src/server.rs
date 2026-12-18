@@ -22,6 +22,7 @@ use patrol_auth::{AdminKey, AuthService};
 use patrol_store::{Store, StoreConfig, StoreError, DEFAULT_MAX_READERS};
 
 use crate::api::{handle_sync, ApiResponse, WireRequest};
+use crate::blind_key::BlindKey;
 use crate::engine_core::{EngineCore, EngineError};
 use crate::events::EventHub;
 use crate::hooks::{EngineHooks, NoopHooks};
@@ -143,6 +144,7 @@ pub enum ServerError {
     Store(StoreError),
     Bind(std::io::Error),
     AdminKey,
+    BlindKey,
     Auth,
     Engine(EngineError),
 }
@@ -157,6 +159,7 @@ impl fmt::Display for ServerError {
             ServerError::Store(_) => write!(f, "store initialization failed"),
             ServerError::Bind(_) => write!(f, "cannot bind loopback HTTP listener"),
             ServerError::AdminKey => write!(f, "admin key initialization failed"),
+            ServerError::BlindKey => write!(f, "blind key initialization failed; fail-closed"),
             ServerError::Auth => write!(f, "authentication service initialization failed"),
             ServerError::Engine(error) => match error {
                 EngineError::Witness(WitnessError::InvalidTemporary) => write!(
@@ -205,6 +208,8 @@ pub(crate) struct AppState {
     pub admission_timeout: Duration,
     pub engine: Arc<EngineCore>,
     pub worker: Arc<WorkerControl>,
+    #[allow(dead_code)]
+    pub(crate) blind_key: Option<BlindKey>,
     pub events: Arc<EventHub>,
     pub sse_semaphore: Arc<Semaphore>,
     pub sse_users: Arc<sse::SseUserLimits>,
@@ -342,7 +347,8 @@ impl Drop for RunningServer {
 
 /// Start the daemon following the fixed startup order:
 /// root refusal (before any side effect) -> `Store::open` (lock) -> loopback bind ->
-/// fresh `AdminKey::generate_in_state_dir` -> `AuthService::new` -> serve.
+/// `BlindKey::ensure_in_state_dir` (once, fail-closed) -> fresh `AdminKey::generate_in_state_dir` ->
+/// `AuthService::new` -> serve.
 pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
     if config.euid == 0 {
         return Err(ServerError::RootRefused);
@@ -364,6 +370,8 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         )));
     }
     let port = local_addr.port();
+    let blind_key = BlindKey::ensure_in_state_dir(store.state_dir(), config.euid)
+        .map_err(|_| ServerError::BlindKey)?;
     let admin_key =
         AdminKey::generate_in_state_dir(store.state_dir()).map_err(|_| ServerError::AdminKey)?;
     let auth = AuthService::new(admin_key).map_err(|_| ServerError::Auth)?;
@@ -401,6 +409,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         admission_timeout: config.admission_timeout,
         engine,
         worker: Arc::clone(&worker_control),
+        blind_key: Some(blind_key),
         events,
         sse_semaphore: Arc::new(Semaphore::new(sse::MAX_CONCURRENT_SSE_CONNECTIONS)),
         sse_users: Arc::new(sse::SseUserLimits::new()),

@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 patrol-contracts = { path = "../patrol-contracts" }
 patrol-kernel = { path = "../patrol-kernel" }
+hmac = { version = "=0.12.1", default-features = false }
+sha2 = "=0.10.9"

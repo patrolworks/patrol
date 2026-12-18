@@ -1,0 +1,209 @@
+{
+  "schema": "patrol.catalog.provenance.v1",
+  "source": {
+    "repository": "patrolworks/patrol",
+    "branch": "archive/ts-pre-rust",
+    "commit": "58e56cc504e5e082cbf4a0606185dfda731a1f7e",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2026 Patrol Works",
+    "license_path": "LICENSE",
+    "plugins_archive_glob": "plugins/patrol-{analyst,architect,architecture-reviewer,code-reviewer,developer,scout,spec-reviewer}",
+    "plugin_count": 7,
+    "archive_file_count": 32,
+    "archive_bytes": 36992,
+    "skill_file_count": 18,
+    "theme_count": 10
+  },
+  "tree_digest": {
+    "algorithm": "sha256 over sorted ('<file_sha256>  <archive_path>\\n') lines",
+    "sha256": "83480092e45d563701b02cf238cf56644ec5deb853f97b032c12636a8c164401"
+  },
+  "plugins": [
+    {
+      "path": "plugins/patrol-analyst/org.patrolworks.patrol/agents/analyst.md",
+      "sha256": "60fee03cc8c59a32f766907ce8a5e085808542b12f31c4512161c436496af38c",
+      "bytes": 570
+    },
+    {
+      "path": "plugins/patrol-analyst/plugin.json",
+      "sha256": "c2334e223453110b10d6cac4156e3946c9ddcb63a53bae79c950b87c1b018ab3",
+      "bytes": 322
+    },
+    {
+      "path": "plugins/patrol-analyst/skills/repository-conventions/SKILL.md",
+      "sha256": "2e423d19627b51c114072f0e6ab07a1c97a52c8ed5295accb4b9331c927bc563",
+      "bytes": 1924
+    },
+    {
+      "path": "plugins/patrol-analyst/skills/specification/SKILL.md",
+      "sha256": "599b4c74feb3ea3f42af11c0180febaed35838a6879cb02a8303a5725d544f63",
+      "bytes": 1059
+    },
+    {
+      "path": "plugins/patrol-architect/org.patrolworks.patrol/agents/architect.md",
+      "sha256": "496a3c88d12d1fa129de08c82e0904d08a865fe5e2d6d3a82a9004c711cc02d9",
+      "bytes": 635
+    },
+    {
+      "path": "plugins/patrol-architect/plugin.json",
+      "sha256": "52ae82074a7b8860dd19243a085f78c54b2f413a0780be298e9b2589ca436eb6",
+      "bytes": 326
+    },
+    {
+      "path": "plugins/patrol-architect/skills/planning/SKILL.md",
+      "sha256": "51bffc3cdcbc875ed3c1a8a22c3409873b8fe58d66227f6faebd2ddee2afc1a1",
+      "bytes": 1177
+    },
+    {
+      "path": "plugins/patrol-architect/skills/repository-conventions/SKILL.md",
+      "sha256": "2e423d19627b51c114072f0e6ab07a1c97a52c8ed5295accb4b9331c927bc563",
+      "bytes": 1924
+    },
+    {
+      "path": "plugins/patrol-architect/skills/test-strategy/SKILL.md",
+      "sha256": "50bb0253499ae07843ae19dc0076a557bb594ac22c26bb061451905057317944",
+      "bytes": 2387
+    },
+    {
+      "path": "plugins/patrol-architecture-reviewer/org.patrolworks.patrol/agents/architecture-reviewer.md",
+      "sha256": "8410edcce2a436e0b225299a1946ca7e3eb1b6a57970451f5fcc7a9f3138946e",
+      "bytes": 652
+    },
+    {
+      "path": "plugins/patrol-architecture-reviewer/plugin.json",
+      "sha256": "241919c10a1211c7169fd19edab43b0766ea0a3d9f428914927b89ffca4f61e4",
+      "bytes": 350
+    },
+    {
+      "path": "plugins/patrol-architecture-reviewer/skills/architecture-review/SKILL.md",
+      "sha256": "ac8913a989cad06ad8ca584661da5b0148bdccfaf31609d21e882b2125ada101",
+      "bytes": 1107
+    },
+    {
+      "path": "plugins/patrol-architecture-reviewer/skills/repository-conventions/SKILL.md",
+      "sha256": "2e423d19627b51c114072f0e6ab07a1c97a52c8ed5295accb4b9331c927bc563",
+      "bytes": 1924
+    },
+    {
+      "path": "plugins/patrol-code-reviewer/org.patrolworks.patrol/agents/code-reviewer.md",
+      "sha256": "8fc41842c62b67a071ad3b1c8765a93638cbe5e7caabe953ff2e1cc030cb9ac4",
+      "bytes": 618
+    },
+    {
+      "path": "plugins/patrol-code-reviewer/plugin.json",
+      "sha256": "09aebf9a99bba9373394e1ee219808e617cabcc7c247cca1b6dc2d93c694982b",
+      "bytes": 334
+    },
+    {
+      "path": "plugins/patrol-code-reviewer/skills/code-review/SKILL.md",
+      "sha256": "380601aa805fe8348ef52cd8d2910a8b4e0569d47fb4667bb7122b4588cbb0e4",
+      "bytes": 1209
+    },
+    {
+      "path": "plugins/patrol-code-reviewer/skills/test-strategy/SKILL.md",
+      "sha256": "50bb0253499ae07843ae19dc0076a557bb594ac22c26bb061451905057317944",
+      "bytes": 2387
+    },
+    {
+      "path": "plugins/patrol-developer/org.patrolworks.patrol/agents/developer.md",
+      "sha256": "bdbaf057cb38d1a4ff8056f8fef8367b44ce3ba023336150e80cefee91d29ce7",
+      "bytes": 738
+    },
+    {
+      "path": "plugins/patrol-developer/plugin.json",
+      "sha256": "938cb52b85e37e457308d1530940f2b44550e0559fffda56eff54b426b5f7463",
+      "bytes": 326
+    },
+    {
+      "path": "plugins/patrol-developer/skills/implementation/SKILL.md",
+      "sha256": "87e24f917afe74daaed071a4a3859a8f267d1152b5cc40be63696ad1b0fc868e",
+      "bytes": 1148
+    },
+    {
+      "path": "plugins/patrol-developer/skills/repository-conventions/SKILL.md",
+      "sha256": "2e423d19627b51c114072f0e6ab07a1c97a52c8ed5295accb4b9331c927bc563",
+      "bytes": 1924
+    },
+    {
+      "path": "plugins/patrol-developer/skills/test-strategy/SKILL.md",
+      "sha256": "50bb0253499ae07843ae19dc0076a557bb594ac22c26bb061451905057317944",
+      "bytes": 2387
+    },
+    {
+      "path": "plugins/patrol-scout/org.patrolworks.patrol/agents/scout.md",
+      "sha256": "c8daf42b1f275cf32ec2e84f03184dc39f7101dacc9b74d1b09d5d4e535f75e8",
+      "bytes": 1191
+    },
+    {
+      "path": "plugins/patrol-scout/plugin.json",
+      "sha256": "2176971cadaed710e8148f42e556426cb2b69b172b3351655d05a8528bde5e52",
+      "bytes": 318
+    },
+    {
+      "path": "plugins/patrol-scout/skills/evidence/SKILL.md",
+      "sha256": "927ceee396a1f3efd8084f2f8adee4564442f701d63c578fb09cbed12a4e97f9",
+      "bytes": 906
+    },
+    {
+      "path": "plugins/patrol-scout/skills/improvement-triage/SKILL.md",
+      "sha256": "d8741e83fbe83dbc25ba2a83e15d9e4d1a8490d2665342ff53637c9d3e4fe27f",
+      "bytes": 856
+    },
+    {
+      "path": "plugins/patrol-scout/skills/repository-conventions/SKILL.md",
+      "sha256": "2e423d19627b51c114072f0e6ab07a1c97a52c8ed5295accb4b9331c927bc563",
+      "bytes": 1924
+    },
+    {
+      "path": "plugins/patrol-scout/skills/test-strategy/SKILL.md",
+      "sha256": "50bb0253499ae07843ae19dc0076a557bb594ac22c26bb061451905057317944",
+      "bytes": 2387
+    },
+    {
+      "path": "plugins/patrol-spec-reviewer/org.patrolworks.patrol/agents/spec-reviewer.md",
+      "sha256": "bdf358a614d2f507ab48be34fa36de8a5b20c42125a9fc3381d15950c357c402",
+      "bytes": 631
+    },
+    {
+      "path": "plugins/patrol-spec-reviewer/plugin.json",
+      "sha256": "0faa986901f89b0dd6c47a0a6750a44fa6eb58aae82b8da61d344a4feea67392",
+      "bytes": 334
+    },
+    {
+      "path": "plugins/patrol-spec-reviewer/skills/repository-conventions/SKILL.md",
+      "sha256": "2e423d19627b51c114072f0e6ab07a1c97a52c8ed5295accb4b9331c927bc563",
+      "bytes": 1924
+    },
+    {
+      "path": "plugins/patrol-spec-reviewer/skills/spec-review/SKILL.md",
+      "sha256": "bd0c86d5febade908ca05a631e83ac7fae4deaaf0aabfcf4b3abb32a29b76489",
+      "bytes": 1093
+    }
+  ],
+  "rubrics": [
+    {
+      "id": "r2.0a1-spec",
+      "stage": "Spec",
+      "conformance_path": "conformance/kernel/fixtures/r2.0a1-spec.rubric.yaml",
+      "catalog_path": "rubrics/r2.0a1-spec.rubric.yaml",
+      "raw_sha256": "b6e1ad4d322052720b8dcee6b69fc0e6ef75cc4da7410d0ce7dec1267cdb6562",
+      "bytes": 1056
+    },
+    {
+      "id": "r2.0a1-plan",
+      "stage": "Plan",
+      "conformance_path": "conformance/kernel/fixtures/r2.0a1-plan.rubric.yaml",
+      "catalog_path": "rubrics/r2.0a1-plan.rubric.yaml",
+      "raw_sha256": "d3b22c049831c7e129dd40d106ccd3dfda22b3e00cf4640bc8cf4d7f78626a2f",
+      "bytes": 963
+    },
+    {
+      "id": "r2.0a1-build",
+      "stage": "Build",
+      "conformance_path": "conformance/kernel/fixtures/r2.0a1-build.rubric.yaml",
+      "catalog_path": "rubrics/r2.0a1-build.rubric.yaml",
+      "raw_sha256": "76249d62723306a00b98f4faa143fd75279fc132d6240fbb3c7d2f57beac8310",
+      "bytes": 868
+    }
+  ]
+}

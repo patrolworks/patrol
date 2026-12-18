@@ -2,20 +2,24 @@
 //!
 //! The daemon is the only process that opens the SQLite store. Startup order is fixed: refuse
 //! root before side effects, open the store (acquires `patrol.lock`), bind a loopback listener,
-//! generate a fresh `admin.key` (invalidating prior admin proofs), build `AuthService`, then
+//! ensure the strict `blind.key` once, generate a fresh `admin.key` (invalidating prior admin proofs),
+//! build `AuthService`, then
 //! serve explicit HTTP/1.1 routes with bounded headers/body/timeouts and graceful shutdown.
 #![forbid(unsafe_code)]
 
 pub mod admin;
 mod api;
+pub mod blind_key;
 mod engine_core;
 pub mod events;
 pub mod hooks;
+pub mod projection;
 mod server;
 mod sse;
 mod wire;
 pub mod witness;
 
+pub use blind_key::{BlindKey, BlindKeyError, BLIND_KEY_BYTES, BLIND_KEY_FILENAME, BLIND_KEY_MODE};
 pub use engine_core::{EngineCore, EngineError, ProcessOutcome, RecoveryReport, ENGINE_LEASE_MS};
 pub use events::CardEvent;
 pub use hooks::{EngineCheckpoint, EngineHooks, HookAction, NoopHooks};

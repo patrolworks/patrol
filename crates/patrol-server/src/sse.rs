@@ -556,6 +556,7 @@ mod tests {
             admission_timeout: Duration::from_millis(500),
             engine,
             worker: Arc::new(WorkerControl::new()),
+            blind_key: None,
             events,
             sse_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SSE_CONNECTIONS)),
             sse_users: Arc::new(SseUserLimits::new()),
