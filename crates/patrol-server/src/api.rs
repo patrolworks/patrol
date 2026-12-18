@@ -18,10 +18,10 @@ use patrol_kernel::{
     Stage as KernelStage,
 };
 use patrol_store::{
-    AddCardOutcome, AuditRecord, Card, CardKind, CardState, CardUpdate, ExecState, Execution,
-    ExecutionUpdate, NewApproval, NewCard, NewExecution, NewOutbox, NewToken, NewUser,
-    RequestInput, Session, Stage as StoreStage, StoreError, Token as StoreToken, User, UserRole,
-    WriteTxn,
+    ActorContext, ActorKind as StoreActorKind, AddCardOutcome, AuditRecord, Card, CardKind,
+    CardState, CardUpdate, ExecState, Execution, ExecutionUpdate, NewApproval, NewCard,
+    NewExecution, NewOutbox, NewToken, NewUser, Origin as StoreOrigin, OutboxStatus, RequestInput,
+    Session, Stage as StoreStage, StoreError, Token as StoreToken, User, UserRole, WriteTxn,
 };
 
 use crate::admin::verify_admin_headers;
@@ -102,6 +102,12 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
                 && path.ends_with("/quota") =>
         {
             handle_spec_admin_quota(state, &request, now)
+        }
+        (_, path) if path.starts_with("/api/admin/cards/") && path.ends_with("/outbox/resolve") => {
+            handle_spec_admin_outbox(state, &request, now, true)
+        }
+        (_, path) if path.starts_with("/api/admin/cards/") && path.ends_with("/outbox") => {
+            handle_spec_admin_outbox(state, &request, now, false)
         }
         ("POST", path) if card_command_target(path, "/start").is_some() => {
             let spec_hit = spec_request_uses_token(&request)
@@ -4647,6 +4653,530 @@ struct SpecQuotaBody {
     #[serde(default)]
     until_ms: Option<i64>,
     reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecOutboxResolveBody {
+    request_id: String,
+    #[serde(default)]
+    expected_version: Option<i64>,
+    #[serde(default)]
+    expected_version_token: Option<String>,
+    #[serde(default)]
+    effect_ref: Option<String>,
+    expected_state: String,
+    resolution: String,
+    reason: String,
+}
+
+fn sanitize_resolve_reason(raw: &str) -> Result<String, ApiResponse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 500 || trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(validation_error("reason is required and must be sanitized"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn spec_admin_outbox_card_id(path: &str, suffix: &str) -> Option<String> {
+    let rest = path
+        .strip_prefix("/api/admin/cards/")?
+        .strip_suffix(suffix)?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    percent_decode(rest, false)
+}
+
+fn principal_actor_context(principal: &Principal, request_id: Option<&str>) -> ActorContext {
+    let kind = match principal.actor_kind() {
+        patrol_auth::ActorKind::Human => StoreActorKind::Human,
+        patrol_auth::ActorKind::System => StoreActorKind::System,
+    };
+    let mut actor = ActorContext::new(principal.actor_id(), kind, StoreOrigin::Cli);
+    actor.session_or_token_id = principal.credential_id().map(str::to_string);
+    actor.request_id = request_id.map(str::to_string);
+    actor
+}
+
+fn map_spec_to_store(error: spec::SpecError) -> StoreError {
+    match error {
+        spec::SpecError::Validation(message) => StoreError::Validation(message),
+        spec::SpecError::Forbidden => StoreError::Denied("forbidden".to_string()),
+        spec::SpecError::NotFound => StoreError::NotFound("not_found".to_string()),
+        spec::SpecError::Conflict(code) => StoreError::Conflict(code),
+        spec::SpecError::BlindKey => StoreError::Conflict("blind_key".to_string()),
+        spec::SpecError::Store(error) => error,
+    }
+}
+
+fn strict_resolve_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::NotFound(_) => error,
+        StoreError::Validation(_) => error,
+        StoreError::Conflict(code)
+            if matches!(code.as_str(), "request_mismatch" | "version_mismatch") =>
+        {
+            StoreError::Conflict(code)
+        }
+        _ => StoreError::Conflict("evidence_insufficient".to_string()),
+    }
+}
+
+fn handle_spec_admin_outbox(
+    state: &AppState,
+    request: &WireRequest,
+    now: i64,
+    resolve: bool,
+) -> ApiResponse {
+    let suffix = if resolve {
+        "/outbox/resolve"
+    } else {
+        "/outbox"
+    };
+    let Some(card_id) = spec_admin_outbox_card_id(&request.path, suffix) else {
+        return error_response(404, "not_found", "not found");
+    };
+    if resolve && request.method != "POST" {
+        return error_response(405, "method_not_allowed", "method not allowed");
+    }
+    if !resolve && request.method != "GET" {
+        return error_response(405, "method_not_allowed", "method not allowed");
+    }
+    let principal =
+        match verify_admin_headers(&state.store, &state.auth, &request.headers, state.port, now) {
+            Ok(principal) => principal,
+            Err(error) => return map_auth_error(error),
+        };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if !resolve {
+        let operation = patrol_auth::OperationRequest {
+            action: Action::AdminConfig,
+            context: RequestContext {
+                host: None,
+                csrf_values: &[],
+            },
+            repo: "",
+            audit_action: "admin.outbox.show",
+            target_type: "card",
+            target_id: Some(&card_id),
+            result: "ok",
+            reason: None,
+        };
+        let card_id_effect = card_id.clone();
+        let result = state.auth.execute_operation(
+            &state.store,
+            &principal,
+            &operation,
+            now,
+            move |txn, audit| {
+                let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                    return Err(StoreError::NotFound("card".to_string()));
+                };
+                let ctx =
+                    spec::load_context(txn, &card, key.as_ref()).map_err(map_spec_to_store)?;
+                let phase = match ctx.phase {
+                    crate::projection::BlindPhase::PreBlind => "pre",
+                    crate::projection::BlindPhase::Blind => "blind",
+                    crate::projection::BlindPhase::Revealed => "revealed",
+                };
+                let token = key
+                    .card_version_token(
+                        &card.id,
+                        card.version,
+                        ctx.generation,
+                        ctx.round_number,
+                        phase,
+                    )
+                    .map_err(|_| StoreError::Conflict("blind_key".to_string()))?;
+                let executions = txn.executions_by_card(&card_id_effect)?;
+                let mut refs: Vec<(String, String)> = Vec::new();
+                let mut requires_resolution = false;
+                for execution in &executions {
+                    let Some(outbox) = txn.outbox_by_dispatch_key(&execution.dispatch_key)? else {
+                        continue;
+                    };
+                    if outbox.effect_type != spec::EFFECT_STRICT_V2 {
+                        continue;
+                    }
+                    let round = ctx
+                        .bind_for_execution(&execution.id)
+                        .map(|bind| bind.round)
+                        .unwrap_or(ctx.round_number);
+                    let effect_ref = key
+                        .effect_admin_ref(&card.id, round, &outbox.id)
+                        .map_err(|_| StoreError::Conflict("effect_ref".to_string()))?;
+                    if refs.iter().any(|(existing, _)| existing == &effect_ref) {
+                        return Err(StoreError::Conflict("effect_ref_collision".to_string()));
+                    }
+                    if outbox.status == OutboxStatus::Uncertain {
+                        requires_resolution = true;
+                    }
+                    refs.push((effect_ref, outbox.status.as_str().to_string()));
+                }
+                let body = if ctx.phase.is_blind() {
+                    serde_json::json!({
+                        "blind": true,
+                        "projection": "blind",
+                        "requires_resolution": requires_resolution,
+                        "version_token": token,
+                    })
+                } else {
+                    refs.sort_by(|a, b| a.0.cmp(&b.0));
+                    let items: Vec<Value> = refs
+                        .into_iter()
+                        .take(50)
+                        .map(|(effect_ref, status)| {
+                            serde_json::json!({"effect_ref": effect_ref, "status": status})
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "blind": false,
+                        "projection": phase,
+                        "requires_resolution": requires_resolution,
+                        "version_token": token,
+                        "items": items,
+                    })
+                };
+                let mut recorded = audit.clone();
+                recorded.target_id = Some(card_id_effect.clone());
+                txn.record_audit_only(&recorded)?;
+                Ok(body)
+            },
+        );
+        return match result {
+            Ok(value) => json_value(200, value),
+            Err(error) => map_auth_error(error),
+        };
+    }
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: SpecOutboxResolveBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty()
+        || body.expected_state != "uncertain"
+        || !matches!(body.resolution.as_str(), "done" | "retry")
+    {
+        return validation_error("invalid outbox resolution request");
+    }
+    let reason = match sanitize_resolve_reason(&body.reason) {
+        Ok(reason) => reason,
+        Err(response) => return response,
+    };
+    if let Some(effect_ref) = body.effect_ref.as_deref() {
+        if patrol_engine::blind::validate_effect_admin_ref(effect_ref).is_err() {
+            return validation_error("invalid effect_ref");
+        }
+    }
+    let canonical = match serde_json::to_string(&serde_json::json!({
+        "action": "admin.outbox.resolve",
+        "path": format!("/api/admin/cards/{card_id}/outbox/resolve"),
+        "card_id": card_id,
+        "request_id": body.request_id,
+        "expected_version": body.expected_version,
+        "expected_version_token": body.expected_version_token,
+        "effect_ref": body.effect_ref,
+        "expected_state": body.expected_state,
+        "resolution": body.resolution,
+        "reason": reason,
+    })) {
+        Ok(text) => text,
+        Err(_) => return map_auth_error(AuthError::Crypto),
+    };
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminConfig,
+        context: RequestContext {
+            host: None,
+            csrf_values: &[],
+        },
+        repo: "",
+        audit_action: "admin.outbox.resolve",
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let gate = state
+        .engine
+        .effect_gate()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let card_id_effect = card_id.clone();
+    let request_id = body.request_id.clone();
+    let request_id_effect = body.request_id.clone();
+    let resolution = body.resolution.clone();
+    let reason_effect = reason.clone();
+    let expected_version = body.expected_version;
+    let expected_token = body.expected_version_token.clone();
+    let effect_ref = body.effect_ref.clone();
+    let key_effect = Arc::clone(&key);
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let key = key_effect.as_ref();
+            match spec_replay_check(
+                txn,
+                &request_id_effect,
+                "admin.outbox.resolve",
+                &card_id_effect,
+                &canonical,
+            ) {
+                Ok(Some(_stored)) => {
+                    let card = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+                    let status = if resolution == "done" {
+                        "confirmed"
+                    } else {
+                        "requeued"
+                    };
+                    let (body, _) = spec_body(
+                        txn,
+                        &card,
+                        key,
+                        Some(serde_json::json!({
+                            "resolution": resolution,
+                            "status": status,
+                            "request_id": request_id_effect,
+                        })),
+                    )
+                    .map_err(map_spec_to_store)?;
+                    return Ok((body, None));
+                }
+                Ok(None) => {}
+                Err(StoreError::Conflict(_)) => {
+                    return Err(StoreError::Conflict("request_mismatch".to_string()));
+                }
+                Err(error) => return Err(error),
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            let (ctx, _) =
+                spec::verify_cas(txn, &card, key, expected_token.as_deref(), expected_version)
+                    .map_err(|error| match error {
+                        spec::SpecError::Conflict(code) => StoreError::Conflict(code),
+                        spec::SpecError::Validation(message) => StoreError::Validation(message),
+                        other => map_spec_to_store(other),
+                    })?;
+            let executions = txn.executions_by_card(&card_id_effect)?;
+            let mut candidates: Vec<(String, String, String)> = Vec::new();
+            for execution in &executions {
+                let Some(outbox) = txn.outbox_by_dispatch_key(&execution.dispatch_key)? else {
+                    continue;
+                };
+                if outbox.effect_type != spec::EFFECT_STRICT_V2
+                    || outbox.status != OutboxStatus::Uncertain
+                {
+                    continue;
+                }
+                let round = ctx
+                    .bind_for_execution(&execution.id)
+                    .map(|bind| bind.round)
+                    .unwrap_or(ctx.round_number);
+                let eff = key
+                    .effect_admin_ref(&card_id_effect, round, &outbox.id)
+                    .map_err(|_| StoreError::Conflict("effect_ref".to_string()))?;
+                if candidates.iter().any(|(existing, _, _)| existing == &eff) {
+                    return Err(StoreError::Conflict("effect_ref_collision".to_string()));
+                }
+                candidates.push((eff, outbox.id, outbox.dispatch_key));
+            }
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            let unique_uncertain = candidates.len() == 1;
+            let selected = match effect_ref.as_deref() {
+                Some(requested) => candidates
+                    .iter()
+                    .find(|(eff, _, _)| eff == requested)
+                    .cloned()
+                    .ok_or_else(|| StoreError::NotFound("effect".to_string()))?,
+                None => {
+                    if candidates.len() == 1 {
+                        candidates[0].clone()
+                    } else {
+                        return Err(StoreError::Conflict("evidence_insufficient".to_string()));
+                    }
+                }
+            };
+            let (_eff, outbox_id, dispatch_key) = selected;
+            txn.set_request_id(&request_id_effect)?;
+            let (body, event) = match resolution.as_str() {
+                "done" => {
+                    let current_before = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+                    let current_ctx_before =
+                        spec::load_context(txn, &current_before, key).map_err(map_spec_to_store)?;
+                    let restored = txn.is_restore_quarantined()?;
+                    let stage_active = matches!(
+                        current_before.stage,
+                        Some(StoreStage::Spec) | Some(StoreStage::SpecReview)
+                    );
+                    let blocked_active =
+                        current_before.state == CardState::Blocked && unique_uncertain;
+                    if !restored
+                        && stage_active
+                        && current_ctx_before.decision.is_none()
+                        && current_before.state == CardState::Blocked
+                        && !blocked_active
+                    {
+                        return Err(StoreError::Conflict("evidence_insufficient".to_string()));
+                    }
+                    let mut audit = new_api_audit(
+                        "effect.resolve.done",
+                        "outbox",
+                        Some(&outbox_id),
+                        "confirmed",
+                    )?;
+                    audit.card_version = Some(card.version);
+                    let confirm = txn
+                        .resolve_strict_uncertain(
+                            &audit,
+                            &dispatch_key,
+                            patrol_store::effect::StrictResolution::Done,
+                            &reason_effect,
+                        )
+                        .map_err(strict_resolve_error)?;
+                    let current = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+                    let current_ctx =
+                        spec::load_context(txn, &current, key).map_err(map_spec_to_store)?;
+                    // A normal card blocked solely by a single uncertain strict effect is still
+                    // an active round (stage spec/spec-review, no decision): unblock with CAS and
+                    // apply the `.2` settler in this same WriteTxn. Restored installations stay
+                    // recovery-only and stopped/revealed/decided rounds use late confirmation only.
+                    let active_round = !restored
+                        && stage_active
+                        && current_ctx.decision.is_none()
+                        && (current.state == CardState::Running || blocked_active);
+                    let event = if active_round {
+                        if current.state == CardState::Blocked {
+                            spec::unblock_spec_txn(txn, &current).map_err(map_spec_to_store)?;
+                        }
+                        spec::settle_spec_execution(
+                            txn,
+                            &current.id,
+                            &confirm.execution_id,
+                            &confirm.result,
+                            None,
+                            now,
+                            key,
+                        )
+                        .map_err(|_| StoreError::Conflict("evidence_insufficient".to_string()))?
+                    } else {
+                        txn.finalize_strict_late(&dispatch_key, &confirm.result)
+                            .map_err(|_| {
+                                StoreError::Conflict("evidence_insufficient".to_string())
+                            })?;
+                        None
+                    };
+                    let updated = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+                    let (body, _) = spec_body(
+                        txn,
+                        &updated,
+                        key,
+                        Some(serde_json::json!({
+                            "resolution": "done",
+                            "status": "confirmed",
+                            "request_id": request_id_effect,
+                        })),
+                    )
+                    .map_err(map_spec_to_store)?;
+                    (body, event)
+                }
+                "retry" => {
+                    let mut audit = new_api_audit(
+                        "effect.resolve.retry",
+                        "outbox",
+                        Some(&outbox_id),
+                        "requeued",
+                    )?;
+                    audit.card_version = Some(card.version);
+                    txn.resolve_strict_uncertain(
+                        &audit,
+                        &dispatch_key,
+                        patrol_store::effect::StrictResolution::Retry,
+                        &reason_effect,
+                    )
+                    .map_err(strict_resolve_error)?;
+                    let updated = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+                    let (body, _) = spec_body(
+                        txn,
+                        &updated,
+                        key,
+                        Some(serde_json::json!({
+                            "resolution": "retry",
+                            "status": "requeued",
+                            "request_id": request_id_effect,
+                        })),
+                    )
+                    .map_err(map_spec_to_store)?;
+                    (body, None)
+                }
+                _ => return Err(StoreError::Validation("invalid resolution".to_string())),
+            };
+            let input = RequestInput {
+                id: new_api_id("req")?,
+                request_id: request_id_effect.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: "admin.outbox.resolve".to_string(),
+                expected_version: Some(card.version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            Ok((body, event))
+        },
+    );
+    drop(gate);
+    match result {
+        Ok((body, event)) => {
+            if let Some(event) = event {
+                state.events.publish(event);
+            }
+            state.worker.notify();
+            ApiResponse::json(200, body)
+        }
+        Err(AuthError::Store(StoreError::Validation(_))) => validation_error("validation failed"),
+        Err(AuthError::Store(StoreError::NotFound(_))) => {
+            error_response(404, "not_found", "not found")
+        }
+        Err(AuthError::Store(StoreError::Conflict(code))) => {
+            let public = match code.as_str() {
+                "request_mismatch" => "request_mismatch",
+                "version_mismatch" => "version_mismatch",
+                "evidence_insufficient" => "evidence_insufficient",
+                "invalid_transition" => "invalid_transition",
+                _ => "evidence_insufficient",
+            };
+            let mut denial =
+                match new_api_audit("effect.resolve.denied", "card", Some(&card_id), "denied") {
+                    Ok(mut audit) => {
+                        audit.reason = Some(reason.clone());
+                        audit
+                    }
+                    Err(_) => return error_response(500, "internal", "internal error"),
+                };
+            denial.card_version = None;
+            let actor = principal_actor_context(&principal, Some(&request_id));
+            let _ = state.store.record_denial(actor, now, &denial);
+            error_response(409, public, public)
+        }
+        Err(error) => map_auth_error(error),
+    }
 }
 
 fn handle_spec_admin_quota(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {

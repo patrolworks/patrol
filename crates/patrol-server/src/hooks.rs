@@ -49,6 +49,10 @@ pub trait EngineHooks: Send + Sync {
     fn witness_after_link(&self, _temp: &Path, _final_path: &Path) -> HookAction {
         HookAction::Continue
     }
+
+    fn witness_after_dir_sync(&self, _temp: &Path, _final_path: &Path) -> HookAction {
+        HookAction::Continue
+    }
 }
 
 /// Production no-op hooks.

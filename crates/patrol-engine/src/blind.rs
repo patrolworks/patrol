@@ -24,6 +24,8 @@ pub const BLIND_KEY_BYTES: usize = 32;
 pub const OPAQUE_HEX_CHARS: usize = 16;
 /// Full HMAC-SHA256 CAS token domain for blind-window version preconditions.
 pub const CARD_CAS_DOMAIN: &str = "patrol-card-cas:v1";
+/// HMAC domain for opaque admin outbox resolution refs (`e-` + 16 hex).
+pub const EFFECT_ADMIN_DOMAIN: &str = "patrol-effect-admin:v1";
 /// Public key-id/fingerprint version tag (never secret).
 pub const BLIND_KEY_ID_VERSION: &str = "v1";
 /// Domain separator for the public key fingerprint.
@@ -481,6 +483,43 @@ pub fn verify_card_version_token(
     let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| BlindError::Crypto)?;
     mac.update(&material);
     Ok(mac.verify_slice(&provided).is_ok())
+}
+
+/// Opaque admin outbox ref `e-` + 16 lowercase hex bound to card/round/outbox id. It is never
+/// a credential; the server maps it back to the single unresolved item for that card.
+pub fn effect_admin_ref(
+    key: &[u8],
+    card_id: &str,
+    round: i64,
+    outbox_id: &str,
+) -> Result<String, BlindError> {
+    validate_key(key)?;
+    if card_id.is_empty()
+        || card_id.len() > 256
+        || outbox_id.is_empty()
+        || outbox_id.len() > 256
+        || round < 0
+    {
+        return Err(BlindError::InvalidCardKey);
+    }
+    let mut material = Vec::new();
+    framing_field(&mut material, EFFECT_ADMIN_DOMAIN.as_bytes())?;
+    framing_field(&mut material, card_id.as_bytes())?;
+    framing_field(&mut material, round.to_string().as_bytes())?;
+    framing_field(&mut material, outbox_id.as_bytes())?;
+    let tag = hmac_tag_bytes(key, &material)?;
+    Ok(format!("e-{}", encode_lower_hex(&tag[..8])))
+}
+
+/// Strict shape check for admin effect refs (`e-` + 16 lowercase hex).
+pub fn validate_effect_admin_ref(text: &str) -> Result<(), BlindError> {
+    let Some(hex) = text.strip_prefix("e-") else {
+        return Err(BlindError::InvalidOpaqueId);
+    };
+    if decode_lower_hex_8(hex).is_none() {
+        return Err(BlindError::InvalidOpaqueId);
+    }
+    Ok(())
 }
 
 /// Strict shape check for write APIs: `v1.` plus 64 lowercase hex characters.

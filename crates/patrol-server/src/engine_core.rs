@@ -27,7 +27,9 @@ use crate::blind_key::BlindKey;
 use crate::events::{CardEvent, EventHub};
 use crate::hooks::{EngineCheckpoint, EngineHooks, HookAction};
 use crate::spec;
-use crate::witness::{EffectWitness, PublishOutcome, WitnessError, WitnessRecord, WitnessState};
+use crate::witness::{
+    EffectWitness, PublishOutcome, PublishOutcomeV2, WitnessError, WitnessRecord, WitnessState,
+};
 
 pub const ENGINE_LEASE_MS: i64 = 2_000;
 
@@ -92,6 +94,7 @@ struct ClaimWork {
     dispatch_key: String,
     execution_id: String,
     claim_id: String,
+    fence: i64,
     state: ExecState,
     effect_type: String,
 }
@@ -854,6 +857,7 @@ impl EngineCore {
         report: &mut RecoveryReport,
     ) -> Result<(), EngineError> {
         let mut processed: HashSet<String> = HashSet::new();
+        self.recover_pending_strict(now, report)?;
         loop {
             let claimed = self
                 .store
@@ -869,7 +873,7 @@ impl EngineCore {
                 break;
             };
             processed.insert(entry.dispatch_key.clone());
-            let action = self.process_recovery_entry(&entry, now)?;
+            let action = self.process_recovery_entry(&entry, now, boot)?;
             match action {
                 RecoveryAction::Requeued => report.requeued += 1,
                 RecoveryAction::Settled(_) => report.settled += 1,
@@ -884,11 +888,280 @@ impl EngineCore {
         Ok(())
     }
 
+    fn recover_pending_strict(
+        &self,
+        now: i64,
+        report: &mut RecoveryReport,
+    ) -> Result<(), EngineError> {
+        let pending = self
+            .store
+            .read_view()
+            .map_err(EngineError::Store)?
+            .outbox_pending()
+            .map_err(EngineError::Store)?;
+        for entry in pending
+            .into_iter()
+            .filter(|e| e.effect_type == spec::EFFECT_STRICT_V2)
+        {
+            let dk = entry.dispatch_key.clone();
+            let actor = system_actor();
+            let action = self
+                .store
+                .write(actor, now, move |txn| {
+                    let Some(ob) = txn.outbox_by_dispatch_key(&dk)? else {
+                        return Ok(RecoveryAction::Skipped);
+                    };
+                    if ob.effect_type != spec::EFFECT_STRICT_V2
+                        || ob.status != OutboxStatus::Pending
+                    {
+                        return Ok(RecoveryAction::Skipped);
+                    }
+                    if txn.is_restore_quarantined()? {
+                        let audit = new_audit(
+                            "effect.uncertain",
+                            "outbox",
+                            Some(&ob.id),
+                            "uncertain",
+                            None,
+                        )?;
+                        let _ = txn.mark_strict_uncertain(
+                            &audit,
+                            &dk,
+                            "restore_quarantined",
+                            None,
+                            Some(ob.attempts),
+                        );
+                        return Ok(RecoveryAction::Uncertain);
+                    }
+                    let state = txn.strict_recovery_state(&dk)?;
+                    match state {
+                        patrol_store::effect::StrictRecoveryState::NeverOpenedAbsent => {
+                            Ok(RecoveryAction::Skipped)
+                        }
+                        _ => {
+                            let audit = new_audit(
+                                "effect.uncertain",
+                                "outbox",
+                                Some(&ob.id),
+                                "uncertain",
+                                None,
+                            )?;
+                            let _ = txn.mark_strict_uncertain(
+                                &audit,
+                                &dk,
+                                "effect_state_invalid",
+                                None,
+                                Some(ob.attempts),
+                            );
+                            Ok(RecoveryAction::Uncertain)
+                        }
+                    }
+                })
+                .unwrap_or(RecoveryAction::Skipped);
+            if matches!(action, RecoveryAction::Uncertain) {
+                report.uncertain += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_recovery_strict(
+        &self,
+        entry: &OutboxEntry,
+        now: i64,
+        boot: bool,
+    ) -> Result<RecoveryAction, EngineError> {
+        let dk = entry.dispatch_key.clone();
+        let claim_id = entry.claim_id.clone().unwrap_or_default();
+        let fence = entry.attempts;
+        let actor = system_actor();
+        let key = self.blind_key.clone();
+        let dk_effect = dk.clone();
+        let claim_effect = claim_id.clone();
+        let result = self.store.write(actor, now, move |txn| {
+            let Some(ob) = txn.outbox_by_dispatch_key(&dk_effect)? else {
+                return Ok(RecoveryAction::Skipped);
+            };
+            if ob.effect_type != spec::EFFECT_STRICT_V2
+                || ob.status != OutboxStatus::Claimed
+                || ob.claim_id.as_deref() != Some(claim_effect.as_str())
+                || ob.attempts != fence
+            {
+                return Ok(RecoveryAction::Skipped);
+            }
+            if txn.is_restore_quarantined()? {
+                let audit = new_audit(
+                    "effect.uncertain",
+                    "outbox",
+                    Some(&ob.id),
+                    "uncertain",
+                    None,
+                )?;
+                let _ = txn.mark_strict_uncertain(
+                    &audit,
+                    &dk_effect,
+                    "restore_quarantined",
+                    Some(&claim_effect),
+                    Some(fence),
+                )?;
+                return Ok(RecoveryAction::Uncertain);
+            }
+            let state = txn.strict_recovery_state(&dk_effect)?;
+            match state {
+                patrol_store::effect::StrictRecoveryState::NeverOpenedAbsent => {
+                    if boot {
+                        let audit =
+                            new_audit("effect.requeue", "outbox", Some(&ob.id), "requeued", None)?;
+                        txn.requeue_strict_pre_window_boot(
+                            &audit,
+                            &dk_effect,
+                            &claim_effect,
+                            fence,
+                        )?;
+                        Ok(RecoveryAction::Requeued)
+                    } else if ob.lease_until.is_none_or(|deadline| deadline <= now) {
+                        let audit =
+                            new_audit("effect.requeue", "outbox", Some(&ob.id), "requeued", None)?;
+                        txn.requeue_strict_pre_window(&audit, &dk_effect, &claim_effect, fence)?;
+                        Ok(RecoveryAction::Requeued)
+                    } else {
+                        Ok(RecoveryAction::Skipped)
+                    }
+                }
+                patrol_store::effect::StrictRecoveryState::WindowLedgerValid => {
+                    let audit = new_audit(
+                        "effect.confirmed",
+                        "outbox",
+                        Some(&ob.id),
+                        "confirmed",
+                        None,
+                    )?;
+                    let confirm =
+                        txn.confirm_strict_effect(&audit, &dk_effect, &claim_effect, fence)?;
+                    let exec = txn
+                        .execution_by_dispatch_key(&dk_effect)?
+                        .ok_or_else(|| StoreError::NotFound("execution".to_string()))?;
+                    let card = txn
+                        .card_by_id(&exec.card_id)?
+                        .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+                    let key = key
+                        .as_ref()
+                        .ok_or_else(|| StoreError::Conflict("blind_key".to_string()))?;
+                    let event = spec::settle_spec_execution(
+                        txn,
+                        &card.id,
+                        &exec.id,
+                        &confirm.result,
+                        Some(&claim_effect),
+                        now,
+                        key.as_ref(),
+                    )
+                    .map_err(|_| StoreError::Conflict("spec_settle_failed".to_string()))?;
+                    Ok(RecoveryAction::Settled(event))
+                }
+                patrol_store::effect::StrictRecoveryState::NotStrict => Ok(RecoveryAction::Skipped),
+                other => {
+                    let reason = match other {
+                        patrol_store::effect::StrictRecoveryState::OriginInvalid => {
+                            "origin_invalid"
+                        }
+                        patrol_store::effect::StrictRecoveryState::WindowInvalid => {
+                            "window_invalid"
+                        }
+                        patrol_store::effect::StrictRecoveryState::NeverOpenedLedgerPresent => {
+                            "unexpected_ledger"
+                        }
+                        patrol_store::effect::StrictRecoveryState::NeverOpenedIo => {
+                            "ledger_indeterminate"
+                        }
+                        patrol_store::effect::StrictRecoveryState::WindowAbsent => {
+                            "witness_missing"
+                        }
+                        patrol_store::effect::StrictRecoveryState::WindowLedgerInvalid => {
+                            "witness_indeterminate"
+                        }
+                        _ => "effect_state_invalid",
+                    };
+                    let audit = new_audit(
+                        "effect.uncertain",
+                        "outbox",
+                        Some(&ob.id),
+                        "uncertain",
+                        None,
+                    )?;
+                    let _ = txn.mark_strict_uncertain(
+                        &audit,
+                        &dk_effect,
+                        reason,
+                        Some(&claim_effect),
+                        Some(fence),
+                    )?;
+                    Ok(RecoveryAction::Uncertain)
+                }
+            }
+        });
+        match result {
+            Ok(action) => {
+                if let RecoveryAction::Settled(Some(event)) = &action {
+                    self.publish_event(event.clone());
+                }
+                Ok(action)
+            }
+            Err(StoreError::Conflict(code))
+                if matches!(code.as_str(), "recovery_only" | "stale_claim") =>
+            {
+                Ok(RecoveryAction::Skipped)
+            }
+            Err(_) => {
+                let dk2 = dk;
+                let claim2 = claim_id;
+                let actor = system_actor();
+                let action = self
+                    .store
+                    .write(actor, now, move |txn| {
+                        let Some(ob) = txn.outbox_by_dispatch_key(&dk2)? else {
+                            return Ok(RecoveryAction::Skipped);
+                        };
+                        if ob.effect_type != spec::EFFECT_STRICT_V2
+                            || ob.status != OutboxStatus::Claimed
+                            || ob.claim_id.as_deref() != Some(claim2.as_str())
+                            || ob.attempts != fence
+                        {
+                            return Ok(RecoveryAction::Skipped);
+                        }
+                        let audit = new_audit(
+                            "effect.uncertain",
+                            "outbox",
+                            Some(&ob.id),
+                            "uncertain",
+                            None,
+                        )?;
+                        match txn.mark_strict_uncertain(
+                            &audit,
+                            &dk2,
+                            "spec_settle_failed",
+                            Some(&claim2),
+                            Some(fence),
+                        ) {
+                            Ok(_) => Ok(RecoveryAction::Uncertain),
+                            Err(_) => Ok(RecoveryAction::Skipped),
+                        }
+                    })
+                    .map_err(EngineError::Store)?;
+                Ok(action)
+            }
+        }
+    }
+
     fn process_recovery_entry(
         &self,
         entry: &OutboxEntry,
         now: i64,
+        boot: bool,
     ) -> Result<RecoveryAction, EngineError> {
+        if entry.effect_type == spec::EFFECT_STRICT_V2 {
+            return self.process_recovery_strict(entry, now, boot);
+        }
         let dispatch_key = entry.dispatch_key.clone();
         let claim_id = entry.claim_id.clone().unwrap_or_default();
         let execution = self
@@ -1134,6 +1407,9 @@ impl EngineCore {
         if !self.checkpoint(EngineCheckpoint::AfterEffectGate) {
             return Ok(ProcessOutcome::Aborted);
         }
+        if claim.effect_type == spec::EFFECT_STRICT_V2 {
+            return self.process_strict_live(&claim, now);
+        }
         let verified = self.verify_running(&claim, now)?;
         let Some(card_payload) = verified else {
             return Ok(ProcessOutcome::Stopped);
@@ -1211,6 +1487,144 @@ impl EngineCore {
         Ok(terminal)
     }
 
+    fn process_strict_live(
+        &self,
+        claim: &ClaimWork,
+        now: i64,
+    ) -> Result<ProcessOutcome, EngineError> {
+        let key = self
+            .blind_key
+            .as_ref()
+            .ok_or_else(|| EngineError::Invalid("blind key unavailable".to_string()))?;
+        let read = self.store.read_view().map_err(EngineError::Store)?;
+        let execution = read
+            .execution_by_dispatch_key(&claim.dispatch_key)
+            .map_err(EngineError::Store)?
+            .ok_or_else(|| EngineError::Invalid("execution missing".to_string()))?;
+        let plan_result =
+            spec::spec_plan_for_execution(&read, &execution.card_id, &claim.execution_id, key)
+                .map_err(|_| EngineError::Invalid("spec plan failed".to_string()))?;
+        let expected_sha = patrol_store::sha256_hex(plan_result.as_bytes());
+        let dk = claim.dispatch_key.clone();
+        let claim_id = claim.claim_id.clone();
+        let fence = claim.fence;
+        let expected_for_open = expected_sha.clone();
+        let actor = system_actor();
+        let open_result = self.store.write(actor, now, move |txn| {
+            let audit = new_audit("effect.window_opened", "outbox", None, "open", None)?;
+            txn.open_effect_window(&audit, &dk, &claim_id, fence, &expected_for_open)?;
+            txn.strict_ledger_bytes(&dk, &claim_id, fence)
+        });
+        let ledger_bytes = match open_result {
+            Ok(bytes) => bytes,
+            Err(StoreError::Conflict(code))
+                if matches!(
+                    code.as_str(),
+                    "recovery_only" | "stale_claim" | "card_not_running" | "strict_not_running"
+                ) =>
+            {
+                return Ok(ProcessOutcome::Stopped);
+            }
+            Err(_) => {
+                let _ = self.mark_live_uncertain(
+                    claim,
+                    ExecState::Running,
+                    "effect_window_failed",
+                    now,
+                )?;
+                return Ok(ProcessOutcome::Uncertain {
+                    dispatch_key: claim.dispatch_key.clone(),
+                    reason: "effect_window_failed".to_string(),
+                });
+            }
+        };
+        let publication =
+            self.witness
+                .publish_v2(&claim.dispatch_key, &ledger_bytes, self.hooks.as_ref());
+        match publication {
+            Ok(PublishOutcomeV2::Published) | Ok(PublishOutcomeV2::ExistingValid) => {}
+            Ok(PublishOutcomeV2::Aborted) => {
+                return Ok(ProcessOutcome::Aborted);
+            }
+            Ok(PublishOutcomeV2::Indeterminate) | Err(_) => {
+                let _ = self.mark_live_uncertain(
+                    claim,
+                    ExecState::Running,
+                    "witness_indeterminate",
+                    now,
+                )?;
+                return Ok(ProcessOutcome::Uncertain {
+                    dispatch_key: claim.dispatch_key.clone(),
+                    reason: "witness_indeterminate".to_string(),
+                });
+            }
+        }
+        if !self.checkpoint(EngineCheckpoint::AfterRunningToCollecting) {
+            return Ok(ProcessOutcome::Aborted);
+        }
+        let actor = system_actor();
+        let dk = claim.dispatch_key.clone();
+        let execution_id = claim.execution_id.clone();
+        let claim_id = claim.claim_id.clone();
+        let key = self.blind_key.clone();
+        let settle_result = self.store.write(actor, now, move |txn| {
+            let audit = new_audit("effect.confirmed", "outbox", None, "confirmed", None)?;
+            let confirm = txn.confirm_strict_effect(&audit, &dk, &claim_id, fence)?;
+            let exec = txn
+                .execution_by_dispatch_key(&dk)?
+                .ok_or_else(|| StoreError::NotFound("execution".to_string()))?;
+            let card = txn
+                .card_by_id(&exec.card_id)?
+                .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+            let key = key
+                .as_ref()
+                .ok_or_else(|| StoreError::Conflict("blind_key".to_string()))?;
+            let event = spec::settle_spec_execution(
+                txn,
+                &card.id,
+                &exec.id,
+                &confirm.result,
+                Some(&claim_id),
+                now,
+                key.as_ref(),
+            )
+            .map_err(|_| StoreError::Conflict("spec_settle_failed".to_string()))?;
+            Ok((confirm, event))
+        });
+        let (confirm, event) = match settle_result {
+            Ok(value) => value,
+            Err(_) => {
+                let _ =
+                    self.mark_live_uncertain(claim, ExecState::Running, "spec_settle_failed", now)?;
+                return Ok(ProcessOutcome::Uncertain {
+                    dispatch_key: claim.dispatch_key.clone(),
+                    reason: "spec_settle_failed".to_string(),
+                });
+            }
+        };
+        if let Some(event) = event {
+            self.publish_event(event);
+        }
+        if !self.checkpoint(EngineCheckpoint::AfterTerminalCommit) {
+            return Ok(ProcessOutcome::Aborted);
+        }
+        let outcome = if confirm.result.contains("\"outcome\":\"succeeded\"")
+            || confirm.result.contains("\"outcome\": \"succeeded\"")
+            || confirm.result.contains("\"outcome\":\"scored\"")
+            || confirm.result.contains("\"outcome\": \"scored\"")
+        {
+            "accepted"
+        } else {
+            "failed"
+        };
+        Ok(ProcessOutcome::Completed {
+            dispatch_key: claim.dispatch_key.clone(),
+            execution_id,
+            state: outcome.to_string(),
+            result: confirm.result,
+        })
+    }
+
     fn claim_next(&self, now: i64) -> Result<Option<ClaimWork>, EngineError> {
         let _gate = self.lock_gate();
         // Idle workers must not queue an empty write transaction every poll: a read-only WAL
@@ -1249,9 +1663,44 @@ impl EngineCore {
                     ) {
                         continue;
                     }
+                    if entry.effect_type == spec::EFFECT_STRICT_V2 {
+                        let claim_audit =
+                            new_audit("effect.claim", "outbox", Some(&entry.id), "claimed", None)?;
+                        match txn.claim_strict_effect(&claim_audit, &entry.id, &claim_id, lease_ms)
+                        {
+                            Ok(claimed) => {
+                                let state = if execution.state == ExecState::Intent {
+                                    ExecState::Creating
+                                } else {
+                                    execution.state
+                                };
+                                return Ok(Some(ClaimWork {
+                                    dispatch_key: entry.dispatch_key,
+                                    execution_id: execution.id,
+                                    claim_id: claim_id.clone(),
+                                    fence: claimed.attempts,
+                                    state,
+                                    effect_type: entry.effect_type,
+                                }));
+                            }
+                            Err(StoreError::Conflict(code))
+                                if matches!(
+                                    code.as_str(),
+                                    "recovery_only"
+                                        | "strict_not_claimable"
+                                        | "card_not_running"
+                                        | "origin_invalid"
+                                        | "window_already_open"
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                     let claim_audit =
                         new_audit("engine.outbox.claim", "outbox", Some(&entry.id), "ok", None)?;
-                    txn.claim_outbox(&claim_audit, &entry.id, &claim_id, lease_ms)?;
+                    let claimed = txn.claim_outbox(&claim_audit, &entry.id, &claim_id, lease_ms)?;
                     let state = if execution.state == ExecState::Intent {
                         let step_audit = new_audit(
                             "engine.execution",
@@ -1278,6 +1727,7 @@ impl EngineCore {
                         dispatch_key: entry.dispatch_key,
                         execution_id: execution.id,
                         claim_id: claim_id.clone(),
+                        fence: claimed.attempts,
                         state,
                         effect_type: entry.effect_type,
                     }));
@@ -1300,6 +1750,8 @@ impl EngineCore {
         let dispatch_key = claim.dispatch_key.clone();
         let execution_id = claim.execution_id.clone();
         let claim_id = claim.claim_id.clone();
+        let strict = claim.effect_type == spec::EFFECT_STRICT_V2;
+        let fence = claim.fence;
         let result = self
             .store
             .write(actor, now, move |txn| {
@@ -1323,8 +1775,32 @@ impl EngineCore {
                 if card.state == patrol_store::CardState::Stopped {
                     return Ok(StepOutcome::Stopped);
                 }
-                let _ = update_execution_txn(txn, &execution_id, from, to, None)?;
-                Ok(StepOutcome::Advanced)
+                if strict {
+                    let step_audit = new_audit(
+                        "engine.execution",
+                        "execution",
+                        Some(&execution_id),
+                        to.as_str(),
+                        None,
+                    )?;
+                    match txn.advance_strict_execution(
+                        &step_audit,
+                        &dispatch_key,
+                        &claim_id,
+                        fence,
+                        from,
+                        to,
+                    ) {
+                        Ok(_) => Ok(StepOutcome::Advanced),
+                        Err(StoreError::StaleClaim) | Err(StoreError::Conflict(_)) => {
+                            Ok(StepOutcome::Stopped)
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    let _ = update_execution_txn(txn, &execution_id, from, to, None)?;
+                    Ok(StepOutcome::Advanced)
+                }
             })
             .map_err(EngineError::Store)?;
         Ok(result)
@@ -1479,9 +1955,22 @@ impl EngineCore {
         let execution_id = claim.execution_id.clone();
         let claim_id = claim.claim_id.clone();
         let reason = reason.to_string();
+        let strict = claim.effect_type == spec::EFFECT_STRICT_V2;
+        let fence = claim.fence;
         let result = self
             .store
             .write(actor, now, move |txn| {
+                if strict {
+                    let audit = new_audit("effect.uncertain", "outbox", None, &reason, None)?;
+                    txn.mark_strict_uncertain(
+                        &audit,
+                        &dispatch_key,
+                        &reason,
+                        Some(&claim_id),
+                        Some(fence),
+                    )?;
+                    return Ok(true);
+                }
                 match mark_uncertain_txn(
                     txn,
                     &execution_id,

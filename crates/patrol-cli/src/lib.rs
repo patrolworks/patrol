@@ -24,6 +24,12 @@ Offline commands (local-trusted; require daemon stopped and refuse root):
   recover --state-dir <DIR> --username <NAME>
       Reset an active admin password offline; sessions and tokens are revoked.
       Anyone with this OS account/UID can recover an admin (local-trusted).
+  backup --state-dir <DIR> --destination <PATH>
+      Offline local-trusted bundle backup (daemon stopped): DB + blind.key +
+      archive witness/ledger evidence + closed manifest, create-only atomic.
+  restore --bundle <PATH> --state-dir <DIR>
+      Offline local-trusted bundle restore (daemon stopped): validates bundle,
+      revokes sessions/PATs and quarantines restored effect state recovery-only.
   token create --state-dir <DIR> --user-id <ID> --label <LABEL> --token-file <PATH>
       Issue a 90-day PAT offline, write it to an explicit 0600 file, and print it once.
   token list --state-dir <DIR> --user-id <ID>
@@ -72,6 +78,11 @@ Online commands (HTTP loopback only; never accept --state-dir):
     admin token create ... --user-id <ID> --label <LABEL> [--expires-at <MS>] [--request-id <ID>]
     admin token list ... [--user-id <ID>]
     admin token revoke ... --token-id <ID> [--request-id <ID>]
+    admin outbox show --url <URL> --token-file <ADMIN_PAT> --admin-key-file <KEY>
+        --card-id <CARD_ID>
+    admin outbox resolve --url <URL> --token-file <ADMIN_PAT> --admin-key-file <KEY>
+        --card-id <CARD_ID> (--expected-version-token <TOKEN> | --expected-version <N>)
+        --resolution done|retry --reason <TEXT> [--effect-ref <e-16hex>] [--request-id <ID>]
     Admin commands read the admin key from a 0600 file and never log keys/PATs/passwords;
     token create prints the new raw PAT once (never persisted server-side in request replay).
   --url must be literal loopback http://127.0.0.1:<port> or http://[::1]:<port>.
@@ -193,6 +204,20 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
             let state_dir = Path::new(required_flag(&flags, "--state-dir")?);
             let token_file = flag(&flags, "--token-file").map(Path::new);
             doctor::run_doctor(state_dir, token_file, ctx.euid, ctx.out)
+        }
+        Some("backup") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(args.collect(), &["--state-dir", "--destination"])?;
+            let state_dir = Path::new(required_flag(&flags, "--state-dir")?);
+            let destination = Path::new(required_flag(&flags, "--destination")?);
+            offline::backup(ctx, state_dir, destination)
+        }
+        Some("restore") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(args.collect(), &["--bundle", "--state-dir"])?;
+            let bundle = Path::new(required_flag(&flags, "--bundle")?);
+            let state_dir = Path::new(required_flag(&flags, "--state-dir")?);
+            offline::restore(ctx, bundle, state_dir)
         }
         Some("bootstrap") | Some("init") => {
             ensure_offline_not_root(ctx)?;
@@ -688,6 +713,51 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                         flag(&flags, "--candidate"),
                         flag(&flags, "--review"),
                         flag(&flags, "--until-ms"),
+                        required_flag(&flags, "--reason")?,
+                        flag(&flags, "--request-id"),
+                    )
+                }
+                ("outbox", "show") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &["--url", "--token-file", "--admin-key-file", "--card-id"],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_outbox_show(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        required_flag(&flags, "--card-id")?,
+                    )
+                }
+                ("outbox", "resolve") => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &[
+                            "--url",
+                            "--token-file",
+                            "--admin-key-file",
+                            "--card-id",
+                            "--expected-version-token",
+                            "--expected-version",
+                            "--effect-ref",
+                            "--resolution",
+                            "--reason",
+                            "--request-id",
+                        ],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_outbox_resolve(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        required_flag(&flags, "--card-id")?,
+                        flag(&flags, "--expected-version-token"),
+                        flag(&flags, "--expected-version"),
+                        flag(&flags, "--effect-ref"),
+                        required_flag(&flags, "--resolution")?,
                         required_flag(&flags, "--reason")?,
                         flag(&flags, "--request-id"),
                     )
