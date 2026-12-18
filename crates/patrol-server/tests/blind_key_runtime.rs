@@ -281,3 +281,50 @@ async fn server_migrates_once_legacy_state_without_executions_and_audits_marker(
     server.shutdown().await;
     assert_eq!(read_key(&state), first);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n8_valid_key_without_marker_gets_marker_once_before_executions() {
+    let dir = TestDir::new("n8-marker");
+    let state = dir.state();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&state)
+        .unwrap();
+    // Simulate crash between key creation/fsync and marker write.
+    let now = 1_700_000_000_000;
+    let store = Store::open(StoreConfig::new(&state), now).unwrap();
+    let uid = fs::symlink_metadata(&state).unwrap().uid();
+    patrol_server::blind_key::BlindKey::ensure_in_state_dir(&state, uid).unwrap();
+    assert!(
+        !patrol_store::inspect_state(&state)
+            .unwrap()
+            .blind_key_marker
+    );
+    drop(store);
+    let before = read_key(&state);
+    let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+    server.shutdown().await;
+    let after = read_key(&state);
+    assert_eq!(before, after);
+    let actions = audit_actions(&state);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| a.starts_with("blind.key."))
+            .count(),
+        1
+    );
+    assert!(actions.contains(&"blind.key.create".to_string()));
+    // Marker now present: deleting the key fails closed on restart (no regeneration).
+    fs::remove_file(state.join("blind.key")).unwrap();
+    let error = match start(ServerConfig::new(&state, 0)).await {
+        Ok(server) => {
+            server.shutdown().await;
+            panic!("expected fail-closed after delete");
+        }
+        Err(error) => error,
+    };
+    assert!(matches!(error, ServerError::BlindKey));
+    assert!(!state.join("blind.key").exists());
+}

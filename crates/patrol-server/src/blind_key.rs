@@ -20,9 +20,9 @@ use std::sync::Mutex;
 
 use patrol_auth::random_hex_bytes;
 use patrol_engine::blind::{
-    blind_key_fingerprint, blind_key_id, opaque_candidate_id, opaque_ids_for_slots,
-    opaque_review_id, verify_opaque_candidate_id, BlindError, OpaqueBatchInput, OpaqueIdInput,
-    OpaqueReviewInput, Slot,
+    blind_key_fingerprint, blind_key_id, card_version_token, opaque_candidate_id,
+    opaque_ids_for_slots, opaque_review_id, verify_card_version_token, verify_opaque_candidate_id,
+    BlindError, OpaqueBatchInput, OpaqueIdInput, OpaqueReviewInput, Slot,
 };
 use patrol_store::{
     ActorContext, ActorKind as StoreActorKind, AuditRecord, Origin, Store, BLIND_KEY_MARKER_ACTIONS,
@@ -377,6 +377,39 @@ impl BlindKey {
         candidate_id: &str,
     ) -> Result<bool, BlindError> {
         verify_opaque_candidate_id(&self.bytes[..], input, candidate_id)
+    }
+
+    /// Full HMAC-SHA256 CAS version token for the current card snapshot (not a credential).
+    pub fn card_version_token(
+        &self,
+        card_id: &str,
+        version: i64,
+        generation: i64,
+        round: i64,
+        phase: &str,
+    ) -> Result<String, BlindError> {
+        card_version_token(&self.bytes[..], card_id, version, generation, round, phase)
+    }
+
+    /// Constant-time full-tag verification of a CAS version token.
+    pub fn verify_card_version_token(
+        &self,
+        card_id: &str,
+        version: i64,
+        generation: i64,
+        round: i64,
+        phase: &str,
+        token: &str,
+    ) -> Result<bool, BlindError> {
+        verify_card_version_token(
+            &self.bytes[..],
+            card_id,
+            version,
+            generation,
+            round,
+            phase,
+            token,
+        )
     }
 }
 

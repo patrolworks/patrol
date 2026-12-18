@@ -500,3 +500,15 @@ See `docs/R2.1.1.md` for the full notes. Summary:
   is documented in `docs/R2.1.1.md`; route/CLI/SSE integration, multicandidate/score/selection
   changes, the blind-window CAS/version token contract (`BlindCardView` omits version while
   commands require `expected_version`) and A/B/C canary acceptance remain R2.1.2.
+
+
+### R2.1.2 Spec vertical, blind CAS and projection integration
+
+See `docs/R2.1.2.md` and `docs/cards/R2.1.2-contract.md` (logbook). `spec-multi-v1` opt-in adds
+A/B/C fake producers, blind `spec-review`, explicit kernel winner selection, manual handoff
+`done/spec-review`, typed immutable artifacts, opaque HMAC CAS `version_token`, fake quota
+hold/release/close/fallback admin actions, problems/stats/audit projections, SSE blind
+`{card_id,changed:true}`, CLI `--expected-version-token`/review/score/problems/stats/audit/admin quota,
+and n8 marker backfill. R1 legacy cards, frozen contract/kernel/conformance and existing single-slot
+fake behavior remain unchanged. Blind SSE coalescing/frame-count side channel is deferred to R2.2;
+audit/problems list endpoints cap `limit` at 100 (default 50) and `offset` at 10000.

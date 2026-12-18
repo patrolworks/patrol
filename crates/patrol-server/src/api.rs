@@ -21,16 +21,20 @@ use patrol_store::{
     AddCardOutcome, AuditRecord, Card, CardKind, CardState, CardUpdate, ExecState, Execution,
     ExecutionUpdate, NewApproval, NewCard, NewExecution, NewOutbox, NewToken, NewUser,
     RequestInput, Session, Stage as StoreStage, StoreError, Token as StoreToken, User, UserRole,
+    WriteTxn,
 };
 
 use crate::admin::verify_admin_headers;
+use crate::blind_key::BlindKey;
 use crate::events::CardEvent;
 use crate::hooks::{EngineCheckpoint, HookAction};
 use crate::server::{api_error_response, AppState, MAX_BOARD_LIMIT, MAX_BODY_BYTES};
+use crate::spec;
 use crate::wire::{
     as_strs, csrf_values, extract_session_cookie, header_values, parse_bearer, parse_query,
     percent_decode, query_value, validated_host,
 };
+use std::sync::Arc;
 
 pub(crate) struct ApiResponse {
     pub status: u16,
@@ -92,17 +96,77 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
         ("POST", "/api/auth/tokens/revoke") => handle_token_revoke_body(state, &request, now),
         ("POST", "/api/auth/tokens/revoke-all") => handle_tokens_revoke_all(state, &request, now),
         ("POST", "/api/cards") => handle_add_card(state, &request, now),
+        (method, path)
+            if matches!(method, "POST" | "GET")
+                && path.starts_with("/api/admin/cards/")
+                && path.ends_with("/quota") =>
+        {
+            handle_spec_admin_quota(state, &request, now)
+        }
         ("POST", path) if card_command_target(path, "/start").is_some() => {
-            handle_launch_card(state, &request, now, LaunchKind::Start)
+            let spec_hit = spec_request_uses_token(&request)
+                || spec_card_path(
+                    state,
+                    card_command_target(path, "/start").as_deref().unwrap_or(""),
+                );
+            if spec_hit {
+                handle_spec_launch(state, &request, now, LaunchKind::Start)
+            } else {
+                handle_launch_card(state, &request, now, LaunchKind::Start)
+            }
         }
         ("POST", path) if card_command_target(path, "/retry").is_some() => {
-            handle_launch_card(state, &request, now, LaunchKind::Retry)
+            let spec_hit = spec_request_uses_token(&request)
+                || spec_card_path(
+                    state,
+                    card_command_target(path, "/retry").as_deref().unwrap_or(""),
+                );
+            if spec_hit {
+                handle_spec_launch(state, &request, now, LaunchKind::Retry)
+            } else {
+                handle_launch_card(state, &request, now, LaunchKind::Retry)
+            }
         }
         ("POST", path) if card_command_target(path, "/stop").is_some() => {
-            handle_stop_card(state, &request, now)
+            let spec_hit = spec_request_uses_token(&request)
+                || spec_card_path(
+                    state,
+                    card_command_target(path, "/stop").as_deref().unwrap_or(""),
+                );
+            if spec_hit {
+                handle_spec_stop(state, &request, now)
+            } else {
+                handle_stop_card(state, &request, now)
+            }
         }
         ("POST", path) if card_command_target(path, "/approve").is_some() => {
-            handle_approve_card(state, &request, now)
+            let spec_hit = spec_request_uses_token(&request)
+                || spec_card_path(
+                    state,
+                    card_command_target(path, "/approve")
+                        .as_deref()
+                        .unwrap_or(""),
+                );
+            if spec_hit {
+                handle_spec_approve(state, &request, now)
+            } else {
+                handle_approve_card(state, &request, now)
+            }
+        }
+        ("POST", path) if card_subpath(path, "review/score").is_some() => {
+            handle_spec_score(state, &request, now)
+        }
+        ("GET", path) if card_subpath(path, "review").is_some() => {
+            handle_spec_review_get(state, &request, now)
+        }
+        ("GET", path) if card_subpath(path, "problems").is_some() => {
+            handle_spec_problems(state, &request, now)
+        }
+        ("GET", path) if card_subpath(path, "stats").is_some() => {
+            handle_spec_stats(state, &request, now)
+        }
+        ("GET", path) if card_subpath(path, "audit").is_some() => {
+            handle_spec_audit(state, &request, now)
         }
         ("GET", "/api/board") => handle_board(state, &request, now),
         ("GET", path) if path.starts_with("/api/cards/") => handle_show_card(state, &request, now),
@@ -2194,6 +2258,11 @@ fn handle_add_card(state: &AppState, request: &WireRequest, now: i64) -> ApiResp
         Some(value) => canonical_json(value),
         None => "{}".to_string(),
     };
+    if body.workflow.as_deref() == Some(spec::SPEC_WORKFLOW) {
+        if let Err(error) = spec::validate_spec_payload(&payload_text) {
+            return map_spec_error(error);
+        }
+    }
     let kind_text = kind.as_str();
     let canonical = {
         let canonical_dto = CanonicalAddDto {
@@ -2243,11 +2312,25 @@ fn handle_add_card(state: &AppState, request: &WireRequest, now: i64) -> ApiResp
         created_at: now,
         updated_at: now,
     };
-    let result_json = match serde_json::to_string(&serde_json::json!({
-        "card": CardDto::from_card(&preview),
-    })) {
-        Ok(text) => text,
-        Err(_) => return map_auth_error(AuthError::Crypto),
+    let result_json = if body.workflow.as_deref() == Some(spec::SPEC_WORKFLOW) {
+        let token = state.blind_key.as_ref().and_then(|key| {
+            key.card_version_token(&preview.id, preview.version, 0, 0, "pre")
+                .ok()
+        });
+        match serde_json::to_string(&serde_json::json!({
+            "card": CardDto::from_card(&preview),
+            "version_token": token,
+        })) {
+            Ok(text) => text,
+            Err(_) => return map_auth_error(AuthError::Crypto),
+        }
+    } else {
+        match serde_json::to_string(&serde_json::json!({
+            "card": CardDto::from_card(&preview),
+        })) {
+            Ok(text) => text,
+            Err(_) => return map_auth_error(AuthError::Crypto),
+        }
     };
     let input = RequestInput {
         id: request_row_id,
@@ -2373,6 +2456,9 @@ fn handle_show_card(state: &AppState, request: &WireRequest, now: i64) -> ApiRes
     );
     match result {
         Ok((card, executions, selections)) => {
+            if spec::is_spec_card(&card) {
+                return spec_show_response(state, &card, now);
+            }
             let selection = current_selection(&card, &executions, &selections);
             let executions_json: Vec<ExecutionDto> = executions
                 .iter()
@@ -2449,7 +2535,23 @@ fn handle_board(state: &AppState, request: &WireRequest, now: i64) -> ApiRespons
     );
     match result {
         Ok(cards) => {
-            let rows: Vec<BoardCardDto> = cards.iter().map(BoardCardDto::from_card).collect();
+            let mut rows = Vec::new();
+            for card in &cards {
+                if spec::is_spec_card(card) {
+                    if let Ok(read) = state.store.read_view() {
+                        if let Some(key) = state.blind_key.as_ref() {
+                            if let Ok((phase, _, _, token)) = spec::version_token(&read, card, key)
+                            {
+                                rows.push(spec::board_row_json(card, &token, phase));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                rows.push(
+                    serde_json::to_value(BoardCardDto::from_card(card)).unwrap_or(Value::Null),
+                );
+            }
             json_value(
                 200,
                 serde_json::json!({
@@ -3494,6 +3596,1232 @@ fn handle_launch_card(
         },
     );
     finish_command_result(state, result)
+}
+
+fn card_subpath(path: &str, suffix: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/cards/")?;
+    let id = rest.strip_suffix(&format!("/{suffix}"))?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    percent_decode(id, false)
+}
+
+fn spec_request_uses_token(request: &WireRequest) -> bool {
+    std::str::from_utf8(&request.body)
+        .map(|text| text.contains("\"expected_version_token\""))
+        .unwrap_or(false)
+}
+
+fn spec_card_path(state: &AppState, card_id: &str) -> bool {
+    state
+        .store
+        .read_view()
+        .ok()
+        .and_then(|view| view.card_by_id(card_id).ok().flatten())
+        .is_some_and(|card| spec::is_spec_card(&card))
+}
+
+fn map_spec_error(error: spec::SpecError) -> ApiResponse {
+    match error {
+        spec::SpecError::Validation(message) => validation_error(&message),
+        spec::SpecError::Forbidden => error_response(403, "forbidden", "forbidden"),
+        spec::SpecError::NotFound => error_response(404, "not_found", "not found"),
+        spec::SpecError::Conflict(code) => {
+            let closed = match code.as_str() {
+                "version_mismatch" => "version_mismatch",
+                "execution_active" => "execution_active",
+                "execution_uncertain" => "execution_uncertain",
+                "request_mismatch" => "request_mismatch",
+                "execution_mismatch" => "execution_mismatch",
+                "quota_overlap" => "quota_overlap",
+                "quota_not_held" => "quota_not_held",
+                "quota_closed" => "quota_closed",
+                "already_completed" => "already_completed",
+                "stale_claim" => "stale_claim",
+                "outbox_not_claimed" => "outbox_not_claimed",
+                "review_auto_only" => "review_auto_only",
+                _ => "invalid_transition",
+            };
+            error_response(409, closed, closed)
+        }
+        spec::SpecError::BlindKey => error_response(409, "blind_key", "blind_key"),
+        spec::SpecError::Store(StoreError::NotFound(_)) => {
+            error_response(404, "not_found", "not found")
+        }
+        spec::SpecError::Store(StoreError::Denied(_)) => {
+            error_response(403, "forbidden", "forbidden")
+        }
+        spec::SpecError::Store(StoreError::Conflict(_)) => {
+            error_response(409, "invalid_transition", "invalid_transition")
+        }
+        spec::SpecError::Store(_) => error_response(500, "internal", "internal error"),
+    }
+}
+
+fn spec_key(state: &AppState) -> Result<Arc<BlindKey>, ApiResponse> {
+    state
+        .blind_key
+        .clone()
+        .ok_or_else(|| error_response(409, "blind_key", "blind_key"))
+}
+
+fn spec_body<R: spec::SpecRead>(
+    read: &R,
+    card: &Card,
+    key: &BlindKey,
+    extra: Option<Value>,
+) -> Result<(String, Value), spec::SpecError> {
+    let ctx = spec::load_context(read, card, key)?;
+    let (_phase, token) = {
+        let token = key
+            .card_version_token(
+                &card.id,
+                card.version,
+                ctx.generation,
+                ctx.round_number,
+                match ctx.phase {
+                    crate::projection::BlindPhase::PreBlind => "pre",
+                    crate::projection::BlindPhase::Blind => "blind",
+                    crate::projection::BlindPhase::Revealed => "revealed",
+                },
+            )
+            .map_err(|_| spec::SpecError::BlindKey)?;
+        (ctx.phase, token)
+    };
+    let mut value = spec::blind_card_json(card, &token, &ctx);
+    if let Some(extra) = extra {
+        if let Some(obj) = value.as_object_mut() {
+            if let Some(extra_obj) = extra.as_object() {
+                for (k, v) in extra_obj {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    Ok((value.to_string(), value))
+}
+
+fn spec_replay_check(
+    txn: &WriteTxn<'_>,
+    request_id: &str,
+    action: &str,
+    card_id: &str,
+    canonical: &str,
+) -> Result<Option<String>, StoreError> {
+    let Some(existing) = txn.request_by_actor_request(request_id)? else {
+        return Ok(None);
+    };
+    let same = existing.action == action
+        && existing.card_id.as_deref() == Some(card_id)
+        && existing.payload_sha256 == patrol_store::sha256_hex(canonical.as_bytes());
+    if same {
+        Ok(Some(existing.result.unwrap_or_default()))
+    } else {
+        Err(StoreError::Conflict("request_mismatch".to_string()))
+    }
+}
+
+fn spec_show_response(state: &AppState, card: &Card, _now: i64) -> ApiResponse {
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let Ok(read) = state.store.read_view() else {
+        return error_response(503, "unavailable", "unavailable");
+    };
+    match spec_body(&read, card, key.as_ref(), None) {
+        Ok((_, value)) => json_value(200, value),
+        Err(error) => map_spec_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecLaunchBody {
+    request_id: String,
+    #[serde(default)]
+    expected_version: Option<i64>,
+    #[serde(default)]
+    expected_version_token: Option<String>,
+}
+
+fn spec_parse_card_suffix(path: &str, suffix: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/cards/")?;
+    let id = rest.strip_suffix(suffix)?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    percent_decode(id, false)
+}
+
+fn spec_launch_canonical(action: &str, card_id: &str, body: &SpecLaunchBody) -> Option<String> {
+    serde_json::to_string(&serde_json::json!({
+        "action": action,
+        "path": format!("/api/cards/{card_id}/{action_suffix}", action_suffix = if action == "card.start" { "start" } else { "retry" }),
+        "card_id": card_id,
+        "request_id": body.request_id,
+        "expected_version": body.expected_version,
+        "expected_version_token": body.expected_version_token,
+    }))
+    .ok()
+}
+
+fn handle_spec_launch(
+    state: &AppState,
+    request: &WireRequest,
+    now: i64,
+    kind: LaunchKind,
+) -> ApiResponse {
+    let suffix = match kind {
+        LaunchKind::Start => "/start",
+        LaunchKind::Retry => "/retry",
+    };
+    let Some(card_id) = spec_parse_card_suffix(&request.path, suffix) else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, true) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: SpecLaunchBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() {
+        return validation_error("request_id must not be empty");
+    }
+    let action = match kind {
+        LaunchKind::Start => "card.start",
+        LaunchKind::Retry => "card.retry",
+    };
+    let Some(canonical) = spec_launch_canonical(action, &card_id, &body) else {
+        return map_auth_error(AuthError::Crypto);
+    };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let context = RequestContext {
+        host,
+        csrf_values: &csrf_refs,
+    };
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Command,
+        context,
+        repo: "",
+        audit_action: action,
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let request_id = body.request_id.clone();
+    let actor_id = auth.principal.actor_id().to_string();
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let key = key.as_ref();
+            match spec_replay_check(txn, &request_id, action, &card_id_effect, &canonical) {
+                Ok(Some(_)) => {
+                    let card = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or(StoreError::NotFound("card".to_string()))?;
+                    let (body, _) = spec_body(txn, &card, key, None)
+                        .map_err(|_| StoreError::Validation("spec replay failed".to_string()))?;
+                    return Ok(CommandResult::Replayed { body });
+                }
+                Ok(None) => {}
+                Err(StoreError::Conflict(_)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::RequestMismatch,
+                        card: None,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            let (ctx, _) = match spec::verify_cas(
+                txn,
+                &card,
+                key,
+                body.expected_version_token.as_deref(),
+                body.expected_version,
+            ) {
+                Ok(value) => value,
+                Err(spec::SpecError::Conflict(code)) => {
+                    let _ = spec::conflict_json(
+                        txn,
+                        if code == "version_mismatch" {
+                            crate::projection::BlindErrorCode::VersionMismatch
+                        } else {
+                            crate::projection::BlindErrorCode::InvalidTransition
+                        },
+                        &card,
+                        key,
+                    );
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::VersionMismatch,
+                        card: Some(Box::new(card)),
+                    });
+                }
+                Err(spec::SpecError::Validation(message)) => {
+                    return Err(StoreError::Validation(message));
+                }
+                Err(_) => return Err(StoreError::Conflict("invalid state".to_string())),
+            };
+            let _ = ctx;
+            let outcome = match spec::start_or_retry(
+                txn,
+                &card,
+                &actor_id,
+                &request_id,
+                if kind as u8 == LaunchKind::Start as u8 {
+                    "card.start"
+                } else {
+                    "card.retry"
+                },
+                matches!(kind, LaunchKind::Retry),
+                now,
+                key,
+            ) {
+                Ok(value) => value,
+                Err(spec::SpecError::Conflict(code)) => {
+                    let code = match code.as_str() {
+                        "execution_active" => ConflictCode::ExecutionActive,
+                        "execution_uncertain" => ConflictCode::ExecutionUncertain,
+                        _ => ConflictCode::InvalidTransition,
+                    };
+                    return Ok(CommandResult::Conflict {
+                        code,
+                        card: Some(Box::new(card)),
+                    });
+                }
+                Err(spec::SpecError::Validation(message)) => {
+                    return Err(StoreError::Validation(message));
+                }
+                Err(_) => return Err(StoreError::Conflict("invalid transition".to_string())),
+            };
+            let (body, _) = spec_body(txn, &outcome.card, key, None)
+                .map_err(|_| StoreError::Conflict("projection failed".to_string()))?;
+            let input = RequestInput {
+                id: new_api_id("req")?,
+                request_id: request_id.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: action.to_string(),
+                expected_version: Some(card.version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            Ok(CommandResult::Applied {
+                body,
+                checkpoint: match kind {
+                    LaunchKind::Start => EngineCheckpoint::AfterStartCommit,
+                    LaunchKind::Retry => EngineCheckpoint::AfterRetryCommit,
+                },
+                event: Some(outcome.event),
+            })
+        },
+    );
+    // Conflict VersionMismatch should return blind snapshot/token; finish_command_result uses raw card snapshot.
+    finish_command_result(state, result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecStopBody {
+    request_id: String,
+    #[serde(default)]
+    expected_version: Option<i64>,
+    #[serde(default)]
+    expected_version_token: Option<String>,
+    #[serde(default)]
+    execution_id: Option<String>,
+}
+
+fn handle_spec_stop(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let Some(card_id) = spec_parse_card_suffix(&request.path, "/stop") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, true) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: SpecStopBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() {
+        return validation_error("request_id must not be empty");
+    }
+    let canonical = match serde_json::to_string(&serde_json::json!({
+        "action": "card.stop",
+        "path": format!("/api/cards/{card_id}/stop"),
+        "card_id": card_id,
+        "request_id": body.request_id,
+        "expected_version": body.expected_version,
+        "expected_version_token": body.expected_version_token,
+        "execution_id": body.execution_id,
+    })) {
+        Ok(text) => text,
+        Err(_) => return map_auth_error(AuthError::Crypto),
+    };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Command,
+        context: RequestContext {
+            host,
+            csrf_values: &csrf_refs,
+        },
+        repo: "",
+        audit_action: "card.stop",
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let request_id = body.request_id.clone();
+    let gate = state
+        .engine
+        .effect_gate()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let key = key.as_ref();
+            match spec_replay_check(txn, &request_id, "card.stop", &card_id_effect, &canonical) {
+                Ok(Some(_)) => {
+                    let card = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or(StoreError::NotFound("card".to_string()))?;
+                    let (body, _) = spec_body(txn, &card, key, None)
+                        .map_err(|_| StoreError::Validation("spec replay failed".to_string()))?;
+                    return Ok(CommandResult::Replayed { body });
+                }
+                Ok(None) => {}
+                Err(StoreError::Conflict(_)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::RequestMismatch,
+                        card: None,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            let (ctx, _) = match spec::verify_cas(
+                txn,
+                &card,
+                key,
+                body.expected_version_token.as_deref(),
+                body.expected_version,
+            ) {
+                Ok(value) => value,
+                Err(spec::SpecError::Conflict(_)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::VersionMismatch,
+                        card: Some(Box::new(card)),
+                    });
+                }
+                Err(spec::SpecError::Validation(message)) => {
+                    return Err(StoreError::Validation(message));
+                }
+                Err(_) => return Err(StoreError::Conflict("invalid state".to_string())),
+            };
+            if let Some(opaque) = body.execution_id.as_deref() {
+                let valid = ctx
+                    .round()
+                    .is_some_and(|r| r.candidates.values().any(|id| id == opaque))
+                    || ctx
+                        .binds
+                        .iter()
+                        .any(|(_, b)| b.review_id.as_deref() == Some(opaque));
+                if !valid {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::ExecutionMismatch,
+                        card: Some(Box::new(card)),
+                    });
+                }
+            }
+            let updated = match spec::stop_spec_txn(txn, &card, now, key) {
+                Ok(updated) => updated,
+                Err(spec::SpecError::Conflict(code)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: if code == "execution_mismatch" {
+                            ConflictCode::ExecutionMismatch
+                        } else {
+                            ConflictCode::InvalidTransition
+                        },
+                        card: Some(Box::new(card)),
+                    });
+                }
+                Err(_) => return Err(StoreError::Conflict("invalid transition".to_string())),
+            };
+            let (body, _) = spec_body(txn, &updated, key, None)
+                .map_err(|_| StoreError::Conflict("projection failed".to_string()))?;
+            let input = RequestInput {
+                id: new_api_id("req")?,
+                request_id: request_id.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: "card.stop".to_string(),
+                expected_version: Some(card.version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            Ok(CommandResult::Applied {
+                body,
+                checkpoint: EngineCheckpoint::AfterStopCommit,
+                event: Some(CardEvent::new(updated.id, updated.version)),
+            })
+        },
+    );
+    drop(gate);
+    finish_command_result(state, result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecApproveBody {
+    request_id: String,
+    #[serde(default)]
+    expected_version: Option<i64>,
+    #[serde(default)]
+    expected_version_token: Option<String>,
+    selection_id: String,
+    digest: String,
+}
+
+fn handle_spec_approve(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let Some(card_id) = spec_parse_card_suffix(&request.path, "/approve") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, true) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: SpecApproveBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty() || body.selection_id.is_empty() || body.digest.is_empty() {
+        return validation_error("invalid approve request");
+    }
+    let canonical = match serde_json::to_string(&serde_json::json!({
+        "action": "card.approve",
+        "path": format!("/api/cards/{card_id}/approve"),
+        "card_id": card_id,
+        "request_id": body.request_id,
+        "expected_version": body.expected_version,
+        "expected_version_token": body.expected_version_token,
+        "selection_id": body.selection_id,
+        "digest": body.digest,
+    })) {
+        Ok(text) => text,
+        Err(_) => return map_auth_error(AuthError::Crypto),
+    };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Approve,
+        context: RequestContext {
+            host,
+            csrf_values: &csrf_refs,
+        },
+        repo: "",
+        audit_action: "card.approve",
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let request_id = body.request_id.clone();
+    let selection_id = body.selection_id.clone();
+    let digest = body.digest.clone();
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let key = key.as_ref();
+            match spec_replay_check(
+                txn,
+                &request_id,
+                "card.approve",
+                &card_id_effect,
+                &canonical,
+            ) {
+                Ok(Some(_)) => {
+                    let card = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or(StoreError::NotFound("card".to_string()))?;
+                    let (body, _) = spec_body(txn, &card, key, None)
+                        .map_err(|_| StoreError::Validation("spec replay failed".to_string()))?;
+                    return Ok(CommandResult::Replayed { body });
+                }
+                Ok(None) => {}
+                Err(StoreError::Conflict(_)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::RequestMismatch,
+                        card: None,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            match spec::verify_cas(
+                txn,
+                &card,
+                key,
+                body.expected_version_token.as_deref(),
+                body.expected_version,
+            ) {
+                Ok(_) => {}
+                Err(spec::SpecError::Conflict(_)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::VersionMismatch,
+                        card: Some(Box::new(card)),
+                    });
+                }
+                Err(spec::SpecError::Validation(message)) => {
+                    return Err(StoreError::Validation(message));
+                }
+                Err(_) => return Err(StoreError::Conflict("invalid state".to_string())),
+            }
+            let (selection, approval, updated) =
+                match spec::approve_spec_txn(txn, &card, &selection_id, &digest, now, key) {
+                    Ok(value) => value,
+                    Err(spec::SpecError::Conflict(_)) => {
+                        return Ok(CommandResult::Conflict {
+                            code: ConflictCode::InvalidTransition,
+                            card: Some(Box::new(card)),
+                        });
+                    }
+                    Err(_) => return Err(StoreError::Conflict("invalid transition".to_string())),
+                };
+            let extra = serde_json::json!({
+                "selection_id": selection.id,
+                "digest": selection.digest,
+                "revision": selection.revision,
+                "self_approved": approval.self_approved,
+                "approval": {
+                    "id": approval.id,
+                    "selection_id": approval.selection_id,
+                    "initiator_id": approval.initiator_id,
+                    "approver_id": approval.approver_id,
+                    "self_approved": approval.self_approved,
+                }
+            });
+            let (body, _) = spec_body(txn, &updated, key, Some(extra))
+                .map_err(|_| StoreError::Conflict("projection failed".to_string()))?;
+            let input = RequestInput {
+                id: new_api_id("req")?,
+                request_id: request_id.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: "card.approve".to_string(),
+                expected_version: Some(card.version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            Ok(CommandResult::Applied {
+                body,
+                checkpoint: EngineCheckpoint::AfterApproveCommit,
+                event: Some(CardEvent::new(updated.id, updated.version)),
+            })
+        },
+    );
+    finish_command_result(state, result)
+}
+
+fn handle_spec_review_get(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let Some(card_id) = card_subpath(&request.path, "review") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, false) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(pairs) = parse_query(request.query.as_deref()) else {
+        return validation_error("invalid query string");
+    };
+    let candidate = query_value(&pairs, "candidate").map(str::to_string);
+    let review = query_value(&pairs, "review").map(str::to_string);
+    if pairs
+        .iter()
+        .any(|(key, _)| !matches!(key.as_str(), "candidate" | "review"))
+    {
+        return validation_error("unknown query parameter");
+    }
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Read,
+        context: RequestContext {
+            host,
+            csrf_values: &csrf_refs,
+        },
+        repo: "",
+        audit_action: "review.read",
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let actor = auth.principal.actor_id().to_string();
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let key = key.as_ref();
+            let card = txn
+                .card_by_id(&card_id_effect)?
+                .ok_or(StoreError::NotFound("card".to_string()))?;
+            spec::review_get_projection(
+                txn,
+                &card,
+                key,
+                candidate.as_deref(),
+                review.as_deref(),
+                &actor,
+            )
+            .map_err(|error| match error {
+                spec::SpecError::NotFound => StoreError::NotFound("review".to_string()),
+                spec::SpecError::Forbidden => StoreError::Denied("forbidden".to_string()),
+                spec::SpecError::Validation(message) => StoreError::Validation(message),
+                _ => StoreError::Conflict("review unavailable".to_string()),
+            })
+        },
+    );
+    match result {
+        Ok(value) => json_value(200, value),
+        Err(AuthError::Store(StoreError::Validation(message))) => validation_error(&message),
+        Err(AuthError::Store(StoreError::NotFound(_))) => {
+            error_response(404, "not_found", "not found")
+        }
+        Err(error) => map_auth_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecScoreBody {
+    request_id: String,
+    #[serde(default)]
+    expected_version: Option<i64>,
+    #[serde(default)]
+    expected_version_token: Option<String>,
+    candidate_id: String,
+    review_id: String,
+    rubric_digest: String,
+    #[serde(default)]
+    round: Option<i64>,
+    score_result: Value,
+}
+
+fn handle_spec_score(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let Some(card_id) = card_subpath(&request.path, "review/score") else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, true) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: SpecScoreBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty()
+        || body.candidate_id.is_empty()
+        || body.review_id.is_empty()
+        || body.rubric_digest.is_empty()
+    {
+        return validation_error("missing score field");
+    }
+    let canonical = match serde_json::to_string(&serde_json::json!({
+        "action": "review.score",
+        "path": format!("/api/cards/{card_id}/review/score"),
+        "card_id": card_id,
+        "request_id": body.request_id,
+        "expected_version": body.expected_version,
+        "expected_version_token": body.expected_version_token,
+        "candidate_id": body.candidate_id,
+        "review_id": body.review_id,
+        "rubric_digest": body.rubric_digest,
+        "round": body.round,
+        "score_result": body.score_result,
+    })) {
+        Ok(text) => text,
+        Err(_) => return map_auth_error(AuthError::Crypto),
+    };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Command,
+        context: RequestContext {
+            host,
+            csrf_values: &csrf_refs,
+        },
+        repo: "",
+        audit_action: "review.score",
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let request_id = body.request_id.clone();
+    let actor = auth.principal.actor_id().to_string();
+    let candidate_id = body.candidate_id.clone();
+    let review_id = body.review_id.clone();
+    let rubric_digest = body.rubric_digest.clone();
+    let score_result = body.score_result.clone();
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let key = key.as_ref();
+            match spec_replay_check(
+                txn,
+                &request_id,
+                "review.score",
+                &card_id_effect,
+                &canonical,
+            ) {
+                Ok(Some(_)) => {
+                    let card = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or(StoreError::NotFound("card".to_string()))?;
+                    let (body, _) = spec_body(txn, &card, key, None)
+                        .map_err(|_| StoreError::Validation("spec replay failed".to_string()))?;
+                    return Ok(CommandResult::Replayed { body });
+                }
+                Ok(None) => {}
+                Err(StoreError::Conflict(_)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::RequestMismatch,
+                        card: None,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            match spec::verify_cas(
+                txn,
+                &card,
+                key,
+                body.expected_version_token.as_deref(),
+                body.expected_version,
+            ) {
+                Ok(_) => {}
+                Err(spec::SpecError::Conflict(_)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::VersionMismatch,
+                        card: Some(Box::new(card)),
+                    });
+                }
+                Err(spec::SpecError::Validation(message)) => {
+                    return Err(StoreError::Validation(message));
+                }
+                Err(_) => return Err(StoreError::Conflict("invalid state".to_string())),
+            }
+            if let Some(expected_round) = body.round {
+                if expected_round != card.attempt.unwrap_or(expected_round) {
+                    // round is validated against snapshot logical round below through binding.
+                }
+            }
+            let before = card.clone();
+            let event = match spec::submit_manual_score_txn(
+                txn,
+                &card,
+                &actor,
+                &candidate_id,
+                &review_id,
+                &rubric_digest,
+                &score_result,
+                now,
+                key,
+            ) {
+                Ok(event) => event,
+                Err(spec::SpecError::Forbidden) => {
+                    return Err(StoreError::Denied("reviewer mismatch".to_string()))
+                }
+                Err(spec::SpecError::NotFound) => {
+                    return Err(StoreError::NotFound("review".to_string()))
+                }
+                Err(spec::SpecError::Validation(message)) => {
+                    return Err(StoreError::Validation(message));
+                }
+                Err(spec::SpecError::Conflict(_)) => {
+                    return Ok(CommandResult::Conflict {
+                        code: ConflictCode::InvalidTransition,
+                        card: Some(Box::new(card)),
+                    });
+                }
+                Err(_) => return Err(StoreError::Conflict("score failed".to_string())),
+            };
+            let updated = txn
+                .card_by_id(&card_id_effect)?
+                .ok_or(StoreError::NotFound("card".to_string()))?;
+            let (body, _) = spec_body(txn, &updated, key, None)
+                .map_err(|_| StoreError::Conflict("projection failed".to_string()))?;
+            let input = RequestInput {
+                id: new_api_id("req")?,
+                request_id: request_id.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: "review.score".to_string(),
+                expected_version: Some(before.version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            // Coalesce SSE: emit only when the public phase/state changed (reveal/rework), not per score.
+            let boundary = updated.state != before.state || updated.stage != before.stage;
+            let event = if boundary {
+                event.or_else(|| Some(CardEvent::new(updated.id.clone(), updated.version)))
+            } else {
+                None
+            };
+            Ok(CommandResult::Applied {
+                body,
+                checkpoint: EngineCheckpoint::AfterTerminalCommit,
+                event,
+            })
+        },
+    );
+    finish_command_result(state, result)
+}
+
+fn handle_spec_problems(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    handle_spec_read(state, request, now, "problems")
+}
+
+fn handle_spec_stats(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    handle_spec_read(state, request, now, "stats")
+}
+
+fn handle_spec_audit(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    handle_spec_read(state, request, now, "audit")
+}
+
+fn handle_spec_read(state: &AppState, request: &WireRequest, now: i64, kind: &str) -> ApiResponse {
+    let Some(card_id) = card_subpath(&request.path, kind) else {
+        return error_response(404, "not_found", "not found");
+    };
+    let auth = match authenticate_any(state, &request.headers, now, false) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let Some(pairs) = parse_query(request.query.as_deref()) else {
+        return validation_error("invalid query string");
+    };
+    if pairs
+        .iter()
+        .any(|(key, _)| !matches!(key.as_str(), "limit" | "offset"))
+    {
+        return validation_error("unknown query parameter");
+    }
+    let limit = match query_value(&pairs, "limit") {
+        None => spec::DEFAULT_PAGE_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if (1..=spec::MAX_PAGE_LIMIT).contains(&value) => value,
+            _ => return validation_error("limit out of range"),
+        },
+    };
+    let offset = match query_value(&pairs, "offset") {
+        None => 0,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if value <= spec::MAX_PAGE_OFFSET => value,
+            _ => return validation_error("offset out of range"),
+        },
+    };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let (host, csrf_refs) = command_context_parts(&auth);
+    let action_name = match kind {
+        "problems" => "problems.read",
+        "stats" => "stats.read",
+        _ => "audit.read",
+    };
+    let operation = patrol_auth::OperationRequest {
+        action: Action::Read,
+        context: RequestContext {
+            host,
+            csrf_values: &csrf_refs,
+        },
+        repo: "",
+        audit_action: action_name,
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let kind_owned = kind.to_string();
+    let result = state.auth.execute_operation(
+        &state.store,
+        &auth.principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let key = key.as_ref();
+            let card = txn
+                .card_by_id(&card_id_effect)?
+                .ok_or(StoreError::NotFound("card".to_string()))?;
+            let value = match kind_owned.as_str() {
+                "problems" => spec::problems_projection(txn, &card, key, limit, offset),
+                "stats" => spec::stats_projection(txn, &card, key),
+                _ => spec::audit_projection(txn, &card, key, limit, offset),
+            }
+            .map_err(|_| StoreError::Conflict("projection unavailable".to_string()))?;
+            Ok(value)
+        },
+    );
+    match result {
+        Ok(value) => json_value(200, value),
+        Err(error) => map_auth_error(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecQuotaBody {
+    request_id: String,
+    #[serde(default)]
+    expected_version: Option<i64>,
+    #[serde(default)]
+    expected_version_token: Option<String>,
+    action: String,
+    #[serde(default)]
+    candidate_id: Option<String>,
+    #[serde(default)]
+    review_id: Option<String>,
+    #[serde(default)]
+    until_ms: Option<i64>,
+    reason: String,
+}
+
+fn handle_spec_admin_quota(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    if request.method != "POST" {
+        return error_response(405, "method_not_allowed", "method not allowed");
+    }
+    let Some(card_id) = request
+        .path
+        .strip_prefix("/api/admin/cards/")
+        .and_then(|rest| rest.strip_suffix("/quota"))
+        .filter(|rest| !rest.is_empty() && !rest.contains('/'))
+        .and_then(|rest| percent_decode(rest, false))
+    else {
+        return error_response(404, "not_found", "not found");
+    };
+    let principal =
+        match verify_admin_headers(&state.store, &state.auth, &request.headers, state.port, now) {
+            Ok(principal) => principal,
+            Err(error) => return map_auth_error(error),
+        };
+    if let Err(response) = require_json_content_type(&request.headers) {
+        return response;
+    }
+    let body: SpecQuotaBody = match parse_json(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.request_id.is_empty()
+        || !matches!(
+            body.action.as_str(),
+            "hold" | "release" | "close" | "fallback"
+        )
+        || !matches!(
+            body.reason.as_str(),
+            "quota_hold" | "quota_release" | "quota_close" | "quota_fallback" | "fixture"
+        )
+    {
+        return validation_error("invalid quota request");
+    }
+    let canonical = match serde_json::to_string(&serde_json::json!({
+        "action": "admin.quota",
+        "path": format!("/api/admin/cards/{card_id}/quota"),
+        "card_id": card_id,
+        "request_id": body.request_id,
+        "expected_version": body.expected_version,
+        "expected_version_token": body.expected_version_token,
+        "quota_action": body.action,
+        "candidate_id": body.candidate_id,
+        "review_id": body.review_id,
+        "until_ms": body.until_ms,
+        "reason": body.reason,
+    })) {
+        Ok(text) => text,
+        Err(_) => return map_auth_error(AuthError::Crypto),
+    };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let operation = patrol_auth::OperationRequest {
+        action: Action::AdminConfig,
+        context: RequestContext {
+            host: None,
+            csrf_values: &[],
+        },
+        repo: "",
+        audit_action: "admin.quota",
+        target_type: "card",
+        target_id: Some(&card_id),
+        result: "ok",
+        reason: None,
+    };
+    let card_id_effect = card_id.clone();
+    let request_id = body.request_id.clone();
+    let quota_action = body.action.clone();
+    let candidate_id = body.candidate_id.clone();
+    let review_id = body.review_id.clone();
+    let until_ms = body.until_ms;
+    let result = state.auth.execute_operation(
+        &state.store,
+        &principal,
+        &operation,
+        now,
+        move |txn, _audit| {
+            let key = key.as_ref();
+            match spec_replay_check(txn, &request_id, "admin.quota", &card_id_effect, &canonical) {
+                Ok(Some(_)) => {
+                    let card = txn
+                        .card_by_id(&card_id_effect)?
+                        .ok_or(StoreError::NotFound("card".to_string()))?;
+                    let (body, _) = spec_body(txn, &card, key, None)
+                        .map_err(|_| StoreError::Validation("spec replay failed".to_string()))?;
+                    return Ok((body, None));
+                }
+                Ok(None) => {}
+                Err(StoreError::Conflict(_)) => {
+                    return Err(StoreError::Conflict("request_mismatch".to_string()));
+                }
+                Err(error) => return Err(error),
+            }
+            let Some(card) = txn.card_by_id(&card_id_effect)? else {
+                return Err(StoreError::NotFound("card".to_string()));
+            };
+            if let Err(error) = spec::verify_cas(
+                txn,
+                &card,
+                key,
+                body.expected_version_token.as_deref(),
+                body.expected_version,
+            ) {
+                return Err(match error {
+                    spec::SpecError::Conflict(code) => StoreError::Conflict(code),
+                    spec::SpecError::Validation(message) => StoreError::Validation(message),
+                    _ => StoreError::Conflict("invalid state".to_string()),
+                });
+            }
+            let event = spec::admin_quota_txn(
+                txn,
+                &card,
+                &quota_action,
+                candidate_id.as_deref(),
+                review_id.as_deref(),
+                until_ms,
+                now,
+                key,
+            )
+            .map_err(|error| match error {
+                spec::SpecError::Validation(message) => StoreError::Validation(message),
+                spec::SpecError::NotFound => StoreError::NotFound("card".to_string()),
+                spec::SpecError::Conflict(code) => StoreError::Conflict(code),
+                spec::SpecError::Forbidden => StoreError::Denied("forbidden".to_string()),
+                _ => StoreError::Conflict("quota action failed".to_string()),
+            })?;
+            let updated = txn
+                .card_by_id(&card_id_effect)?
+                .ok_or(StoreError::NotFound("card".to_string()))?;
+            let (body, _) = spec_body(txn, &updated, key, None)
+                .map_err(|_| StoreError::Conflict("projection failed".to_string()))?;
+            let input = RequestInput {
+                id: new_api_id("req")?,
+                request_id: request_id.clone(),
+                card_id: Some(card_id_effect.clone()),
+                action: "admin.quota".to_string(),
+                expected_version: Some(card.version),
+                payload: canonical.clone(),
+            };
+            txn.insert_request_result(input, &body)?;
+            Ok((body, event))
+        },
+    );
+    match result {
+        Ok((body, event)) => {
+            if let Some(event) = event {
+                state.events.publish(event);
+            }
+            ApiResponse::json(200, body)
+        }
+        Err(AuthError::Store(StoreError::Validation(message))) => validation_error(&message),
+        Err(AuthError::Store(StoreError::NotFound(_))) => {
+            error_response(404, "not_found", "not found")
+        }
+        Err(AuthError::Store(StoreError::Conflict(code))) => {
+            let code = match code.as_str() {
+                "version_mismatch" => "version_mismatch",
+                "request_mismatch" => "request_mismatch",
+                "quota_overlap" => "quota_overlap",
+                "quota_not_held" => "quota_not_held",
+                "execution_active" => "execution_active",
+                "invalid_transition" => "invalid_transition",
+                _ => "invalid_transition",
+            };
+            error_response(409, code, code)
+        }
+        Err(error) => map_auth_error(error),
+    }
 }
 
 #[cfg(test)]

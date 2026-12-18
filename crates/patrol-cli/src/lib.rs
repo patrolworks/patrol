@@ -323,6 +323,7 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                     "--card-id",
                     "--id",
                     "--expected-version",
+                    "--expected-version-token",
                     "--version",
                     "--request-id",
                 ],
@@ -337,39 +338,55 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                     ))
                 }
             };
-            let expected_raw = match (
+            let request_id = flag(&flags, "--request-id");
+            if let Some(token) = flag(&flags, "--expected-version-token") {
+                if flag(&flags, "--expected-version").is_some()
+                    || flag(&flags, "--version").is_some()
+                {
+                    return Err(CliError::Usage(
+                        "--expected-version-token cannot be combined with --expected-version"
+                            .to_string(),
+                    ));
+                }
+                if command == "start" {
+                    online::start_with_token(ctx, &target, token_file, card_id, token, request_id)
+                } else {
+                    online::retry_with_token(ctx, &target, token_file, card_id, token, request_id)
+                }
+            } else {
+                let expected_raw = match (
                 flag(&flags, "--expected-version"),
                 flag(&flags, "--version"),
             ) {
                 (Some(value), None) | (None, Some(value)) => value,
                 _ => {
                     return Err(CliError::Usage(
-                        "requires exactly one of --expected-version or --version".to_string(),
+                        "requires exactly one of --expected-version, --version or --expected-version-token".to_string(),
                     ))
                 }
             };
-            let expected_version: i64 = expected_raw
-                .parse()
-                .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
-            let request_id = flag(&flags, "--request-id");
-            if command == "start" {
-                online::start(
-                    ctx,
-                    &target,
-                    token_file,
-                    card_id,
-                    expected_version,
-                    request_id,
-                )
-            } else {
-                online::retry(
-                    ctx,
-                    &target,
-                    token_file,
-                    card_id,
-                    expected_version,
-                    request_id,
-                )
+                let expected_version: i64 = expected_raw
+                    .parse()
+                    .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
+                if command == "start" {
+                    online::start(
+                        ctx,
+                        &target,
+                        token_file,
+                        card_id,
+                        expected_version,
+                        request_id,
+                    )
+                } else {
+                    online::retry(
+                        ctx,
+                        &target,
+                        token_file,
+                        card_id,
+                        expected_version,
+                        request_id,
+                    )
+                }
             }
         }
         Some("stop") => {
@@ -382,6 +399,7 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                     "--card-id",
                     "--id",
                     "--expected-version",
+                    "--expected-version-token",
                     "--version",
                     "--execution-id",
                     "--request-id",
@@ -397,29 +415,49 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                     ))
                 }
             };
-            let expected_raw = match (
+            if let Some(token) = flag(&flags, "--expected-version-token") {
+                if flag(&flags, "--expected-version").is_some()
+                    || flag(&flags, "--version").is_some()
+                {
+                    return Err(CliError::Usage(
+                        "--expected-version-token cannot be combined with --expected-version"
+                            .to_string(),
+                    ));
+                }
+                online::stop_with_token(
+                    ctx,
+                    &target,
+                    token_file,
+                    card_id,
+                    token,
+                    flag(&flags, "--execution-id"),
+                    flag(&flags, "--request-id"),
+                )
+            } else {
+                let expected_raw = match (
                 flag(&flags, "--expected-version"),
                 flag(&flags, "--version"),
             ) {
                 (Some(value), None) | (None, Some(value)) => value,
                 _ => {
                     return Err(CliError::Usage(
-                        "stop requires exactly one of --expected-version or --version".to_string(),
+                        "stop requires exactly one of --expected-version, --version or --expected-version-token".to_string(),
                     ))
                 }
             };
-            let expected_version: i64 = expected_raw
-                .parse()
-                .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
-            online::stop(
-                ctx,
-                &target,
-                token_file,
-                card_id,
-                expected_version,
-                flag(&flags, "--execution-id"),
-                flag(&flags, "--request-id"),
-            )
+                let expected_version: i64 = expected_raw
+                    .parse()
+                    .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
+                online::stop(
+                    ctx,
+                    &target,
+                    token_file,
+                    card_id,
+                    expected_version,
+                    flag(&flags, "--execution-id"),
+                    flag(&flags, "--request-id"),
+                )
+            }
         }
         Some("approve") => {
             ensure_offline_not_root(ctx)?;
@@ -431,6 +469,7 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                     "--card-id",
                     "--id",
                     "--expected-version",
+                    "--expected-version-token",
                     "--version",
                     "--selection-id",
                     "--digest",
@@ -447,30 +486,163 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                     ))
                 }
             };
-            let expected_raw = match (
+            if let Some(token) = flag(&flags, "--expected-version-token") {
+                if flag(&flags, "--expected-version").is_some()
+                    || flag(&flags, "--version").is_some()
+                {
+                    return Err(CliError::Usage(
+                        "--expected-version-token cannot be combined with --expected-version"
+                            .to_string(),
+                    ));
+                }
+                online::approve_with_token(
+                    ctx,
+                    &target,
+                    token_file,
+                    card_id,
+                    token,
+                    required_flag(&flags, "--selection-id")?,
+                    required_flag(&flags, "--digest")?,
+                    flag(&flags, "--request-id"),
+                )
+            } else {
+                let expected_raw = match (
                 flag(&flags, "--expected-version"),
                 flag(&flags, "--version"),
             ) {
                 (Some(value), None) | (None, Some(value)) => value,
                 _ => {
                     return Err(CliError::Usage(
-                        "approve requires exactly one of --expected-version or --version"
+                        "approve requires exactly one of --expected-version, --version or --expected-version-token"
                             .to_string(),
                     ))
                 }
             };
-            let expected_version: i64 = expected_raw
-                .parse()
-                .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
-            online::approve(
+                let expected_version: i64 = expected_raw
+                    .parse()
+                    .map_err(|_| CliError::Usage("invalid --expected-version value".to_string()))?;
+                online::approve(
+                    ctx,
+                    &target,
+                    token_file,
+                    card_id,
+                    expected_version,
+                    required_flag(&flags, "--selection-id")?,
+                    required_flag(&flags, "--digest")?,
+                    flag(&flags, "--request-id"),
+                )
+            }
+        }
+        Some("review") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(
+                args.collect(),
+                &[
+                    "--url",
+                    "--token-file",
+                    "--card-id",
+                    "--id",
+                    "--candidate",
+                    "--review",
+                ],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            let card_id = match (flag(&flags, "--card-id"), flag(&flags, "--id")) {
+                (Some(card_id), None) | (None, Some(card_id)) => card_id,
+                _ => {
+                    return Err(CliError::Usage(
+                        "review requires exactly one of --card-id or --id".to_string(),
+                    ))
+                }
+            };
+            online::review(
                 ctx,
                 &target,
                 token_file,
                 card_id,
-                expected_version,
-                required_flag(&flags, "--selection-id")?,
-                required_flag(&flags, "--digest")?,
+                flag(&flags, "--candidate"),
+                flag(&flags, "--review"),
+            )
+        }
+        Some("score") => {
+            ensure_offline_not_root(ctx)?;
+            if args.next().as_deref() != Some("submit") {
+                return Err(CliError::Usage("score requires submit".to_string()));
+            }
+            let flags = parse_flags(
+                args.collect(),
+                &[
+                    "--url",
+                    "--token-file",
+                    "--card-id",
+                    "--expected-version-token",
+                    "--candidate",
+                    "--review",
+                    "--rubric-digest",
+                    "--file",
+                    "--request-id",
+                ],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            online::score(
+                ctx,
+                &target,
+                token_file,
+                required_flag(&flags, "--card-id")?,
+                Some(required_flag(&flags, "--expected-version-token")?),
+                required_flag(&flags, "--candidate")?,
+                required_flag(&flags, "--review")?,
+                required_flag(&flags, "--rubric-digest")?,
+                Path::new(required_flag(&flags, "--file")?),
                 flag(&flags, "--request-id"),
+            )
+        }
+        Some("problems") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(
+                args.collect(),
+                &["--url", "--token-file", "--card-id", "--limit", "--offset"],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            online::problems(
+                ctx,
+                &target,
+                token_file,
+                required_flag(&flags, "--card-id")?,
+                flag(&flags, "--limit"),
+                flag(&flags, "--offset"),
+            )
+        }
+        Some("stats") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(args.collect(), &["--url", "--token-file", "--card-id"])?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            online::stats(
+                ctx,
+                &target,
+                token_file,
+                required_flag(&flags, "--card-id")?,
+            )
+        }
+        Some("audit") => {
+            ensure_offline_not_root(ctx)?;
+            let flags = parse_flags(
+                args.collect(),
+                &["--url", "--token-file", "--card-id", "--limit", "--offset"],
+            )?;
+            let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+            let token_file = Path::new(required_flag(&flags, "--token-file")?);
+            online::audit(
+                ctx,
+                &target,
+                token_file,
+                required_flag(&flags, "--card-id")?,
+                flag(&flags, "--limit"),
+                flag(&flags, "--offset"),
             )
         }
         Some("admin") => {
@@ -486,6 +658,40 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
                 ));
             };
             match (group.as_str(), action.as_str()) {
+                ("quota", action @ ("hold" | "release" | "close" | "fallback")) => {
+                    let flags = parse_flags(
+                        args.collect(),
+                        &[
+                            "--url",
+                            "--token-file",
+                            "--admin-key-file",
+                            "--card-id",
+                            "--expected-version-token",
+                            "--expected-version",
+                            "--candidate",
+                            "--review",
+                            "--until-ms",
+                            "--reason",
+                            "--request-id",
+                        ],
+                    )?;
+                    let target = online::parse_loopback_url(required_flag(&flags, "--url")?)?;
+                    online::admin_quota(
+                        ctx,
+                        &target,
+                        Path::new(required_flag(&flags, "--token-file")?),
+                        Path::new(required_flag(&flags, "--admin-key-file")?),
+                        required_flag(&flags, "--card-id")?,
+                        action,
+                        flag(&flags, "--expected-version-token"),
+                        flag(&flags, "--expected-version"),
+                        flag(&flags, "--candidate"),
+                        flag(&flags, "--review"),
+                        flag(&flags, "--until-ms"),
+                        required_flag(&flags, "--reason")?,
+                        flag(&flags, "--request-id"),
+                    )
+                }
                 ("user", "create") => {
                     let flags = parse_flags(
                         args.collect(),

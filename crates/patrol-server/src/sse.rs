@@ -180,6 +180,19 @@ fn event_frame(event: &CardEvent) -> Option<Frame<Bytes>> {
     Some(Frame::data(Bytes::from(format!("data: {json}\n\n"))))
 }
 
+fn projected_event_frame(state: &AppState, event: &CardEvent) -> Option<Frame<Bytes>> {
+    if !event.spec_vertical {
+        return event_frame(event);
+    }
+    if let Some(key) = state.blind_key.as_deref() {
+        if let Ok(projection) = crate::spec::project_event_for_store(&state.store, event, key) {
+            let json = serde_json::to_string(&projection).ok()?;
+            return Some(Frame::data(Bytes::from(format!("data: {json}\n\n"))));
+        }
+    }
+    event_frame(event)
+}
+
 async fn run_stream(
     state: Arc<AppState>,
     session: SseSession,
@@ -229,7 +242,7 @@ async fn run_stream(
                         if !revalidate_async(Arc::clone(&state), &session).await {
                             return;
                         }
-                        let Some(frame) = event_frame(&event) else {
+                        let Some(frame) = projected_event_frame(&state, &event) else {
                             return;
                         };
                         if tx.try_send(Ok(frame)).is_err() {

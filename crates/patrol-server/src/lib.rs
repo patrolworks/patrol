@@ -15,6 +15,7 @@ pub mod events;
 pub mod hooks;
 pub mod projection;
 mod server;
+pub mod spec;
 mod sse;
 mod wire;
 pub mod witness;

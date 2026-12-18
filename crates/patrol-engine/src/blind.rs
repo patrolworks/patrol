@@ -22,6 +22,8 @@ pub const REVIEW_DOMAIN: &str = "patrol-review:v1";
 pub const BLIND_KEY_BYTES: usize = 32;
 /// Number of hex characters kept from the HMAC-SHA256 digest (64 bits / 8 bytes).
 pub const OPAQUE_HEX_CHARS: usize = 16;
+/// Full HMAC-SHA256 CAS token domain for blind-window version preconditions.
+pub const CARD_CAS_DOMAIN: &str = "patrol-card-cas:v1";
 /// Public key-id/fingerprint version tag (never secret).
 pub const BLIND_KEY_ID_VERSION: &str = "v1";
 /// Domain separator for the public key fingerprint.
@@ -223,13 +225,17 @@ fn lower_hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn hmac_full_tag(key: &[u8], material: &str) -> Result<[u8; 32], BlindError> {
+fn hmac_tag_bytes(key: &[u8], material: &[u8]) -> Result<[u8; 32], BlindError> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| BlindError::Crypto)?;
-    mac.update(material.as_bytes());
+    mac.update(material);
     let bytes = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+fn hmac_full_tag(key: &[u8], material: &str) -> Result<[u8; 32], BlindError> {
+    hmac_tag_bytes(key, material.as_bytes())
 }
 
 /// Full HMAC-SHA256 primitive exposed for RFC 4231 primitive tests (never used on truncated tags).
@@ -405,6 +411,105 @@ pub fn blind_key_fingerprint(key: &[u8]) -> Result<String, BlindError> {
 pub fn blind_key_id(key: &[u8]) -> Result<String, BlindError> {
     let fingerprint = blind_key_fingerprint(key)?;
     Ok(format!("{BLIND_KEY_ID_VERSION}:{fingerprint}"))
+}
+
+fn framing_field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), BlindError> {
+    let length = u32::try_from(bytes.len()).map_err(|_| BlindError::Crypto)?;
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn card_cas_material(
+    card_id: &str,
+    version: i64,
+    generation: i64,
+    round: i64,
+    phase: &str,
+) -> Result<Vec<u8>, BlindError> {
+    if card_id.is_empty()
+        || card_id.len() > 256
+        || card_id.chars().any(|ch| ch.is_control())
+        || version < 0
+        || generation < 0
+        || round < 0
+        || !matches!(phase, "pre" | "blind" | "revealed" | "legacy")
+    {
+        return Err(BlindError::InvalidCardKey);
+    }
+    let mut out = Vec::new();
+    framing_field(&mut out, CARD_CAS_DOMAIN.as_bytes())?;
+    framing_field(&mut out, card_id.as_bytes())?;
+    framing_field(&mut out, version.to_string().as_bytes())?;
+    framing_field(&mut out, generation.to_string().as_bytes())?;
+    framing_field(&mut out, round.to_string().as_bytes())?;
+    framing_field(&mut out, phase.as_bytes())?;
+    Ok(out)
+}
+
+/// Full 32-byte HMAC-SHA256 CAS token (`v1.<64 lowercase hex>`) with length-prefixed framing.
+/// The token is deterministic per card/version/generation/round/phase and is not a credential.
+pub fn card_version_token(
+    key: &[u8],
+    card_id: &str,
+    version: i64,
+    generation: i64,
+    round: i64,
+    phase: &str,
+) -> Result<String, BlindError> {
+    validate_key(key)?;
+    let material = card_cas_material(card_id, version, generation, round, phase)?;
+    let tag = hmac_tag_bytes(key, &material)?;
+    Ok(format!("v1.{}", encode_lower_hex(&tag)))
+}
+
+/// Verify a full-length CAS token in constant time (`verify_slice` over the full 32-byte tag, never
+/// a truncated 8-byte comparison).
+pub fn verify_card_version_token(
+    key: &[u8],
+    card_id: &str,
+    version: i64,
+    generation: i64,
+    round: i64,
+    phase: &str,
+    token: &str,
+) -> Result<bool, BlindError> {
+    validate_key(key)?;
+    validate_cas_token_shape(token)?;
+    let material = card_cas_material(card_id, version, generation, round, phase)?;
+    let provided = decode_lower_hex_bytes(&token[3..]).ok_or(BlindError::InvalidOpaqueId)?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| BlindError::Crypto)?;
+    mac.update(&material);
+    Ok(mac.verify_slice(&provided).is_ok())
+}
+
+/// Strict shape check for write APIs: `v1.` plus 64 lowercase hex characters.
+pub fn validate_cas_token_shape(token: &str) -> Result<(), BlindError> {
+    let Some(hex) = token.strip_prefix("v1.") else {
+        return Err(BlindError::InvalidOpaqueId);
+    };
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(BlindError::InvalidOpaqueId);
+    }
+    Ok(())
+}
+
+fn decode_lower_hex_bytes(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = lower_hex_value(pair[0])?;
+        let lo = lower_hex_value(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -756,7 +861,14 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(code.contains("verify_truncated_left"));
-        assert!(!code.contains("verify_slice"));
+        let truncated_fn = code
+            .split("pub fn verify_opaque_candidate_id")
+            .nth(1)
+            .unwrap_or("")
+            .split("pub fn blind_key_fingerprint")
+            .next()
+            .unwrap_or("");
+        assert!(!truncated_fn.contains("verify_slice"));
     }
 
     #[test]
@@ -775,5 +887,66 @@ mod tests {
         );
         let raw_hex = encode_lower_hex(&key_a);
         assert!(!blind_key_id(&key_a).unwrap().contains(&raw_hex));
+    }
+    #[test]
+    fn card_version_token_is_full_hmac_length_prefixed_and_verified() {
+        let key: Vec<u8> = (0u8..32).collect();
+        let first = card_version_token(&key, "card-1", 7, 2, 1, "blind").unwrap();
+        assert!(first.starts_with("v1."));
+        assert_eq!(first.len(), 3 + 64);
+        assert!(first[3..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(verify_card_version_token(&key, "card-1", 7, 2, 1, "blind", &first).unwrap());
+        // Version, generation, round, phase and card are bound into the token.
+        for (card, version, gen, round, phase) in [
+            ("card-2", 7, 2, 1, "blind"),
+            ("card-1", 8, 2, 1, "blind"),
+            ("card-1", 7, 3, 1, "blind"),
+            ("card-1", 7, 2, 2, "blind"),
+            ("card-1", 7, 2, 1, "revealed"),
+        ] {
+            assert!(
+                !verify_card_version_token(&key, card, version, gen, round, phase, &first).unwrap()
+            );
+            assert_ne!(
+                card_version_token(&key, card, version, gen, round, phase).unwrap(),
+                first
+            );
+        }
+        // Deterministic per snapshot and different key changes token.
+        assert_eq!(
+            card_version_token(&key, "card-1", 7, 2, 1, "blind").unwrap(),
+            first
+        );
+        let other: Vec<u8> = (1u8..33).collect();
+        assert_ne!(
+            card_version_token(&other, "card-1", 7, 2, 1, "blind").unwrap(),
+            first
+        );
+        // Strict shape negatives.
+        for bad in [
+            "",
+            "v1.",
+            "v2.0000000000000000000000000000000000000000000000000000000000000000",
+            &format!("v1.{}", "A".repeat(64)),
+            &format!("v1.{}", "a".repeat(63)),
+        ] {
+            assert_eq!(
+                verify_card_version_token(&key, "card-1", 7, 2, 1, "blind", bad),
+                Err(BlindError::InvalidOpaqueId)
+            );
+        }
+        assert_eq!(
+            card_version_token(
+                &key, "bad
+card", 1, 0, 0, "legacy"
+            ),
+            Err(BlindError::InvalidCardKey)
+        );
+        // Length-prefixed framing: fields cannot be shifted between card id and version.
+        let shifted = card_version_token(&key, "card-17", 0, 0, 0, "legacy").unwrap();
+        let other_split = card_version_token(&key, "card-1", 70, 0, 0, "legacy").unwrap();
+        assert_ne!(shifted, other_split);
     }
 }

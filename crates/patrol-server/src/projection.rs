@@ -480,7 +480,7 @@ pub fn project_error(code: BlindErrorCode) -> BlindErrorView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum SseEventProjection {
-    Blind { card_id: String },
+    Blind { card_id: String, changed: bool },
     Revealed { card_id: String, version: i64 },
 }
 
@@ -488,6 +488,7 @@ pub fn project_sse_event(phase: BlindPhase, event: &CardEvent) -> SseEventProjec
     if phase.is_blind() {
         SseEventProjection::Blind {
             card_id: event.card_id.clone(),
+            changed: true,
         }
     } else {
         SseEventProjection::Revealed {
@@ -853,7 +854,10 @@ mod tests {
         let event = CardEvent::new("card-1", 9);
         let blind = project_sse_event(BlindPhase::Blind, &event);
         let blind_json = serde_json::to_value(&blind).unwrap();
-        assert_eq!(blind_json, serde_json::json!({"card_id": "card-1"}));
+        assert_eq!(
+            blind_json,
+            serde_json::json!({"card_id": "card-1", "changed": true})
+        );
         assert!(!blind_json.as_object().unwrap().contains_key("version"));
         assert!(!blind_json.as_object().unwrap().contains_key("seq"));
         let revealed = project_sse_event(BlindPhase::Revealed, &event);

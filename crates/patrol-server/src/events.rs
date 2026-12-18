@@ -15,6 +15,8 @@ pub const CARD_EVENT_BUFFER: usize = 64;
 pub struct CardEvent {
     pub card_id: String,
     pub version: i64,
+    #[serde(skip)]
+    pub spec_vertical: bool,
 }
 
 impl CardEvent {
@@ -22,7 +24,13 @@ impl CardEvent {
         Self {
             card_id: card_id.into(),
             version,
+            spec_vertical: false,
         }
+    }
+
+    pub fn with_spec(mut self) -> Self {
+        self.spec_vertical = true;
+        self
     }
 }
 

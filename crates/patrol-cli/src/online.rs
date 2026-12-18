@@ -1551,3 +1551,398 @@ mod tests {
         assert_eq!(decoded["v"], evil);
     }
 }
+
+// ---------------- R2.1.2 Spec commands ----------------
+
+fn spec_get(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    path_query: &str,
+) -> Result<(), CliError> {
+    offline::ensure_not_root(ctx.euid)?;
+    let raw_token = offline::read_pat_file(token_file, ctx.euid)?;
+    let agent = build_agent();
+    let result = send_bearer(&agent, "GET", target, path_query, &raw_token, None, true);
+    zeroize_string(raw_token);
+    let body = result?;
+    write_json_line(ctx.out, &body)?;
+    flush_out(ctx.out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_token(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    token: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("expected-version-token", token)?;
+    send_card_command_token(
+        ctx,
+        target,
+        token_file,
+        card_id,
+        "/start",
+        json!({"expected_version_token": token}),
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_card_command_token(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    suffix: &str,
+    mut body: Value,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("card-id", card_id)?;
+    let request_id = match request_id {
+        Some(value) => {
+            require_non_empty("request-id", value)?;
+            value.to_string()
+        }
+        None => format!(
+            "cli_{}",
+            patrol_auth::random_hex_bytes(16).map_err(map_auth_error)?
+        ),
+    };
+    if let Some(object) = body.as_object_mut() {
+        object.insert("request_id".to_string(), Value::String(request_id.clone()));
+    }
+    let body_text = body.to_string();
+    let raw_token = offline::read_pat_file(token_file, ctx.euid)?;
+    let agent = build_agent();
+    let path = format!("/api/cards/{}{suffix}", percent_encode(card_id));
+    let result = send_bearer(
+        &agent,
+        "POST",
+        target,
+        &path,
+        &raw_token,
+        Some(&body_text),
+        true,
+    );
+    zeroize_string(raw_token);
+    let body = match result {
+        Ok(body) => body,
+        Err(error) => {
+            let message = match error {
+                CliError::Failed(message) | CliError::Usage(message) => message,
+            };
+            return Err(CliError::Failed(format!(
+                "{message} (request_id={request_id})"
+            )));
+        }
+    };
+    write_json_line(ctx.out, &body)?;
+    flush_out(ctx.out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn retry_with_token(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    token: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("expected-version-token", token)?;
+    send_card_command_token(
+        ctx,
+        target,
+        token_file,
+        card_id,
+        "/retry",
+        json!({"expected_version_token": token}),
+        request_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stop_with_token(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    token: &str,
+    execution_id: Option<&str>,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("expected-version-token", token)?;
+    let mut body = json!({"expected_version_token": token});
+    if let Some(execution_id) = execution_id {
+        if let Some(object) = body.as_object_mut() {
+            object.insert(
+                "execution_id".to_string(),
+                Value::String(execution_id.to_string()),
+            );
+        }
+    }
+    send_card_command_token(ctx, target, token_file, card_id, "/stop", body, request_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn approve_with_token(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    token: &str,
+    selection_id: &str,
+    digest: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("expected-version-token", token)?;
+    require_non_empty("selection-id", selection_id)?;
+    require_non_empty("digest", digest)?;
+    send_card_command_token(
+        ctx,
+        target,
+        token_file,
+        card_id,
+        "/approve",
+        json!({"expected_version_token": token, "selection_id": selection_id, "digest": digest}),
+        request_id,
+    )
+}
+
+pub fn review(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    candidate: Option<&str>,
+    review: Option<&str>,
+) -> Result<(), CliError> {
+    let mut query = String::new();
+    if let (Some(candidate), Some(review)) = (candidate, review) {
+        require_non_empty("candidate", candidate)?;
+        require_non_empty("review", review)?;
+        query = format!(
+            "?candidate={}&review={}",
+            percent_encode(candidate),
+            percent_encode(review)
+        );
+    } else if candidate.is_some() || review.is_some() {
+        return Err(CliError::Usage(
+            "review requires both --candidate and --review".to_string(),
+        ));
+    }
+    spec_get(
+        ctx,
+        target,
+        token_file,
+        &format!("/api/cards/{}/review{}", percent_encode(card_id), query),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn score(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    token: Option<&str>,
+    candidate: &str,
+    review_id: &str,
+    rubric_digest: &str,
+    file: &Path,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    require_non_empty("candidate", candidate)?;
+    require_non_empty("review", review_id)?;
+    require_non_empty("rubric-digest", rubric_digest)?;
+    let bytes =
+        fs::read(file).map_err(|_| CliError::Failed("cannot read score file".to_string()))?;
+    if bytes.len() > 64 * 1024 {
+        return Err(CliError::Failed("score file exceeds 64 KiB".to_string()));
+    }
+    let score_result: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| CliError::Failed("invalid score JSON".to_string()))?;
+    if !score_result.is_object() {
+        return Err(CliError::Failed("score JSON must be an object".to_string()));
+    }
+    let mut body = json!({
+        "candidate_id": candidate,
+        "review_id": review_id,
+        "rubric_digest": rubric_digest,
+        "score_result": score_result,
+    });
+    if let Some(token) = token {
+        require_non_empty("expected-version-token", token)?;
+        body["expected_version_token"] = Value::String(token.to_string());
+    } else {
+        return Err(CliError::Usage(
+            "score requires --expected-version-token".to_string(),
+        ));
+    }
+    send_card_command_token(
+        ctx,
+        target,
+        token_file,
+        card_id,
+        "/review/score",
+        body,
+        request_id,
+    )
+}
+
+pub fn problems(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    limit: Option<&str>,
+    offset: Option<&str>,
+) -> Result<(), CliError> {
+    let query = pagination_query(limit, offset)?;
+    spec_get(
+        ctx,
+        target,
+        token_file,
+        &format!("/api/cards/{}/problems{}", percent_encode(card_id), query),
+    )
+}
+
+pub fn stats(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+) -> Result<(), CliError> {
+    spec_get(
+        ctx,
+        target,
+        token_file,
+        &format!("/api/cards/{}/stats", percent_encode(card_id)),
+    )
+}
+
+pub fn audit(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    card_id: &str,
+    limit: Option<&str>,
+    offset: Option<&str>,
+) -> Result<(), CliError> {
+    let query = pagination_query(limit, offset)?;
+    spec_get(
+        ctx,
+        target,
+        token_file,
+        &format!("/api/cards/{}/audit{}", percent_encode(card_id), query),
+    )
+}
+
+fn pagination_query(limit: Option<&str>, offset: Option<&str>) -> Result<String, CliError> {
+    let mut parts = Vec::new();
+    if let Some(limit) = limit {
+        let value: usize = limit
+            .parse()
+            .map_err(|_| CliError::Usage("invalid --limit".to_string()))?;
+        if !(1..=100).contains(&value) {
+            return Err(CliError::Usage("--limit must be 1..=100".to_string()));
+        }
+        parts.push(format!("limit={value}"));
+    }
+    if let Some(offset) = offset {
+        let value: usize = offset
+            .parse()
+            .map_err(|_| CliError::Usage("invalid --offset".to_string()))?;
+        if value > 10_000 {
+            return Err(CliError::Usage("--offset must be <= 10000".to_string()));
+        }
+        parts.push(format!("offset={value}"));
+    }
+    Ok(if parts.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parts.join("&"))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_quota(
+    ctx: &mut CliContext<'_>,
+    target: &OnlineTarget,
+    token_file: &Path,
+    admin_key_file: &Path,
+    card_id: &str,
+    action: &str,
+    token: Option<&str>,
+    version: Option<&str>,
+    candidate: Option<&str>,
+    review: Option<&str>,
+    until_ms: Option<&str>,
+    reason: &str,
+    request_id: Option<&str>,
+) -> Result<(), CliError> {
+    if !matches!(action, "hold" | "release" | "close" | "fallback") {
+        return Err(CliError::Usage(
+            "quota action must be hold|release|close|fallback".to_string(),
+        ));
+    }
+    let request_id = admin_request_id(request_id)?;
+    let mut fields = serde_json::Map::new();
+    fields.insert("action".to_string(), Value::String(action.to_string()));
+    fields.insert("reason".to_string(), Value::String(reason.to_string()));
+    if let Some(token) = token {
+        fields.insert(
+            "expected_version_token".to_string(),
+            Value::String(token.to_string()),
+        );
+    } else if let Some(version) = version {
+        let parsed: i64 = version
+            .parse()
+            .map_err(|_| CliError::Usage("invalid --expected-version".to_string()))?;
+        if parsed < 0 {
+            return Err(CliError::Usage(
+                "--expected-version must be non-negative".to_string(),
+            ));
+        }
+        fields.insert("expected_version".to_string(), json!(parsed));
+    } else {
+        return Err(CliError::Usage(
+            "quota requires --expected-version-token or --expected-version".to_string(),
+        ));
+    }
+    if let Some(candidate) = candidate {
+        fields.insert(
+            "candidate_id".to_string(),
+            Value::String(candidate.to_string()),
+        );
+    }
+    if let Some(review) = review {
+        fields.insert("review_id".to_string(), Value::String(review.to_string()));
+    }
+    if let Some(until) = until_ms {
+        let parsed: i64 = until
+            .parse()
+            .map_err(|_| CliError::Usage("invalid --until-ms".to_string()))?;
+        fields.insert("until_ms".to_string(), json!(parsed));
+    }
+    let body = admin_mutation_body(&request_id, fields);
+    let path = format!("/api/admin/cards/{}/quota", percent_encode(card_id));
+    let response = send_admin(
+        ctx,
+        target,
+        token_file,
+        admin_key_file,
+        "POST",
+        &path,
+        Some(&body),
+        true,
+    )?;
+    let parsed: Value = serde_json::from_str(&response)
+        .map_err(|_| CliError::Failed("invalid JSON response".to_string()))?;
+    write_json_line(ctx.out, &parsed.to_string())?;
+    flush_out(ctx.out)
+}

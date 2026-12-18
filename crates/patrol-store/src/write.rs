@@ -8,23 +8,26 @@ use sha2::{Digest, Sha256};
 
 use crate::error::map_sqlite;
 use crate::model::{
-    is_sha256_hex, ActorContext, AddCardOutcome, Approval, ArtifactMeta, AuditRecord, Card,
-    CardUpdate, Execution, ExecutionUpdate, NewApproval, NewArtifact, NewCard, NewExecution,
-    NewFirstAdmin, NewOutbox, NewProblem, NewQuota, NewQuotaClosure, NewQuotaHold, NewReceipt,
-    NewScore, NewSelection, NewSession, NewToken, NewUser, OutboxEntry, OutboxResolution,
-    OutboxStatus, Problem, Quota, QuotaClosure, QuotaHold, Receipt, RequestInput, RequestOutcome,
-    RequestRecord, Score, Selection, Session, Token, User, UserRole,
+    is_sha256_hex, ActorContext, AddCardOutcome, Approval, Artifact, ArtifactMeta, AuditEntry,
+    AuditRecord, Card, CardUpdate, Execution, ExecutionUpdate, NewApproval, NewArtifact, NewCard,
+    NewExecution, NewFirstAdmin, NewOutbox, NewProblem, NewQuota, NewQuotaClosure, NewQuotaHold,
+    NewReceipt, NewScore, NewSelection, NewSession, NewToken, NewUser, OutboxEntry,
+    OutboxResolution, OutboxStatus, Problem, Quota, QuotaClosure, QuotaHold, Receipt, RequestInput,
+    RequestOutcome, RequestRecord, Score, Selection, Session, Token, User, UserRole,
 };
 use crate::read::{
-    approval_from_row, card_from_row, execution_from_row, fetch_active_admin_count,
-    fetch_active_admin_count_excluding, fetch_session_active_by_hash, fetch_session_active_by_id,
-    fetch_session_by_hash, fetch_session_by_id, fetch_sessions_for_user,
-    fetch_token_active_by_hash, fetch_token_active_by_id, fetch_token_by_hash, fetch_token_by_id,
-    fetch_tokens_for_user, fetch_user_by_id, fetch_user_by_username, fetch_users_by_disabled,
-    outbox_from_row, quota_hold_from_row, request_from_row, selection_from_row, session_from_row,
-    token_from_row, user_from_row, validate_hash_lookup, APPROVAL_COLUMNS, CARD_COLUMNS,
-    EXECUTION_COLUMNS, OUTBOX_COLUMNS, QUOTA_HOLD_COLUMNS, REQUEST_COLUMNS, SELECTION_COLUMNS,
-    SESSION_COLUMNS, TOKEN_COLUMNS, USER_COLUMNS,
+    approval_from_row, artifact_meta_from_row, audit_from_row, card_from_row, execution_from_row,
+    fetch_active_admin_count, fetch_active_admin_count_excluding, fetch_session_active_by_hash,
+    fetch_session_active_by_id, fetch_session_by_hash, fetch_session_by_id,
+    fetch_sessions_for_user, fetch_token_active_by_hash, fetch_token_active_by_id,
+    fetch_token_by_hash, fetch_token_by_id, fetch_tokens_for_user, fetch_user_by_id,
+    fetch_user_by_username, fetch_users_by_disabled, outbox_from_row, problem_from_row,
+    quota_closure_from_row, quota_from_row, quota_hold_from_row, receipt_from_row,
+    request_from_row, score_from_row, selection_from_row, session_from_row, token_from_row,
+    user_from_row, validate_hash_lookup, APPROVAL_COLUMNS, ARTIFACT_META_COLUMNS, AUDIT_COLUMNS,
+    CARD_COLUMNS, EXECUTION_COLUMNS, OUTBOX_COLUMNS, PROBLEM_COLUMNS, QUOTA_CLOSURE_COLUMNS,
+    QUOTA_COLUMNS, QUOTA_HOLD_COLUMNS, RECEIPT_COLUMNS, REQUEST_COLUMNS, SCORE_COLUMNS,
+    SELECTION_COLUMNS, SESSION_COLUMNS, TOKEN_COLUMNS, USER_COLUMNS,
 };
 use crate::{Store, StoreError, TOUCH_INTERVAL_MS};
 
@@ -2745,6 +2748,247 @@ impl WriteTxn<'_> {
             created_at: self.now,
         })
     }
+
+    /// Append an audit-only row in this same transaction (used by reveal/decision and other
+    /// effects that must keep audit and state atomic).
+    pub fn record_audit_only(&mut self, audit: &AuditRecord) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(StoreError::TransactionFailed);
+        }
+        match insert_audit(self.conn, &self.actor, self.now, audit) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    // Read-only helpers over the same transaction snapshot (used by stage-aware orchestration).
+    pub fn artifacts_for_execution(
+        &self,
+        execution_id: &str,
+    ) -> Result<Vec<ArtifactMeta>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {ARTIFACT_META_COLUMNS} FROM artifacts WHERE execution_id = ?1 ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![execution_id], artifact_meta_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn artifact_by_id(&self, id: &str) -> Result<Option<Artifact>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, execution_id, card_id, kind, digest, sha256, size, content, metadata, created_at FROM artifacts WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(Artifact {
+                        meta: ArtifactMeta {
+                            id: row.get(0)?,
+                            execution_id: row.get(1)?,
+                            card_id: row.get(2)?,
+                            kind: row.get(3)?,
+                            digest: row.get(4)?,
+                            sha256: row.get(5)?,
+                            size: row.get(6)?,
+                            metadata: row.get(8)?,
+                            created_at: row.get(9)?,
+                        },
+                        content: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_sqlite)
+    }
+
+    pub fn artifacts_for_card(&self, card_id: &str) -> Result<Vec<ArtifactMeta>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {ARTIFACT_META_COLUMNS} FROM artifacts WHERE card_id = ?1 ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![card_id], artifact_meta_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn receipt_by_execution(&self, execution_id: &str) -> Result<Option<Receipt>, StoreError> {
+        self.conn
+            .query_row(
+                &format!("SELECT {RECEIPT_COLUMNS} FROM receipts WHERE execution_id = ?1"),
+                params![execution_id],
+                receipt_from_row,
+            )
+            .optional()
+            .map_err(map_sqlite)
+    }
+
+    pub fn receipts_by_card(&self, card_id: &str) -> Result<Vec<Receipt>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {RECEIPT_COLUMNS} FROM receipts WHERE card_id = ?1 ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![card_id], receipt_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn scores_by_execution(&self, execution_id: &str) -> Result<Vec<Score>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {SCORE_COLUMNS} FROM scores WHERE execution_id = ?1 ORDER BY category, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![execution_id], score_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn scores_by_card(&self, card_id: &str) -> Result<Vec<Score>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {SCORE_COLUMNS} FROM scores WHERE card_id = ?1 ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![card_id], score_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn problems_by_card(&self, card_id: &str) -> Result<Vec<Problem>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {PROBLEM_COLUMNS} FROM problems WHERE card_id = ?1 ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![card_id], problem_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn quota_holds_for_card(&self, card_id: &str) -> Result<Vec<QuotaHold>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {QUOTA_HOLD_COLUMNS} FROM quota_holds WHERE card_id = ?1 ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![card_id], quota_hold_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn quota_closures_for_card(&self, card_id: &str) -> Result<Vec<QuotaClosure>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {QUOTA_CLOSURE_COLUMNS} FROM quota_closures WHERE card_id = ?1 ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![card_id], quota_closure_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn quotas_for_harness(&self, harness: &str) -> Result<Vec<Quota>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {QUOTA_COLUMNS} FROM quotas WHERE harness = ?1 ORDER BY period_start, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![harness], quota_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn audit_entries(&self) -> Result<Vec<AuditEntry>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {AUDIT_COLUMNS} FROM audit_log ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt.query_map([], audit_from_row).map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
+
+    pub fn approvals_for_card(&self, card_id: &str) -> Result<Vec<Approval>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE card_id = ?1 ORDER BY created_at, id"
+            ))
+            .map_err(map_sqlite)?;
+        let rows = stmt
+            .query_map(params![card_id], approval_from_row)
+            .map_err(map_sqlite)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_sqlite)?);
+        }
+        Ok(out)
+    }
 }
 
 impl Store {
@@ -2796,19 +3040,7 @@ impl Store {
         })
     }
 
-    /// Record an audit-only append-only event in its own transaction with no domain effect
-    /// (used for blind-key lifecycle markers).
-    pub fn record_audit_event(
-        &self,
-        actor: ActorContext,
-        now: i64,
-        audit: &AuditRecord,
-    ) -> Result<(), StoreError> {
-        self.record_denial(actor, now, audit)
-    }
-
-    /// Record an audited denial in its own transaction with no domain effect.
-    pub fn record_denial(
+    fn record_audit_only_commit(
         &self,
         actor: ActorContext,
         now: i64,
@@ -2839,6 +3071,27 @@ impl Store {
                 }
             }
         })
+    }
+
+    /// Record an audit-only append-only event in its own transaction with no domain effect
+    /// (used for blind-key lifecycle markers).
+    pub fn record_audit_event(
+        &self,
+        actor: ActorContext,
+        now: i64,
+        audit: &AuditRecord,
+    ) -> Result<(), StoreError> {
+        self.record_audit_only_commit(actor, now, audit)
+    }
+
+    /// Record an audited denial in its own transaction with no domain effect.
+    pub fn record_denial(
+        &self,
+        actor: ActorContext,
+        now: i64,
+        audit: &AuditRecord,
+    ) -> Result<(), StoreError> {
+        self.record_audit_only_commit(actor, now, audit)
     }
 }
 
