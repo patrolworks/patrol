@@ -22,7 +22,10 @@ use patrol_auth::{AdminKey, AuthService};
 use patrol_store::{Store, StoreConfig, StoreError, DEFAULT_MAX_READERS};
 
 use crate::api::{handle_sync, ApiResponse, WireRequest};
-use crate::blind_key::BlindKey;
+use crate::blind_key::{
+    record_lifecycle_marker, BlindKey, BlindKeyError, BLIND_KEY_ACTION_CREATE,
+    BLIND_KEY_ACTION_MIGRATE_R1,
+};
 use crate::engine_core::{EngineCore, EngineError};
 use crate::events::EventHub;
 use crate::hooks::{EngineHooks, NoopHooks};
@@ -345,6 +348,32 @@ impl Drop for RunningServer {
     }
 }
 
+/// Load the strict `blind.key`; only when it is absent on a state directory with no blind
+/// lifecycle marker and no execution state may the serve create/migrate it once (recording an
+/// audited marker so any later deletion is fail-closed instead of regenerated).
+fn initialize_blind_key(store: &Store, euid: u32, now: i64) -> Result<BlindKey, ServerError> {
+    match BlindKey::load_from_state_dir(store.state_dir(), euid) {
+        Ok(key) => Ok(key),
+        Err(BlindKeyError::Missing) => {
+            let info = patrol_store::inspect_state(store.state_dir())
+                .map_err(|_| ServerError::BlindKey)?;
+            if info.requires_blind_key() {
+                return Err(ServerError::BlindKey);
+            }
+            let key = BlindKey::ensure_in_state_dir(store.state_dir(), euid)
+                .map_err(|_| ServerError::BlindKey)?;
+            let action = if info.persisted_state {
+                BLIND_KEY_ACTION_MIGRATE_R1
+            } else {
+                BLIND_KEY_ACTION_CREATE
+            };
+            record_lifecycle_marker(store, action, now).map_err(|_| ServerError::BlindKey)?;
+            Ok(key)
+        }
+        Err(_) => Err(ServerError::BlindKey),
+    }
+}
+
 /// Start the daemon following the fixed startup order:
 /// root refusal (before any side effect) -> `Store::open` (lock) -> loopback bind ->
 /// `BlindKey::ensure_in_state_dir` (once, fail-closed) -> fresh `AdminKey::generate_in_state_dir` ->
@@ -370,8 +399,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         )));
     }
     let port = local_addr.port();
-    let blind_key = BlindKey::ensure_in_state_dir(store.state_dir(), config.euid)
-        .map_err(|_| ServerError::BlindKey)?;
+    let blind_key = initialize_blind_key(&store, config.euid, now)?;
     let admin_key =
         AdminKey::generate_in_state_dir(store.state_dir()).map_err(|_| ServerError::AdminKey)?;
     let auth = AuthService::new(admin_key).map_err(|_| ServerError::Auth)?;

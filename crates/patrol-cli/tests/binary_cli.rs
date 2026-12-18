@@ -185,7 +185,6 @@ fn doctor_binary_outputs_local_trusted_text_and_permission_errors() {
     write_mode(&state.join("patrol.db"), 0o600, b"db");
     write_mode(&state.join("patrol.lock"), 0o600, b"lock");
     write_mode(&state.join("admin.key"), 0o600, b"key");
-    write_mode(&state.join("blind.key"), 0o600, &[0x5a; 32]);
     let state_text = state.to_str().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_patrol"))
         .args(["doctor", "--state-dir", state_text])
@@ -444,7 +443,6 @@ fn token_create_binary_refuses_reserved_state_files_without_corrupting_database(
         .expect("token list after refused reserved");
     assert!(list.status.success());
     assert!(String::from_utf8(list.stdout).unwrap().is_empty());
-    write_mode(&state.join("blind.key"), 0o600, &[0x5a; 32]);
     let doctor = Command::new(env!("CARGO_BIN_EXE_patrol"))
         .args(["doctor", "--state-dir", state_text])
         .output()

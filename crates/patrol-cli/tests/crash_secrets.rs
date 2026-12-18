@@ -4,7 +4,7 @@ mod support;
 
 use std::fs::{self, DirBuilder};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -237,6 +237,17 @@ fn seed_stale_claimed_outboxes(state: &Path, count: usize) {
             Ok(())
         })
         .unwrap();
+    // Pre-existing execution state must carry the initialized blind key/marker under R2.1:
+    // seed it through the same strict key routine while the store lock is held.
+    let uid = fs::symlink_metadata(state).unwrap().uid();
+    patrol_server::blind_key::BlindKey::ensure_in_state_dir(store.state_dir(), uid)
+        .expect("seed blind key");
+    patrol_server::blind_key::record_lifecycle_marker(
+        &store,
+        patrol_server::blind_key::BLIND_KEY_ACTION_INIT,
+        now,
+    )
+    .expect("seed blind key marker");
     drop(store);
 }
 

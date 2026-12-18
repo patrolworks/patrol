@@ -1,11 +1,14 @@
 //! Strict `blind.key` lifecycle at the `patrol-server` edge.
 //!
 //! `blind.key` is 32 CSPRNG bytes, owner-only `0600`, single-link regular file in the state
-//! directory, created once under the store `patrol.lock` startup lock with `open wx`, fsync of the
-//! file and fsync of the state directory. Strict loading fails closed on missing/loose/symlink/
-//! hardlink/wrong-owner/wrong-length/corrupt/changed files and never regenerates or overwrites an
-//! existing key. Key bytes are held in `Zeroizing` memory, never shown in Debug/Display/errors,
-//! argv, environment, logs, DTOs or fixtures. No key rotation in R2.1.
+//! directory, created once under the store `patrol.lock` with `open wx`, fsync of the file and
+//! fsync of the state directory. `patrol init`/`bootstrap` creates it and records the
+//! `blind.key.init` audit marker; server startup only creates/migrates it once when absent on a
+//! state without marker/execution state (recording `blind.key.create`/`blind.key.migrate_r1`), and
+//! fails closed on missing key for initialized/execution state. Strict loading fails closed on
+//! missing/loose/symlink/hardlink/wrong-owner/wrong-length/corrupt/changed files and never
+//! regenerates or overwrites an existing key. Key bytes are held in `Zeroizing` memory, never
+//! shown in Debug/Display/errors, argv, environment, logs, DTOs or fixtures. No rotation in R2.1.
 #![forbid(unsafe_code)]
 
 use std::fmt;
@@ -15,10 +18,14 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 
+use patrol_auth::random_hex_bytes;
 use patrol_engine::blind::{
     blind_key_fingerprint, blind_key_id, opaque_candidate_id, opaque_ids_for_slots,
     opaque_review_id, verify_opaque_candidate_id, BlindError, OpaqueBatchInput, OpaqueIdInput,
     OpaqueReviewInput, Slot,
+};
+use patrol_store::{
+    ActorContext, ActorKind as StoreActorKind, AuditRecord, Origin, Store, BLIND_KEY_MARKER_ACTIONS,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -28,6 +35,12 @@ pub const BLIND_KEY_FILENAME: &str = "blind.key";
 pub const BLIND_KEY_MODE: u32 = 0o600;
 /// Fixed key length in bytes.
 pub const BLIND_KEY_BYTES: usize = patrol_engine::blind::BLIND_KEY_BYTES;
+/// Audit action recorded when `init`/`bootstrap` creates the key for a new state.
+pub const BLIND_KEY_ACTION_INIT: &str = "blind.key.init";
+/// Audit action recorded when a fresh server state creates the key.
+pub const BLIND_KEY_ACTION_CREATE: &str = "blind.key.create";
+/// Audit action recorded when an R1 state without execution state migrates to a key.
+pub const BLIND_KEY_ACTION_MIGRATE_R1: &str = "blind.key.migrate_r1";
 /// Fixed state-directory mode required for key operations.
 const STATE_DIR_MODE: u32 = 0o700;
 
@@ -81,6 +94,7 @@ pub enum BlindKeyError {
     Write,
     Sync,
     Crypto,
+    Marker,
 }
 
 impl fmt::Display for BlindKeyError {
@@ -105,6 +119,7 @@ impl fmt::Display for BlindKeyError {
             BlindKeyError::Write => "blind key cannot be written",
             BlindKeyError::Sync => "blind key cannot be synced",
             BlindKeyError::Crypto => "blind key cryptographic operation failed",
+            BlindKeyError::Marker => "blind key lifecycle marker failed",
         })
     }
 }
@@ -228,9 +243,6 @@ where
         return Err(BlindKeyError::Length);
     }
     let final_meta = file.metadata().map_err(|_| BlindKeyError::Unreadable)?;
-    if final_meta.dev() != before.dev() || final_meta.ino() != before.ino() {
-        return Err(BlindKeyError::Changed);
-    }
     validate_metadata(&final_meta, expected_uid, true)?;
     if bytes.iter().all(|byte| *byte == 0) {
         return Err(BlindKeyError::Corrupt);
@@ -366,6 +378,21 @@ impl BlindKey {
     ) -> Result<bool, BlindError> {
         verify_opaque_candidate_id(&self.bytes[..], input, candidate_id)
     }
+}
+
+/// Record a durable blind-key lifecycle marker in the append-only audit log (under the same
+/// store lock as the key file) so a later missing key is fail-closed instead of regenerated.
+pub fn record_lifecycle_marker(store: &Store, action: &str, now: i64) -> Result<(), BlindKeyError> {
+    if !BLIND_KEY_MARKER_ACTIONS.contains(&action) {
+        return Err(BlindKeyError::Marker);
+    }
+    let hex = random_hex_bytes(16).map_err(|_| BlindKeyError::Marker)?;
+    let mut audit = AuditRecord::new(format!("aud_{hex}"), action, "blind_key", "ok");
+    audit.target_id = Some("blind.key".to_string());
+    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+    store
+        .record_audit_event(actor, now, &audit)
+        .map_err(|_| BlindKeyError::Marker)
 }
 
 #[cfg(test)]

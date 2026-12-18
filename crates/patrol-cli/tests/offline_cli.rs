@@ -1138,7 +1138,6 @@ fn doctor_prints_exact_local_trusted_text_and_validates_all_permissions() {
     write_mode(&db, 0o600, b"db");
     write_mode(&key, 0o600, b"key");
     write_mode(&lock, 0o600, b"lock");
-    write_mode(&state.join("blind.key"), 0o600, &[0x5a; 32]);
     write_mode(&token_inside, 0o600, b"token");
     let backups = state.join("backups");
     DirBuilder::new().mode(0o700).create(&backups).unwrap();
@@ -1704,7 +1703,6 @@ fn token_file_name_rules_scope_to_state_dir_and_final_basename() {
     let (result, out, _) = run_cli(&list_args, uid, false, NOW + 1, &[]);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(out.lines().count(), 2);
-    write_mode(&state.join("blind.key"), 0o600, &[0x5a; 32]);
     let doctor_args = strings(&["doctor", "--state-dir", state_text]);
     assert!(run_cli(&doctor_args, uid, false, NOW, &[]).0.is_ok());
 }
@@ -1822,7 +1820,6 @@ fn token_file_rejects_lowercase_internal_reserved_components_without_side_effect
         "admin",
     ]);
     assert!(run_cli(&list_args, uid, false, NOW + 1, &[]).0.is_ok());
-    write_mode(&state.join("blind.key"), 0o600, &[0x5a; 32]);
     let doctor_args = strings(&["doctor", "--state-dir", state_text]);
     assert!(run_cli(&doctor_args, uid, false, NOW + 2, &[]).0.is_ok());
 }
@@ -1896,7 +1893,6 @@ fn token_file_rejects_fake_effects_reserved_name_and_component() {
         "admin",
     ]);
     assert!(run_cli(&list_args, uid, false, NOW + 1, &[]).0.is_ok());
-    write_mode(&state.join("blind.key"), 0o600, &[0x5a; 32]);
     let doctor_args = strings(&["doctor", "--state-dir", state_text]);
     assert!(run_cli(&doctor_args, uid, false, NOW + 2, &[]).0.is_ok());
 }

@@ -11,6 +11,7 @@
 use serde::Serialize;
 
 use patrol_engine::blind::validate_opaque_id;
+use patrol_kernel::ProblemKind;
 use patrol_store::{AuditEntry, Card, Execution, OutboxEntry, Problem};
 
 use crate::events::CardEvent;
@@ -38,6 +39,55 @@ pub const CLOSED_SURFACES: [&str; 14] = [
 
 /// Single audited reveal action name.
 pub const REVEAL_AUDIT_ACTION: &str = "blind.reveal";
+
+/// Target types whose `target_id` may be shown during a blind window (allowlist). Every other
+/// target type (execution/outbox/artifact/score/receipt/selection/approval/problem/request/quota/
+/// blind_key/unknown) is redacted to an opaque id or omitted.
+pub const BLIND_AUDIT_VISIBLE_TARGET_TYPES: [&str; 5] =
+    ["card", "user", "session", "token", "auth"];
+
+/// Closed error/conflict codes for projected errors; no free-form message from callers is echoed
+/// during a blind window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlindErrorCode {
+    Forbidden,
+    NotFound,
+    Validation,
+    InvalidCredentials,
+    Throttled,
+    PayloadTooLarge,
+    MethodNotAllowed,
+    RequestMismatch,
+    VersionMismatch,
+    InvalidTransition,
+    ExecutionActive,
+    ExecutionUncertain,
+    ExecutionMismatch,
+    Unavailable,
+    Internal,
+}
+
+impl BlindErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BlindErrorCode::Forbidden => "forbidden",
+            BlindErrorCode::NotFound => "not_found",
+            BlindErrorCode::Validation => "validation",
+            BlindErrorCode::InvalidCredentials => "invalid_credentials",
+            BlindErrorCode::Throttled => "throttled",
+            BlindErrorCode::PayloadTooLarge => "payload_too_large",
+            BlindErrorCode::MethodNotAllowed => "method_not_allowed",
+            BlindErrorCode::RequestMismatch => "request_mismatch",
+            BlindErrorCode::VersionMismatch => "version_mismatch",
+            BlindErrorCode::InvalidTransition => "invalid_transition",
+            BlindErrorCode::ExecutionActive => "execution_active",
+            BlindErrorCode::ExecutionUncertain => "execution_uncertain",
+            BlindErrorCode::ExecutionMismatch => "execution_mismatch",
+            BlindErrorCode::Unavailable => "unavailable",
+            BlindErrorCode::Internal => "internal",
+        }
+    }
+}
 
 /// Blind review window phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,10 +358,15 @@ pub fn project_problem(
     opaque_id: &str,
 ) -> Result<BlindProblemView, ProjectionError> {
     validate_candidate_id(opaque_id)?;
+    // `summary` is generated from a closed problem-kind code; free-form stored text is never
+    // echoed in the blind window because it may cite a harness/model/execution.
+    let kind = ProblemKind::parse(&problem.kind)
+        .map(|kind| kind.as_str())
+        .unwrap_or("unknown");
     Ok(BlindProblemView {
         opaque_id: opaque_id.to_string(),
-        kind: problem.kind.clone(),
-        summary: problem.summary.clone(),
+        kind: kind.to_string(),
+        summary: format!("problem:{kind}"),
     })
 }
 
@@ -349,16 +404,22 @@ pub fn project_audit_entry(
     entry: &AuditEntry,
     opaque_target: Option<&str>,
 ) -> Result<BlindAuditEntry, ProjectionError> {
-    let mut target_id = entry.target_id.clone();
-    if phase.is_blind() && matches!(entry.target_type.as_str(), "execution" | "outbox") {
-        target_id = match opaque_target {
-            Some(id) => {
-                validate_candidate_id(id)?;
-                Some(id.to_string())
+    let (target_id, reason) = if phase.is_blind() {
+        let target_id = if BLIND_AUDIT_VISIBLE_TARGET_TYPES.contains(&entry.target_type.as_str()) {
+            entry.target_id.clone()
+        } else {
+            match opaque_target {
+                Some(id) => {
+                    validate_candidate_id(id)?;
+                    Some(id.to_string())
+                }
+                None => None,
             }
-            None => None,
         };
-    }
+        (target_id, None)
+    } else {
+        (entry.target_id.clone(), entry.reason.clone())
+    };
     Ok(BlindAuditEntry {
         id: entry.id.clone(),
         actor_id: entry.actor_id.clone(),
@@ -368,7 +429,7 @@ pub fn project_audit_entry(
         target_type: entry.target_type.clone(),
         target_id,
         result: entry.result.clone(),
-        reason: entry.reason.clone(),
+        reason,
         origin: entry.origin.as_str(),
     })
 }
@@ -388,10 +449,10 @@ pub struct BlindConflictView {
     pub card: Option<BlindConflictCard>,
 }
 
-pub fn project_conflict(code: &str, card: Option<&Card>) -> BlindConflictView {
+pub fn project_conflict(code: BlindErrorCode, card: Option<&Card>) -> BlindConflictView {
     BlindConflictView {
-        code: code.to_string(),
-        message: code.to_string(),
+        code: code.as_str().to_string(),
+        message: code.as_str().to_string(),
         card: card.map(|card| BlindConflictCard {
             id: card.id.clone(),
             state: card.state.as_str().to_string(),
@@ -407,10 +468,10 @@ pub struct BlindErrorView {
     pub message: String,
 }
 
-pub fn project_error(code: &str, message: &str) -> BlindErrorView {
+pub fn project_error(code: BlindErrorCode) -> BlindErrorView {
     BlindErrorView {
-        code: code.to_string(),
-        message: message.to_string(),
+        code: code.as_str().to_string(),
+        message: code.as_str().to_string(),
     }
 }
 
@@ -571,19 +632,23 @@ mod tests {
             id: "problem-canary".to_string(),
             card_id: Some("card-canary-id".to_string()),
             execution_id: Some("exec-canary-id".to_string()),
-            kind: "test".to_string(),
+            kind: "infra".to_string(),
             signature: "sig".to_string(),
-            summary: "summary".to_string(),
+            summary: "summary-harness-canary model-canary exec-canary-id".to_string(),
             payload: "{\"harness\":\"harness-canary\"}".to_string(),
             created_at: 111_111,
         };
         let problem_json = serde_json::to_value(project_problem(&problem, OP_B).unwrap()).unwrap();
         let problem_text = problem_json.to_string();
         assert_eq!(problem_json["opaque_id"], OP_B);
+        assert_eq!(problem_json["kind"], "infra");
+        assert_eq!(problem_json["summary"], "problem:infra");
         for canary in [
             "problem-canary",
             "exec-canary-id",
             "harness-canary",
+            "model-canary",
+            "summary-harness-canary",
             "111111",
         ] {
             assert!(!problem_text.contains(canary), "{problem_text}");
@@ -627,7 +692,7 @@ mod tests {
             card_version: Some(9),
             request_id: Some("request-canary".to_string()),
             result: "ok".to_string(),
-            reason: None,
+            reason: Some("reason-harness-canary model-canary exec-canary-id".to_string()),
             origin: Origin::Cli,
             created_at: 111_111,
         };
@@ -636,28 +701,89 @@ mod tests {
         let blind_text = blind_json.to_string();
         assert_eq!(blind_json["actor_id"], "actor-alice");
         assert_eq!(blind_json["target_id"], OP_C);
-        for canary in ["exec-canary-id", "request-canary", "111111"] {
+        assert!(blind_audit.reason.is_none());
+        for canary in [
+            "exec-canary-id",
+            "request-canary",
+            "reason-harness-canary",
+            "model-canary",
+            "111111",
+        ] {
             assert!(!blind_text.contains(canary), "{blind_text}");
         }
+        // Non-allowlisted correlation target types are redacted/omitted in the blind window.
+        for target_type in [
+            "artifact",
+            "score",
+            "receipt",
+            "selection",
+            "approval",
+            "problem",
+            "request",
+            "quota",
+            "blind_key",
+            "outbox",
+        ] {
+            let mut other = audit.clone();
+            other.target_type = target_type.to_string();
+            other.target_id = Some(format!("{target_type}-canary-id"));
+            let projected = project_audit_entry(BlindPhase::Blind, &other, None).unwrap();
+            assert!(projected.target_id.is_none(), "{target_type}");
+            assert!(projected.reason.is_none(), "{target_type}");
+            assert!(!serde_json::to_string(&projected)
+                .unwrap()
+                .contains("canary"));
+        }
+        // Allowlisted card/user/session/token/auth targets and actor identity remain visible.
+        let mut card_audit = audit.clone();
+        card_audit.target_type = "card".to_string();
+        card_audit.target_id = Some("card-1".to_string());
+        let card_projected = project_audit_entry(BlindPhase::Blind, &card_audit, None).unwrap();
+        assert_eq!(card_projected.target_id.as_deref(), Some("card-1"));
+        assert_eq!(card_projected.actor_id, "actor-alice");
+        assert!(card_projected.reason.is_none());
         let redacted = project_audit_entry(BlindPhase::Blind, &audit, None).unwrap();
         assert!(redacted.target_id.is_none());
         let revealed = project_audit_entry(BlindPhase::Revealed, &audit, None).unwrap();
         assert_eq!(revealed.target_id.as_deref(), Some("exec-canary-id"));
+        assert!(revealed.reason.is_some());
         assert!(project_audit_entry(BlindPhase::Blind, &audit, Some("exec-canary-id")).is_err());
 
-        let conflict = project_conflict("execution_active", Some(&card));
+        let conflict = project_conflict(BlindErrorCode::ExecutionActive, Some(&card));
         let conflict_json = serde_json::to_value(&conflict).unwrap();
         assert_eq!(conflict_json["code"], "execution_active");
+        assert_eq!(conflict_json["message"], "execution_active");
         assert!(!conflict_json["card"]
             .as_object()
             .unwrap()
             .contains_key("version"));
         assert!(!conflict_json.to_string().contains("111111"));
-        let error = project_error("forbidden", "forbidden");
+        let error = project_error(BlindErrorCode::Forbidden);
         assert_eq!(
             serde_json::to_value(error).unwrap(),
             serde_json::json!({"code":"forbidden","message":"forbidden"})
         );
+        for code in [
+            BlindErrorCode::Forbidden,
+            BlindErrorCode::NotFound,
+            BlindErrorCode::Validation,
+            BlindErrorCode::InvalidCredentials,
+            BlindErrorCode::Throttled,
+            BlindErrorCode::PayloadTooLarge,
+            BlindErrorCode::MethodNotAllowed,
+            BlindErrorCode::RequestMismatch,
+            BlindErrorCode::VersionMismatch,
+            BlindErrorCode::InvalidTransition,
+            BlindErrorCode::ExecutionActive,
+            BlindErrorCode::ExecutionUncertain,
+            BlindErrorCode::ExecutionMismatch,
+            BlindErrorCode::Unavailable,
+            BlindErrorCode::Internal,
+        ] {
+            let projected = project_error(code);
+            assert_eq!(projected.code, code.as_str());
+            assert_eq!(projected.message, code.as_str());
+        }
     }
 
     #[test]
@@ -757,5 +883,8 @@ mod tests {
         }
         assert!(normalized.contains("same UID"));
         assert!(normalized.contains("not a sandbox"));
+        assert!(normalized.contains("BlindErrorCode"));
+        assert!(normalized.contains("expected_version"));
+        assert!(normalized.contains("opaque CAS"));
     }
 }

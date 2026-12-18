@@ -4,6 +4,7 @@
 
 mod backup;
 mod error;
+mod inspect;
 mod migrations;
 mod model;
 mod read;
@@ -23,6 +24,7 @@ use rusqlite::Connection;
 
 pub use backup::{restore_backup, RestoreReport};
 pub use error::StoreError;
+pub use inspect::{inspect_state, StateInspection, BLIND_KEY_MARKER_ACTIONS};
 pub use model::*;
 pub use write::{sha256_hex, WriteTxn};
 

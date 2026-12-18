@@ -125,7 +125,8 @@ the HTTP layer must retry/translate it.
 
 - `patrol bootstrap --state-dir <DIR> --username <NAME> [--id <ID>]` — creates the first admin
   atomically through `create_first_admin` under `patrol.lock`, only when the database has zero users,
-  with Argon2id default parameters and a system audit row in the same transaction. The password is
+  with Argon2id default parameters and a system audit row in the same transaction; it also creates
+  the strict `blind.key` once under the same lock and records the `blind.key.init` audit marker. The password is
   prompted twice on a TTY with echo disabled (`rpassword =7.5.5`); it is never accepted from argv or
   environment variables.
 - `patrol recover --state-dir <DIR> --username <NAME>` — offline active-admin recovery while the
@@ -150,8 +151,9 @@ the HTTP layer must retry/translate it.
   admin.key, blind.key`), warns that loopback HTTP is not TLS, cookies are visible to other local
   ports/services and loopback is not authentication, and validates 0700 state/backups/fake-effects
   directories and 0600 database/store/token/admin.key/blind.key/backup/fake-effect files (no
-  symlinks, no hardlinks; `blind.key` must exist, be a 32-byte regular single-link owner-only file)
-  without printing paths or secrets.
+  symlinks, no hardlinks; a present `blind.key` must be a 32-byte regular single-link owner-only
+  file; when absent, doctor accepts only a new/legacy state without key marker or execution state
+  and fails closed once initialized/execution state exists) without printing paths or secrets.
 
 All offline commands (`bootstrap`, `recover`, `token`, `doctor`) refuse to run with effective UID 0
 (root) before touching the filesystem. Root refusal uses `rustix =1.1.4` with only the `process`
@@ -164,9 +166,11 @@ only by `patrol-cli`.
 
 - Startup order: refuse effective UID 0 before any side effect (`rustix geteuid`) -> `Store::open`
   (acquires `patrol.lock`, second daemon refused) -> bind loopback `127.0.0.1` (or `[::1]`) on the
-  explicit `--port` -> ensure strict `blind.key` once (0600, CSPRNG, fsync file+dir; fail-closed if
-  an existing key is invalid; no rotation) -> rotate 32-byte `admin.key` (invalidates prior admin
-  proofs; user sessions/PATs remain) -> `AuthService::new` -> serve. SIGINT/SIGTERM stops accepting, drains connections and
+  explicit `--port` -> load strict `blind.key` (0600, CSPRNG, fsync file+dir; fail-closed if an
+  existing key is invalid; no rotation); if absent, create/migrate once only for a state without
+  key marker/execution state and record the audited marker (`blind.key.create` or
+  `blind.key.migrate_r1`) -> rotate 32-byte `admin.key` (invalidates prior admin proofs; user
+  sessions/PATs remain) -> `AuthService::new` -> serve. SIGINT/SIGTERM stops accepting, drains connections and
   releases `patrol.lock`. Logs never contain tokens, passwords, cookies or `admin.key`.
 - Fixed limits: 64 KiB request body (413), 64 headers / 16 KiB aggregate header limit (hyper 431/400),
   configured hyper timer with 2 s header-read timeout, 5 s body timeout and connection deadline;
@@ -475,16 +479,24 @@ See `docs/R2.1.1.md` for the full notes. Summary:
   lowercase hex, collision detection, RFC 4231 primitive tests, golden vectors, truncated constant
   time `verify_truncated_left` verification (never `verify_slice` on 8 bytes), additive opaque
   review ids (`r-` + 16 hex) and public `v1:<16hex>` key fingerprint/kid.
-- **`blind.key` lifecycle:** `patrol_server::blind_key` ensures once at server startup under
-  `patrol.lock` (32 CSPRNG bytes `getrandom`, `0600`, owner UID, `nlink=1`, regular, `O_NOFOLLOW` +
-  `fstat`, `open wx`, fsync file and state dir, `Zeroizing`) and loads strictly fail-closed on
-  missing/short/long/corrupt/`0644`/symlink/hardlink/wrong-owner/swap without ever regenerating or
-  overwriting. No rotation in R2.1; `patrol doctor` validates `blind.key` metadata/presence; no key
-  bytes in logs/errors/DTO/argv/env/fixtures. Full DB+key/effect backup/restore remains R2.1.3.
+- **`blind.key` lifecycle:** `patrol init`/`bootstrap` creates the key once under the store
+  `patrol.lock` with `patrol_server::blind_key` (32 CSPRNG bytes `getrandom`, `0600`, owner UID,
+  `nlink=1`, regular, `O_NOFOLLOW` + `fstat`, `open wx`, fsync file and state dir, `Zeroizing`) and
+  records audit marker `blind.key.init`, so `init -> doctor` works with no manual fixture. Server
+  startup loads strictly fail-closed (missing/short/long/corrupt/`0644`/symlink/hardlink/wrong-owner/
+  swap) and never regenerates/overwrites; if the key is absent it creates/migrates once only when
+  the read-only store inspection finds no key marker and no execution state (auditing
+  `blind.key.create` or `blind.key.migrate_r1`), otherwise startup fails closed. No rotation in
+  R2.1; `patrol doctor` validates a present key and distinguishes creatable new/legacy states from
+  initialized/execution state missing-key errors; no key bytes in logs/errors/DTO/argv/env/fixtures.
+  Full DB+key/effect backup/restore remains R2.1.3.
 - **Projection layer:** `patrol_server::projection` provides opaque id validation/ordering,
   blind card/board/execution/review/problem/outbox/audit/conflict/error/SSE views that omit
   identity/lateral fields while preserving principal actor identity and internal audit, a single
   audited reveal helper (`blind.reveal`, no re-blind after reveal) and the declared local-trusted
-  boundary (same UID/DB/key is not a sandbox). The closed surface list is documented in
-  `docs/R2.1.1.md`; route/CLI/SSE integration, multicandidate/score/selection changes and A/B/C
-  canary acceptance remain R2.1.2.
+  boundary (same UID/DB/key is not a sandbox). Audit projection uses a target-type allowlist and
+  drops free-form `reason` in the blind window; problem summaries are generated from closed problem
+  kinds; projected errors/conflicts use the closed `BlindErrorCode` enum. The closed surface list
+  is documented in `docs/R2.1.1.md`; route/CLI/SSE integration, multicandidate/score/selection
+  changes, the blind-window CAS/version token contract (`BlindCardView` omits version while
+  commands require `expected_version`) and A/B/C canary acceptance remain R2.1.2.

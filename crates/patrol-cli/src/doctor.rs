@@ -200,7 +200,13 @@ fn validate_blind_key(state_dir: &Path, expected_uid: u32) -> Result<(), String>
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err("blind.key is missing".to_string());
+            let required = patrol_store::inspect_state(state_dir)
+                .map(|info| info.requires_blind_key())
+                .unwrap_or(true);
+            if required {
+                return Err("blind.key is missing for existing state".to_string());
+            }
+            return Ok(());
         }
         Err(_) => return Err("blind.key unavailable".to_string()),
     };
@@ -323,10 +329,8 @@ mod tests {
     fn validate_blind_key_checks_mode_owner_type_links_length() {
         let dir = temp_dir("validate");
         let uid = fs::symlink_metadata(&dir).unwrap().uid();
-        assert_eq!(
-            validate_blind_key(&dir, uid).unwrap_err(),
-            "blind.key is missing"
-        );
+        // Empty/new state without marker or execution state: missing key is creatable.
+        validate_blind_key(&dir, uid).unwrap();
         write_key(&dir, &[0x5a; 32], 0o600);
         validate_blind_key(&dir, uid).unwrap();
         assert_eq!(

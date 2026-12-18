@@ -1,4 +1,6 @@
-//! `patrol doctor` validates `blind.key` metadata fail-closed without exposing paths or bytes.
+//! `patrol doctor` validates `blind.key` metadata fail-closed without exposing paths or bytes,
+//! and distinguishes a creatable new/legacy state (no key marker/executions) from an initialized
+//! state whose key is missing (must fail closed).
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -6,6 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use patrol_cli::{doctor, run, CliContext, CliError};
+use patrol_store::{
+    ActorContext, ActorKind, AuditRecord, CardKind, ExecState, NewCard, NewExecution, Origin,
+    Stage, Store, StoreConfig,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -45,13 +51,61 @@ fn write_0600(path: &Path, bytes: &[u8]) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn make_state(dir: &TestDir) -> PathBuf {
+fn make_fixture_state(dir: &TestDir) -> PathBuf {
     let state = dir.path.join("state");
     fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
     write_0600(&state.join("patrol.db"), b"db");
     write_0600(&state.join("patrol.lock"), b"lock");
     write_0600(&state.join("admin.key"), b"key");
     write_0600(&state.join("blind.key"), &[0x5a; 32]);
+    state
+}
+
+fn real_state(dir: &TestDir, label: &str, marker: bool, execution: bool) -> PathBuf {
+    let state = dir.path.join(label);
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let now = 1_700_000_000_000;
+    let store = Store::open(StoreConfig::new(&state), now).unwrap();
+    let actor = ActorContext::new("system", ActorKind::System, Origin::System);
+    if execution {
+        let write_actor = actor.clone();
+        store
+            .write(write_actor, now, move |txn| {
+                txn.create_card(
+                    &AuditRecord::new("aud-card", "card.create", "card", "ok"),
+                    NewCard::new("card-1", "repo", "C-1", CardKind::Card),
+                )?;
+                txn.create_execution(
+                    &AuditRecord::new("aud-exec", "execution.create", "execution", "ok"),
+                    NewExecution {
+                        id: "exec-1".to_string(),
+                        card_id: "card-1".to_string(),
+                        stage: Stage::Spec,
+                        slot: "A".to_string(),
+                        harness: "fake".to_string(),
+                        model: "fake".to_string(),
+                        attempt: 0,
+                        infra_retry: 0,
+                        result_status: None,
+                        candidate_sha: None,
+                        state: ExecState::Running,
+                        dispatch_key: "card-1:spec:a0:A".to_string(),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    if marker {
+        store
+            .record_audit_event(
+                actor,
+                now,
+                &AuditRecord::new("aud-blind", "blind.key.init", "blind_key", "ok"),
+            )
+            .unwrap();
+    }
+    drop(store);
     state
 }
 
@@ -68,17 +122,68 @@ fn run_doctor(args: &[String], uid: u32) -> (Result<(), CliError>, String) {
     (result, String::from_utf8(out).unwrap())
 }
 
-#[test]
-fn doctor_requires_and_validates_blind_key_without_leaking_path_or_bytes() {
-    let dir = TestDir::new("doctor");
-    let uid = dir.uid();
-    let state = make_state(&dir);
-    let state_text = state.to_str().unwrap();
-    let args = vec![
+fn doctor_args(state: &Path) -> Vec<String> {
+    vec![
         "doctor".to_string(),
         "--state-dir".to_string(),
-        state_text.to_string(),
-    ];
+        state.to_str().unwrap().to_string(),
+    ]
+}
+
+#[test]
+fn doctor_creatable_when_absent_new_or_legacy_without_executions() {
+    let dir = TestDir::new("creatable");
+    let uid = dir.uid();
+    // Permission-only fixture with non-SQLite placeholder DB and no key: creatable/legacy state.
+    let fixture = dir.path.join("fixture");
+    fs::DirBuilder::new().mode(0o700).create(&fixture).unwrap();
+    write_0600(&fixture.join("patrol.db"), b"db");
+    write_0600(&fixture.join("patrol.lock"), b"lock");
+    let args = doctor_args(&fixture);
+    let (result, out) = run_doctor(&args, uid);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(out.ends_with("permissions: ok\n"));
+    assert!(!out.contains(&fixture.to_string_lossy().to_string()));
+
+    // Valid SQLite state with migrations only (no marker, no execution state): creatable.
+    let empty = real_state(&dir, "empty", false, false);
+    let (result, out) = run_doctor(&doctor_args(&empty), uid);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(out.ends_with("permissions: ok\n"));
+}
+
+#[test]
+fn doctor_fails_closed_when_key_missing_for_initialized_or_execution_state() {
+    let dir = TestDir::new("required");
+    let uid = dir.uid();
+    // Marker present (init/bootstrap/created state) and key absent => fail closed.
+    let marked = real_state(&dir, "marked", true, false);
+    let args = doctor_args(&marked);
+    let (result, _) = run_doctor(&args, uid);
+    let error = result.expect_err("marker state requires blind.key");
+    let message = error.to_string();
+    assert!(message.contains("blind.key is missing"), "{message}");
+    assert!(!message.contains(&marked.to_string_lossy().to_string()));
+    assert!(!marked.join("blind.key").exists());
+
+    // Execution state present without marker and key absent => fail closed.
+    let executed = real_state(&dir, "executed", false, true);
+    let (result, _) = run_doctor(&doctor_args(&executed), uid);
+    let error = result.expect_err("execution state requires blind.key");
+    assert!(
+        error.to_string().contains("blind.key is missing"),
+        "{error}"
+    );
+    assert!(!executed.join("blind.key").exists());
+}
+
+#[test]
+fn doctor_validates_present_blind_key_without_leaking_path_or_bytes() {
+    let dir = TestDir::new("validate");
+    let uid = dir.uid();
+    let state = make_fixture_state(&dir);
+    let state_text = state.to_str().unwrap();
+    let args = doctor_args(&state);
     let (result, out) = run_doctor(&args, uid);
     assert!(result.is_ok(), "{result:?}");
     assert!(out.contains("readable-by-local-agent: database, token files, admin.key, blind.key"));
@@ -98,38 +203,29 @@ fn doctor_requires_and_validates_blind_key_without_leaking_path_or_bytes() {
     };
 
     let key_path = state.join("blind.key");
-    // Loose mode fails closed.
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
     expect_fail("blind.key permissions must be 0600");
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
-    // Wrong length (short and long) fails closed.
     for bytes in [vec![0x5a; 16], vec![0x5a; 40]] {
         fs::write(&key_path, &bytes).unwrap();
         expect_fail("blind.key must be exactly 32 bytes");
     }
     write_0600(&key_path, &[0x5a; 32]);
-    // Symlink fails closed.
     let target = dir.path.join("target");
     write_0600(&target, &[0x5a; 32]);
     fs::remove_file(&key_path).unwrap();
     std::os::unix::fs::symlink(&target, &key_path).unwrap();
     expect_fail("blind.key must not be a symlink");
     fs::remove_file(&key_path).unwrap();
-    // Hardlink fails closed.
     let hard = dir.path.join("hard");
     fs::hard_link(&target, &hard).unwrap();
     fs::rename(&hard, &key_path).unwrap();
     expect_fail("blind.key must not be hard linked");
     fs::remove_file(&key_path).unwrap();
-    // Directory type fails closed.
     fs::create_dir(&key_path).unwrap();
     expect_fail("blind.key must be a regular file");
     fs::remove_dir(&key_path).unwrap();
-    // Missing blind.key fails closed (restore without key is not silently accepted).
-    expect_fail("blind.key is missing");
-    assert!(!key_path.exists());
 
-    // Direct doctor helper output never includes key bytes or path.
     write_0600(&key_path, &[0x5a; 32]);
     let mut out_bytes = Vec::new();
     let doctor_result = doctor::run_doctor(&state, None, uid, &mut out_bytes);
