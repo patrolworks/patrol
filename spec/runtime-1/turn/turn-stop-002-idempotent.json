@@ -33,7 +33,7 @@
         "workspace_id": "ws-1a2b3c4d5e6f7a8b",
         "turn_id": "turn-3c4d5e6f7a8b9c0d",
         "request_id": "req-9c0d1e2f3a4b5c6d",
-        "dispatch_key": "dk-6f7a8b9c0d1e2f3a",
+        "dispatch_key": "dk-0001",
         "input_digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3",
         "artifacts": [
           {

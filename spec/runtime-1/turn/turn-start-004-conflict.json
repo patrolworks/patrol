@@ -14,13 +14,13 @@
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "turn_id": "turn-3c4d5e6f7a8b9c0d",
       "request_id": "req-123456a8ba9c0d21",
-      "dispatch_key": "dk-6f7a8b9c0d1e2f3a",
+      "dispatch_key": "dk-0001",
       "input": {
         "artifact_id": "art-5e6f7a8b9c0d1e2f",
         "digest": "8b571df8e3c7122db523036a57f50ae85e7e75b4b0d2d742fac3fd87499a5325"
       },
       "deadline_ms": 30000,
-      "input_fingerprint": "3e63daa9c8495e9d2fdbeeb2c0811ddaf9c180a64492c6bf897d41c24e41027f"
+      "input_fingerprint": "8149d2ea17b0463bc6ddc46be961c6bcc0c998c728329c679a2ceaf59cffa021"
     }
   },
   "response": {

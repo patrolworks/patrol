@@ -37,7 +37,7 @@
       "description": "turn.start input without request_id/fingerprint",
       "input": {
         "deadline_ms": 30000,
-        "dispatch_key": "dk-6f7a8b9c0d1e2f3a",
+        "dispatch_key": "dk-0001",
         "input": {
           "artifact_id": "art-4d5e6f7a8b9c0d1e",
           "digest": "9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3"
@@ -45,8 +45,8 @@
         "turn_id": "turn-3c4d5e6f7a8b9c0d",
         "workspace_id": "ws-1a2b3c4d5e6f7a8b"
       },
-      "canonical_json": "{\"deadline_ms\":30000,\"dispatch_key\":\"dk-6f7a8b9c0d1e2f3a\",\"input\":{\"artifact_id\":\"art-4d5e6f7a8b9c0d1e\",\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\"},\"turn_id\":\"turn-3c4d5e6f7a8b9c0d\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
-      "sha256": "886c279809aa666b87986a893e578a31397e6adfba4176ae9b426269e75b3bb6"
+      "canonical_json": "{\"deadline_ms\":30000,\"dispatch_key\":\"dk-0001\",\"input\":{\"artifact_id\":\"art-4d5e6f7a8b9c0d1e\",\"digest\":\"9abcbc2553ab28bec3d044fefbbda4a0f388a107fe17d027429efee450b1f8d3\"},\"turn_id\":\"turn-3c4d5e6f7a8b9c0d\",\"workspace_id\":\"ws-1a2b3c4d5e6f7a8b\"}",
+      "sha256": "a19bb4a2adeefba2de22e3279410e7d55eef2d2f0a4360e6ae6e3009ccbe729a"
     },
     {
       "id": "fp-0003",
