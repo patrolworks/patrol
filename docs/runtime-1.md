@@ -744,6 +744,11 @@ compare-and-set in **every** operation that reads or advances it (publish and fe
 6. After a backend or provider restart with no readable anchor, tombstone **or** namespace state, the answer is `unknown`
    — never absence; and a publishing call is refused (`backend_unavailable`) rather than launched unguarded.
 
+Only committed state is observable: a publish that has not completed its CAS is invisible to a probe, so a probe
+never "sees" an in-flight request and never infers absence from a race it cannot observe. Conversely, a probe
+fence that is not strictly above the watermark (including the same fence used by a publish that already
+committed) is `conflict`.
+
 None of the following is sufficient, alone or in combination: a missing anchor, a dead CLI/supervisor, a provider
 `get`/`list` returning nothing, `not_found`, an empty directory, a stopped adapter, a restarted backend, or an IO
 error.

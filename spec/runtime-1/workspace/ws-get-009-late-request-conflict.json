@@ -5,7 +5,7 @@
   "contract_version": 1,
   "operation": "workspace.get",
   "case": "negative",
-  "description": "A publish minted before the fence was observed after it: the fence is stale, so absence cannot be claimed.",
+  "description": "A publish already committed with the same fence: the probe fence is not strictly above the watermark.",
   "request": {
     "v": 1,
     "id": "req-ws-get-0009",
@@ -34,12 +34,11 @@
       "param": "absence_fence"
     }
   },
-  "notes": "The barrier is the monotonic fence, never a timestamp: an observed publish with fence <= the probe fence makes the probe stale.",
+  "notes": "CAS semantics: only a committed publish is observable, and the probe fence must be strictly above the watermark it advanced; timestamps are never the barrier.",
   "precondition": {
     "ledger": {
       "epoch": "pe-0001",
-      "watermark": 40
-    },
-    "late_publish_fence": 40
+      "watermark": 41
+    }
   }
 }

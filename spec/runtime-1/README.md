@@ -220,12 +220,13 @@ print(f"golden: {len(spec['vectors'])} vectors checked, {bad} mismatch(es)")
 sys.exit(1 if bad else 0)
 PY
 
-# 5) Deterministic namespace-state simulator + contract checks. The same params/projection/state/evidence/
-#    receipt/limit checks run on fixtures and on scenario steps, and every publish/probe is replayed against
-#    the contract CAS rules (epoch, fence > watermark, replay-first, absence advancing the watermark,
-#    retired ids never revived, stale fence never launching).
+# 5) Deterministic namespace-state simulator + contract checks + self-test. The same params/projection/
+#    state/evidence/receipt/limit checks run on fixtures and on scenario steps, every publish/probe is
+#    replayed against the contract CAS rules (epoch, fence > watermark, replay-first, absence advancing the
+#    watermark, retired ids never revived, stale fence never launching, per-entity tombstones), and a
+#    built-in mutation self-test proves the gate rejects nine known contradictions.
 python3 - <<'PY'
-import hashlib, json, pathlib, sys
+import copy, hashlib, json, pathlib, sys
 
 COMMON = {"invalid_request", "version_unsupported", "oversize", "rate_limited",
           "backend_unavailable", "timeout", "cancelled", "internal"}
@@ -295,9 +296,7 @@ LEDGER_KEYS = {"epoch", "watermark"}
 ENTITY_KEYS = {"workspaces", "artifacts", "turns"}
 EVENT_KINDS = {"stdout", "stderr", "exit", "marker", "receipt"}
 EVENT_FIELDS = {"seq", "cursor", "at_ms", "kind", "bytes", "digest", "truncated"}
-
-root = pathlib.Path("spec/runtime-1")
-errors, fixtures, scenarios = [], 0, 0
+ROOT = pathlib.Path("spec/runtime-1")
 
 
 def canon(obj):
@@ -310,42 +309,36 @@ def fingerprint(op, params):
 
 
 class Backend:
-    """Deterministic namespace-state simulator: one durable {epoch, watermark, last_absence}."""
+    """Namespace state: one durable {epoch, watermark, last_absence} plus per-entity anchors/tombstones."""
 
-    def __init__(self, ledger=None, anchors=(), tombstones=(), readable=True,
-                 late_publish_fence=None, last_absence=None, receipt_available=False,
+    def __init__(self, ledger=None, anchors=(), tombstones=(), readable=True, last_absence=None,
                  owner="patrol", namespace=None, boundary="local-trusted", provider_available=True,
                  rate_limited=False, uncertain_on_publish=False):
-        self.rate_limited = rate_limited
-        self.uncertain_on_publish = uncertain_on_publish
-        self.owner = owner
-        self.namespace = namespace
-        self.boundary = boundary
-        self.provider_available = provider_available
         self.epoch = (ledger or {}).get("epoch")
         self.watermark = (ledger or {}).get("watermark", 0)
         self.anchors = {a["id"]: {"fingerprint": a.get("fingerprint"),
                                   "state": a.get("state", "running")} for a in anchors}
-        self.tombstones = list(tombstones)
+        self.tombstones = {(t.get("entity") or t["id"]): t.get("teardown", "complete")
+                           for t in tombstones}
         self.readable = readable
-        self.late_publish_fence = late_publish_fence
         self.last_absence = last_absence
-        self.receipt_available = receipt_available
-        self.launches = 0
-        self.rejections = 0
+        self.owner = owner
+        self.namespace = namespace
+        self.boundary = boundary
+        self.provider_available = provider_available
+        self.rate_limited = rate_limited
+        self.uncertain_on_publish = uncertain_on_publish
 
-    # --- helpers
-    def _identity(self, op, params, fence, epoch):
+    def entity(self, op, params):
+        return params.get("turn_id") if op.startswith("turn.") else params.get("workspace_id")
+
+    def identity(self, op, params, fence, epoch):
         return {"op": op, "workspace_id": params.get("workspace_id"),
                 "turn_id": params.get("turn_id"), "ownership": params.get("ownership"),
                 "request_id": params.get("request_id"), "fence": fence, "epoch": epoch}
 
-    def _entity(self, op, params):
-        return params.get("turn_id") if op.startswith("turn.") else params.get("workspace_id")
-
-    # --- operations
     def publish(self, op, params, fault=None):
-        entity = self._entity(op, params)
+        entity = self.entity(op, params)
         gate = params.get("publish_gate") or {}
         ownership = params.get("ownership") or {}
         if ownership.get("owner") != self.owner or (
@@ -360,8 +353,7 @@ class Backend:
             return {"error": "rate_limited"}
         if self.uncertain_on_publish:
             return {"error": "uncertain"}
-        if self.tombstones:
-            # a retired or tearing-down id is never revived, whatever the fingerprint says
+        if self.tombstones.get(entity) in {"pending", "complete"}:
             return {"error": "conflict"}
         stored = self.anchors.get(entity)
         if stored and stored["fingerprint"] == "same":
@@ -376,37 +368,36 @@ class Backend:
             return {"error": "conflict"}
         self.watermark = gate["fence"]
         self.anchors[entity] = {"fingerprint": "same", "state": "running"}
-        self.launches += 1
         if fault == "deadline_elapsed":
             return {"error": "timeout"}
         return {"state": "running"}
 
-    def probe(self, op, params, fault=None):
-        entity = self._entity(op, params)
-        fence = (params.get("absence_fence") or {}).get("fence", 0)
-        epoch = (params.get("absence_fence") or {}).get("epoch")
-        identity = self._identity(op, params, fence, epoch)
+    def probe(self, op, params):
+        entity = self.entity(op, params)
+        fence_spec = params.get("absence_fence") or {}
+        fence = fence_spec.get("fence", 0)
+        epoch = fence_spec.get("epoch")
+        identity = self.identity(op, params, fence, epoch)
         if not self.readable:
             return {"state": "unknown"}
+        if epoch != self.epoch:
+            return {"error": "conflict"}
         if self.last_absence and {k: v for k, v in self.last_absence.items() if k != "kind"} == identity:
             return {"state": "absent_authoritative", "absence_kind": self.last_absence["kind"]}
         if fence <= self.watermark:
             return {"error": "conflict"}
-        if self.late_publish_fence is not None and self.late_publish_fence <= fence:
-            return {"error": "conflict"}
-        pending = [t for t in self.tombstones if t.get("teardown") == "pending"]
-        if pending:
+        teardown = self.tombstones.get(entity)
+        if teardown == "pending":
             return {"error": "workspace_unavailable"}
-        complete = [t for t in self.tombstones if t.get("teardown") == "complete"]
-        if not complete and entity in self.anchors:
+        if teardown != "complete" and entity in self.anchors:
             return {"state": "not_absent"}
-        kind = "retired" if complete else "never_launched"
+        kind = "retired" if teardown == "complete" else "never_launched"
         self.watermark = fence
         self.last_absence = dict(identity, kind=kind)
         return {"state": "absent_authoritative", "absence_kind": kind}
 
     def read(self, op, params):
-        entity = self._entity(op, params)
+        entity = self.entity(op, params)
         if not self.readable:
             return {"state": "unknown"}
         if entity in self.anchors:
@@ -414,39 +405,45 @@ class Backend:
         return {"state": "unknown"}
 
     def apply(self, op, params, fault=None):
-        from_request = params.get("absence_fence")
-        if op in {"workspace.delete", "turn.delete"} and "uncertain" not in str(fault or ""):
-            pending = [t for t in self.tombstones if t.get("teardown") == "pending"]
-            if not pending:
-                self.tombstones.append({"id": "ts-deleted", "teardown": "complete"})
+        if op == "workspace.delete":
+            entity = self.entity(op, params)
+            pending = fault == "teardown_interrupted" or "teardown_interrupted" in str(fault or "")
+            self.tombstones[entity] = "pending" if pending else "complete"
+            return None
         if op in PUBLISHERS:
             return self.publish(op, params, fault)
         if op in {"workspace.get", "turn.get"}:
-            return self.probe(op, params, fault) if from_request else self.read(op, params)
+            return self.probe(op, params) if params.get("absence_fence") else self.read(op, params)
         return None
 
 
 def compare(where, expect, simulated):
-    """Compare an expectation against the simulator outcome."""
     if simulated is None or "one_of" in expect:
         return
     if "error" in expect:
         want = expect["error"]["code"]
         got = simulated.get("error")
         if got is None:
-            errors.append(f"{where}: expected {want}, simulator produced "
-                          f"{simulated.get('state') or 'no state'}")
+            errors.append(f"{where}: expected error {want}, simulator produced "
+                          f"{simulated.get('state') or 'nothing'}")
         elif got != want:
-            errors.append(f"{where}: expected {want}, simulator says {got}")
+            errors.append(f"{where}: expected error {want}, simulator says {got}")
         return
     want = expect.get("result", {}).get("state")
-    got = simulated.get("state")
-    if got == "not_absent":
+    got = simulated.get("error")
+    if got is not None:
+        errors.append(f"{where}: expected result {want}, simulator says error {got}")
+        return
+    got_state = simulated.get("state")
+    if got_state == "not_absent":
         if want == "absent_authoritative":
             errors.append(f"{where}: absence claimed although the entity has an anchor")
         return
-    if got is not None and want is not None and got != want:
-        errors.append(f"{where}: expected state {want}, simulator says {got}")
+    if got_state is None:
+        errors.append(f"{where}: expected result {want}, simulator produced nothing")
+        return
+    if want is not None and got_state != want:
+        errors.append(f"{where}: expected state {want}, simulator says {got_state}")
     if want == "absent_authoritative":
         want_kind = expect["result"].get("absence_kind")
         if want_kind and simulated.get("absence_kind") != want_kind:
@@ -527,52 +524,182 @@ def check_envelope(where, op, req, res):
             errors.append(f"{where}: absence answer without a closed absence_fence")
 
 
-# ------------------------------------------------------------------ fixtures
-for path in sorted(root.rglob("*.json")):
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    if doc.get("schema") != "patrol.runtime1.fixture.v1":
-        continue
-    fixtures += 1
-    req, res = doc["request"], doc["response"]
-    if doc["contract_version"] != 1:
-        errors.append(f"{path}: contract_version != 1")
-    if req["v"] != 1 and res.get("error", {}).get("code") != "version_unsupported":
-        errors.append(f"{path}: request v != 1 outside a version_unsupported case")
-    if res.get("v", 1) != req["v"] and res.get("error", {}).get("code") != "version_unsupported":
-        errors.append(f"{path}: response v does not echo request v")
-    if res.get("id") != req["id"]:
-        errors.append(f"{path}: response id does not echo request id")
-    check_envelope(str(path), doc["operation"], req, res)
-    params = req.get("params", {})
-    if "publish_gate" in params or "absence_fence" in params:
-        pre = doc.get("precondition")
-        if not pre:
-            errors.append(f"{path}: gate/fence fixture without a declared precondition")
-            continue
-        backend = Backend(ledger=pre.get("ledger"), anchors=pre.get("anchors", []),
-                          tombstones=pre.get("tombstones", []),
-                          readable=pre.get("state_readable", True),
-                          late_publish_fence=pre.get("late_publish_fence"),
-                          last_absence=pre.get("last_absence"),
-                          receipt_available=pre.get("receipt_available", False),
-                          namespace=pre.get("namespace", "rt1-ns-7a8b9c0d1e2f3a4b"),
-                          provider_available=pre.get("provider_available", True),
-                          rate_limited=pre.get("rate_limited", False),
-                          uncertain_on_publish=pre.get("uncertain_on_publish", False))
-        fault = "deadline_elapsed" if res.get("error", {}).get("code") == "timeout" else None
-        simulated = backend.apply(doc["operation"], params, fault)
-        compare(str(path), {"result": res["result"]} if "result" in res else {"error": res["error"]},
-                simulated)
+def validate(fixtures, scenarios):
+    del errors[:]
+    fixtures_seen = 0
+    for path in sorted(fixtures):
+        doc = fixtures[path]
+        fixtures_seen += 1
+        req, res = doc["request"], doc["response"]
+        if doc["contract_version"] != 1:
+            errors.append(f"{path}: contract_version != 1")
+        if req["v"] != 1 and res.get("error", {}).get("code") != "version_unsupported":
+            errors.append(f"{path}: request v != 1 outside a version_unsupported case")
+        if res.get("v", 1) != req["v"] and res.get("error", {}).get("code") != "version_unsupported":
+            errors.append(f"{path}: response v does not echo request v")
+        if res.get("id") != req["id"]:
+            errors.append(f"{path}: response id does not echo request id")
+        check_envelope(path, doc.get("operation"), req, res)
+        params = req.get("params", {})
+        if "publish_gate" in params or "absence_fence" in params:
+            pre = doc.get("precondition")
+            if not pre:
+                errors.append(f"{path}: gate/fence fixture without a declared precondition")
+                continue
+            backend = Backend(ledger=pre.get("ledger"), anchors=pre.get("anchors", []),
+                              tombstones=pre.get("tombstones", []),
+                              readable=pre.get("state_readable", True),
+                              last_absence=pre.get("last_absence"),
+                              namespace=pre.get("namespace", "rt1-ns-7a8b9c0d1e2f3a4b"),
+                              provider_available=pre.get("provider_available", True),
+                              rate_limited=pre.get("rate_limited", False),
+                              uncertain_on_publish=pre.get("uncertain_on_publish", False))
+            fault = "deadline_elapsed" if res.get("error", {}).get("code") == "timeout" else None
+            compare(path, {"result": res["result"]} if "result" in res else {"error": res["error"]},
+                    backend.apply(doc.get("operation"), params, fault))
 
-# transport invariance
-inline = json.loads((root / "artifact/art-put-001-positive.json").read_text(encoding="utf-8"))
-staged = json.loads((root / "artifact/art-put-005-symlink-refused.json").read_text(encoding="utf-8"))
-if "staging_ref" in PROJECTIONS["artifact.put"]:
-    errors.append("artifact.put projection must not contain the transport reference")
-if inline["request"]["params"]["input_fingerprint"] != staged["request"]["params"]["input_fingerprint"]:
-    errors.append("inline and staging artifact.put must share the same fingerprint")
+    # transport invariance
+    inline = next(d for d in fixtures.values() if d.get("id") == "rt1-art-put-001")
+    staged = next(d for d in fixtures.values() if d.get("id") == "rt1-art-put-005")
+    if "staging_ref" in PROJECTIONS["artifact.put"]:
+        errors.append("artifact.put projection must not contain the transport reference")
+    if inline["request"]["params"]["input_fingerprint"] != staged["request"]["params"]["input_fingerprint"]:
+        errors.append("inline and staging artifact.put must share the same fingerprint")
 
-# ----------------------------------------------------------------- scenarios
+    scenarios_seen = 0
+    for path in sorted(scenarios):
+        doc = scenarios[path]
+        scenarios_seen += 1
+        steps = doc["steps"]
+        prelude = doc.get("prelude", {})
+        ledger = prelude.get("ledger", {})
+        if doc.get("schema") != "patrol.runtime1.scenario.v1":
+            errors.append(f"{path}: wrong schema")
+        if doc.get("contract") != "runtime/1" or doc.get("contract_version") != 1:
+            errors.append(f"{path}: contract/version mismatch")
+        if set(prelude) != PRELUDE_KEYS:
+            errors.append(f"{path}: prelude keys not closed: {sorted(set(prelude))}")
+        if set(ledger) != LEDGER_KEYS:
+            errors.append(f"{path}: prelude ledger keys not closed")
+        if prelude.get("fence_start") != ledger.get("watermark", 0) + 1:
+            errors.append(f"{path}: fence_start must be watermark + 1")
+        entities = prelude.get("entities", {})
+        if set(entities) != ENTITY_KEYS:
+            errors.append(f"{path}: prelude entities keys not closed")
+        if not steps or steps[0].get("action") != "request" or steps[0]["request"].get("op") != "hello":
+            errors.append(f"{path}: scenario must start with a hello request")
+        backend = Backend(ledger=ledger, namespace=prelude.get("namespace"),
+                          anchors=[{"id": e, "fingerprint": "same", "state": "running"}
+                                   for e in entities.get("workspaces", []) + entities.get("turns", [])])
+        captures, faults, actions = {}, [], set()
+        initial_watermark = backend.watermark
+        pending_fault = None
+        for step in steps:
+            action = step["action"]
+            actions.add(action)
+            if action not in ACTIONS:
+                errors.append(f"{path}: unknown action {action}")
+            if action == "inject_fault":
+                if step.get("fault") not in FAULTS:
+                    errors.append(f"{path}: unknown fault {step.get('fault')}")
+                faults.append(step.get("fault"))
+                pending_fault = step.get("fault")
+                target = step.get("target")
+                if not isinstance(target, str) or not target.startswith("step-"):
+                    errors.append(f"{path}: inject_fault without a step target")
+                if step.get("fault") == "provider_lost":
+                    backend.readable = False
+                if step.get("fault") == "teardown_interrupted":
+                    pending_fault = "teardown_interrupted"
+                if step.get("fault") == "supervisor_crash":
+                    for anchor in backend.anchors.values():
+                        anchor["state"] = "unknown"
+            if action == "effect_completed":
+                for anchor in backend.anchors.values():
+                    anchor["state"] = "exited"
+            if action == "restart_backend" and "backend_crash" in faults:
+                backend.readable = False
+            if action == "provider_restore":
+                backend.readable = True
+            requests = []
+            if action in {"request", "late_request"}:
+                requests = [step["request"]]
+            elif action == "concurrent_request":
+                requests = step.get("requests", [])
+                if len(requests) < 2:
+                    errors.append(f"{path}: concurrent step needs at least two requests")
+            elif action == "shell_action" and not step.get("action_detail"):
+                errors.append(f"{path}: shell_action without action_detail")
+            if requests:
+                expect = step.get("expect", {})
+                if "one_of" in expect:
+                    pass
+                elif ("result" in expect) == ("error" in expect):
+                    errors.append(f"{path}: step {step['step']} needs result XOR error")
+                else:
+                    check_envelope(f"{path}#step{step['step']}", requests[0].get("op"), requests[0],
+                                   {"result" if "result" in expect else "error":
+                                    expect.get("result") or expect.get("error"), "v": 1, "id": "x"})
+                for request in requests:
+                    for ref_value in walk_refs(request):
+                        if not isinstance(ref_value, str) or not ref_value.startswith("step-"):
+                            errors.append(f"{path}: malformed $ref {ref_value}")
+                            continue
+                        head, _, capture = ref_value[5:].partition(".")
+                        try:
+                            step_number = int(head)
+                        except ValueError:
+                            errors.append(f"{path}: malformed $ref {ref_value}")
+                            continue
+                        if captures.get(capture) != step_number:
+                            errors.append(f"{path}: unresolved $ref {ref_value}")
+                    capture_list = step.get("capture", [])
+                    for capture in capture_list:
+                        captures[capture] = step["step"]
+                    for dyn in step.get("expect", {}).get("dynamic", []):
+                        if dyn not in capture_list:
+                            errors.append(f"{path}: step {step['step']} dynamic {dyn} not captured")
+                    # a late request must discriminate: only stale *because* the barrier moved
+                    if action == "late_request" and "publish_gate" in request.get("params", {}):
+                        fence = request["params"]["publish_gate"].get("fence", 0)
+                        if not (initial_watermark < fence <= backend.watermark):
+                            errors.append(
+                                f"{path}: late_request at step {step['step']} is not discriminating "
+                                f"(fence {fence}, initial watermark {initial_watermark}, "
+                                f"current {backend.watermark})")
+                    fault = pending_fault if action in {"request", "late_request"} else None
+                    simulated = backend.apply(request.get("op"), request.get("params", {}), fault)
+                    expected = ({"result": step["expect"]["result"]} if "result" in step["expect"]
+                                else {"error": step["expect"]["error"]} if "error" in step["expect"]
+                                else {"one_of": True})
+                    compare(f"{path}#step{step['step']}", expected, simulated)
+                    if action == "request":
+                        pending_fault = None
+            if action == "oracle":
+                oracle = step.get("oracle", {})
+                if not oracle:
+                    errors.append(f"{path}: empty oracle")
+                unknown = set(oracle) - ORACLE_KEYS
+                if unknown:
+                    errors.append(f"{path}: oracle keys not closed: {sorted(unknown)}")
+        if "oracle" not in actions:
+            errors.append(f"{path}: scenario without an oracle step")
+        if not any(step["action"] == "oracle" and EFFECT_KEYS & set(step.get("oracle", {}))
+                   for step in steps):
+            errors.append(f"{path}: oracle needs an effect ground truth")
+        if any("timeout" == step.get("expect", {}).get("error", {}).get("code") for step in steps):
+            if "deadline_elapsed" not in faults:
+                errors.append(f"{path}: timeout expectation without a deadline_elapsed fault")
+        for index, step in enumerate(steps):
+            if step["action"] not in {"restart_adapter", "restart_backend"}:
+                continue
+            following = [s for s in steps[index + 1:] if s["action"] in {"request", "late_request"}]
+            if not following or following[0]["request"].get("op") != "hello":
+                errors.append(f"{path}: no hello before the next request after "
+                              f"{step['action']} at step {step['step']}")
+    return fixtures_seen, scenarios_seen
+
+
 def walk_refs(value):
     if isinstance(value, dict):
         if set(value) == {"$ref"}:
@@ -584,133 +711,84 @@ def walk_refs(value):
             yield from walk_refs(item)
 
 
-for path in sorted((root / "scenarios").rglob("*.json")):
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    scenarios += 1
-    steps = doc["steps"]
-    if doc.get("schema") != "patrol.runtime1.scenario.v1":
-        errors.append(f"{path}: wrong schema")
-    if doc.get("contract") != "runtime/1" or doc.get("contract_version") != 1:
-        errors.append(f"{path}: contract/version mismatch")
-    prelude = doc.get("prelude", {})
-    if set(prelude) != PRELUDE_KEYS:
-        errors.append(f"{path}: prelude keys not closed: {sorted(set(prelude))}")
-    ledger = prelude.get("ledger", {})
-    if set(ledger) != LEDGER_KEYS:
-        errors.append(f"{path}: prelude ledger keys not closed")
-    if prelude.get("fence_start") != ledger.get("watermark", 0) + 1:
-        errors.append(f"{path}: fence_start must be watermark + 1")
-    entities = prelude.get("entities", {})
-    if set(entities) != ENTITY_KEYS:
-        errors.append(f"{path}: prelude entities keys not closed")
-    if not steps or steps[0].get("action") != "request" or steps[0]["request"].get("op") != "hello":
-        errors.append(f"{path}: scenario must start with a hello request")
-    backend = Backend(ledger=ledger, namespace=prelude.get("namespace"),
-                      anchors=[{"id": e, "fingerprint": "same", "state": "running"}
-                               for e in entities.get("workspaces", []) + entities.get("turns", [])])
-    captures, faults, actions = {}, [], set()
-    pending_target = None
-    for step in steps:
-        action = step["action"]
-        actions.add(action)
-        if action not in ACTIONS:
-            errors.append(f"{path}: unknown action {action}")
-        if action == "inject_fault":
-            if step.get("fault") not in FAULTS:
-                errors.append(f"{path}: unknown fault {step.get('fault')}")
-            faults.append(step.get("fault"))
-            pending_target = step.get("fault")
-            target = step.get("target")
-            if not isinstance(target, str) or not target.startswith("step-"):
-                errors.append(f"{path}: inject_fault without a step target")
-            if step.get("fault") == "provider_lost":
-                backend.readable = False
-            if step.get("fault") == "teardown_interrupted":
-                backend.tombstones.append({"id": "ts-pending", "teardown": "pending"})
-            if step.get("fault") == "supervisor_crash":
-                for anchor in backend.anchors.values():
-                    anchor["state"] = "unknown"
-        if action == "effect_completed":
-            target = step.get("target", "")
-            for anchor in backend.anchors.values():
-                anchor["state"] = "exited"
-        if action == "restart_backend" and "backend_crash" in faults:
-            backend.readable = False
-        if action == "provider_restore":
-            backend.readable = True
-        requests = []
-        if action in {"request", "late_request"}:
-            requests = [step["request"]]
-        elif action == "concurrent_request":
-            requests = step.get("requests", [])
-            if len(requests) < 2:
-                errors.append(f"{path}: concurrent step needs at least two requests")
-        elif action == "shell_action" and not step.get("action_detail"):
-            errors.append(f"{path}: shell_action without action_detail")
-        if requests:
-            expect = step.get("expect", {})
-            if "one_of" in expect:
-                pass
-            elif ("result" in expect) == ("error" in expect):
-                errors.append(f"{path}: step {step['step']} needs result XOR error")
-            else:
-                check_envelope(f"{path}#step{step['step']}", requests[0]["op"], requests[0],
-                               {"result" if "result" in expect else "error":
-                                expect.get("result") or expect.get("error"), "v": 1, "id": "x"})
-            for request in requests:
-                for ref_value in walk_refs(request):
-                    if not isinstance(ref_value, str) or not ref_value.startswith("step-"):
-                        errors.append(f"{path}: malformed $ref {ref_value}")
-                        continue
-                    head, _, capture = ref_value[5:].partition(".")
-                    try:
-                        step_number = int(head)
-                    except ValueError:
-                        errors.append(f"{path}: malformed $ref {ref_value}")
-                        continue
-                    if captures.get(capture) != step_number:
-                        errors.append(f"{path}: unresolved $ref {ref_value}")
-                capture_list = step.get("capture", [])
-                for capture in capture_list:
-                    captures[capture] = step["step"]
-                for dyn in step.get("expect", {}).get("dynamic", []):
-                    if dyn not in capture_list:
-                        errors.append(f"{path}: step {step['step']} dynamic {dyn} not captured")
-                fault = pending_target if action in {"request", "late_request"} else None
-                simulated = backend.apply(request["op"], request.get("params", {}), fault)
-                compare(f"{path}#step{step['step']}",
-                        {"result": step["expect"].get("result")} if "result" in step["expect"]
-                        else {"error": step["expect"].get("error")} if "error" in step["expect"]
-                        else {"one_of": True}, simulated)
-                if action == "request":
-                    pending_target = None
-        if action == "oracle":
-            oracle = step.get("oracle", {})
-            if not oracle:
-                errors.append(f"{path}: empty oracle")
-            unknown = set(oracle) - ORACLE_KEYS
-            if unknown:
-                errors.append(f"{path}: oracle keys not closed: {sorted(unknown)}")
-    if "oracle" not in actions:
-        errors.append(f"{path}: scenario without an oracle step")
-    if not any(step["action"] == "oracle" and EFFECT_KEYS & set(step.get("oracle", {}))
-               for step in steps):
-        errors.append(f"{path}: oracle needs an effect ground truth")
-    if any("timeout" == step.get("expect", {}).get("error", {}).get("code") for step in steps):
-        if "deadline_elapsed" not in faults:
-            errors.append(f"{path}: timeout expectation without a deadline_elapsed fault")
-    for index, step in enumerate(steps):
-        if step["action"] not in {"restart_adapter", "restart_backend"}:
-            continue
-        following = [s for s in steps[index + 1:] if s["action"] in {"request", "late_request"}]
-        if not following or following[0]["request"]["op"] != "hello":
-            errors.append(f"{path}: no hello before the next request after "
-                          f"{step['action']} at step {step['step']}")
+errors = []
 
-print(f"consistency+simulator: {fixtures} fixtures, {scenarios} scenarios, {len(errors)} violation(s)")
+FIXTURES = {}
+for path in ROOT.glob("**/*.json"):
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if doc.get("schema") == "patrol.runtime1.fixture.v1":
+        FIXTURES[str(path)] = doc
+SCENARIOS = {}
+for path in ROOT.glob("scenarios/*.json"):
+    SCENARIOS[str(path)] = json.loads(path.read_text(encoding="utf-8"))
+
+fixture_count, scenario_count = validate(FIXTURES, SCENARIOS)
+print(f"consistency+simulator: {fixture_count} fixtures, {scenario_count} scenarios, "
+      f"{len(errors)} violation(s)")
 for error in errors:
     print(" ", error)
-sys.exit(1 if errors else 0)
+if errors:
+    sys.exit(1)
+
+# ---------------------------------------------------------------- self-test
+# Each mutant must be rejected by the very same checks above. A mutant that passes
+# means the gate cannot see that class of contradiction.
+def mutate(kind):
+    fixtures = copy.deepcopy(FIXTURES)
+    scenarios = copy.deepcopy(SCENARIOS)
+
+    def scenario(suffix):
+        return next(d for p, d in scenarios.items() if p.endswith(suffix))
+
+    def fixture(fixture_id):
+        return next(d for d in fixtures.values() if d.get("id") == fixture_id)
+
+    if kind == "M1_stale_publish":
+        scenario("sc-015-probe-after-publish.json")["steps"][1]["request"]["params"]["publish_gate"] = {
+            "epoch": "pe-0001", "fence": 39, "issued_at_ms": 1}
+    elif kind == "M2_stale_probe":
+        scenario("sc-003-tombstone-retired.json")["steps"][3]["request"]["params"]["absence_fence"]["fence"] = 40
+    elif kind == "M3_late_request_not_discriminating":
+        scenario("sc-005-late-publish-after-absence.json")["steps"][2]["request"]["params"]["publish_gate"] = {
+            "epoch": "pe-0001", "fence": 39, "issued_at_ms": 1}
+    elif kind == "M4_pending_teardown_as_absence":
+        scenario("sc-004-tombstone-pending.json")["steps"][4]["expect"] = {
+            "result": {"state": "absent_authoritative", "absence_kind": "retired"}}
+    elif kind == "M5_fixture_watermark_above_gate":
+        fixture("rt1-ws-create-001")["precondition"]["ledger"]["watermark"] = 43
+    elif kind == "M6_inherited_absence":
+        scenario("sc-016-absence-identity.json")["steps"][2]["expect"] = {
+            "result": {"state": "absent_authoritative", "absence_kind": "never_launched"}}
+    elif kind == "M7_probe_epoch_mismatch":
+        scenario("sc-002-fence-closed-absence.json")["steps"][3]["request"]["params"]["absence_fence"]["epoch"] = "pe-0009"
+    elif kind == "M8_revive_retired_id":
+        scenario("sc-007-non-reuse-after-delete.json")["steps"][3]["expect"] = {
+            "result": {"state": "running", "evidence": {"kind": "live-identity", "pgid": 1,
+                                                        "leader_start": {"mechanism": "starttime", "value": "1"}}}}
+    elif kind == "M9_fresh_id_with_stale_fence":
+        scenario("sc-007-non-reuse-after-delete.json")["steps"][4]["request"]["params"]["publish_gate"] = {
+            "epoch": "pe-0001", "fence": 40, "issued_at_ms": 1}
+    else:
+        raise AssertionError(kind)
+    return fixtures, scenarios
+
+
+MUTANTS = ["M1_stale_publish", "M2_stale_probe", "M3_late_request_not_discriminating",
+           "M4_pending_teardown_as_absence", "M5_fixture_watermark_above_gate",
+           "M6_inherited_absence", "M7_probe_epoch_mismatch", "M8_revive_retired_id",
+           "M9_fresh_id_with_stale_fence"]
+missed = []
+for name in MUTANTS:
+    mutant_fixtures, mutant_scenarios = mutate(name)
+    validate(mutant_fixtures, mutant_scenarios)
+    caught = bool(errors)
+    print(f"  self-test {name}: {'caught' if caught else 'MISSED'}")
+    if not caught:
+        missed.append(name)
+if missed:
+    print(f"self-test: {len(missed)} mutant(s) passed the gate: {missed}")
+    sys.exit(1)
+print(f"self-test: {len(MUTANTS)} mutants, all rejected")
 PY
 ```
 
