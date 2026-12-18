@@ -764,7 +764,11 @@ fn require_nullable_str(obj: &serde_json::Value, field: &str, ctx: &str) -> Resu
 
 fn require_nullable_i64(obj: &serde_json::Value, field: &str, ctx: &str) -> Result<(), String> {
     match obj.get(field) {
-        Some(serde_json::Value::Null) | Some(serde_json::Value::Number(_)) => Ok(()),
+        Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::Number(number)) if number.as_i64().is_some() => Ok(()),
+        Some(serde_json::Value::Number(_)) => Err(format!(
+            "invalid {ctx}.{field} number (expected i64 integer or null)"
+        )),
         Some(_) => Err(format!("invalid {ctx}.{field} type")),
         None => Err(format!("missing {ctx}.{field}")),
     }
@@ -1894,13 +1898,23 @@ fn wait_for_witness_file(state: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(entries) = fs::read_dir(&dir) {
-            if entries.flatten().any(|entry| entry.path().is_file()) {
+            let ready = entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(".tmp-") {
+                    return false;
+                }
+                match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta.file_type().is_file() && meta.len() > 0,
+                    Err(_) => false,
+                }
+            });
+            if ready {
                 return;
             }
         }
         assert!(
             Instant::now() < deadline,
-            "expected at least one fake-effects witness before stop"
+            "expected at least one regular non-empty fake-effects witness before stop"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -2683,6 +2697,13 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
 
     let status = daemon.terminate_graceful();
     assert!(status.success());
+    // Post-stop raw surfaces immediately after graceful stop and BEFORE reopening the Store for
+    // logical inspection (no checkpoint/cleanup from a new connection can alter the forensic
+    // surface). DB readable/non-empty, fake-effects witness non-empty, all read errors propagate.
+    let stopped_db_files = scan_raw_state_files("stopped", &state, &canaries);
+    assert!(stopped_db_files >= 1);
+    let stopped_witness_files = scan_fake_effects_raw("stopped", &state, &canaries);
+    assert!(stopped_witness_files >= 1);
     let server_log = daemon.log();
     assert!(
         !server_log.is_empty() && server_log.contains("patrol-server listening on"),
@@ -3123,14 +3144,6 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     );
     drop(view);
     drop(store);
-
-    // Post-stop raw surfaces AFTER the last request (bad_change_password) and graceful stop:
-    // DB readable and non-empty, fake-effects witness non-empty, all paths scanned, errors
-    // propagated (no silent if-let ignore).
-    let stopped_db_files = scan_raw_state_files("stopped", &state, &canaries);
-    assert!(stopped_db_files >= 1);
-    let stopped_witness_files = scan_fake_effects_raw("stopped", &state, &canaries);
-    assert!(stopped_witness_files >= 1);
 
     // Prove there are no unenumerated logical rows/tables outside the fixture roots: quotas and
     // cardless problems must be empty, every card belongs to the scanned repo, and every request/
