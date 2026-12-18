@@ -39,5 +39,12 @@
       "code": "rate_limited",
       "retryable": true
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "rate_limited": true
   }
 }

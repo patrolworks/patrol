@@ -42,5 +42,11 @@
       "retryable": false,
       "param": "required_boundary"
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    }
   }
 }

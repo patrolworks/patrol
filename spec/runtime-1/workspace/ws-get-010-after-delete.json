@@ -40,5 +40,17 @@
       },
       "checked_at_ms": 1765900303000
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "tombstones": [
+      {
+        "id": "ts-9c0d1e2f3a4b5c6d",
+        "teardown": "complete"
+      }
+    ]
   }
 }

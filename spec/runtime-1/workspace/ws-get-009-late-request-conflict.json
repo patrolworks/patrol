@@ -5,7 +5,7 @@
   "contract_version": 1,
   "operation": "workspace.get",
   "case": "negative",
-  "description": "A create/start was observed after fenced_at_ms: the fence is stale, so absence cannot be claimed.",
+  "description": "A publish minted before the fence was observed after it: the fence is stale, so absence cannot be claimed.",
   "request": {
     "v": 1,
     "id": "req-ws-get-0009",
@@ -34,5 +34,12 @@
       "param": "absence_fence"
     }
   },
-  "notes": "Late in-flight publication requests invalidate the closed-window assertion."
+  "notes": "The barrier is the monotonic fence, never a timestamp: an observed publish with fence <= the probe fence makes the probe stale.",
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "late_publish_fence": 40
+  }
 }

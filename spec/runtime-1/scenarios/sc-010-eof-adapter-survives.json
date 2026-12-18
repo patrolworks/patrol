@@ -10,9 +10,9 @@
     "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
     "ledger": {
       "epoch": "pe-0001",
-      "watermark": 40
+      "watermark": 39
     },
-    "fence_start": 41,
+    "fence_start": 40,
     "entities": {
       "workspaces": [
         "ws-1a2b3c4d5e6f7a8b"
@@ -65,8 +65,8 @@
           "deadline_ms": 30000,
           "publish_gate": {
             "epoch": "pe-0001",
-            "fence": 90,
-            "issued_at_ms": 1765900090000
+            "fence": 40,
+            "issued_at_ms": 1765900040000
           },
           "input_fingerprint": "6f563e787a9d8d6cf9f096ce3ed761c350e75e8bbdc5817d6f960283d55236bc",
           "request_id": "req-8b9c0d1e2f3a4b5c"
@@ -130,10 +130,16 @@
     },
     {
       "step": 6,
+      "action": "effect_completed",
+      "target": "step-2",
+      "note": "the detached turn finished while the adapter was gone"
+    },
+    {
+      "step": 7,
       "action": "request",
       "request": {
         "v": 1,
-        "id": "req-sc010-6",
+        "id": "req-sc010-7",
         "op": "hello",
         "params": {}
       },
@@ -148,11 +154,11 @@
       ]
     },
     {
-      "step": 7,
+      "step": 8,
       "action": "request",
       "request": {
         "v": 1,
-        "id": "req-sc010-7",
+        "id": "req-sc010-8",
         "op": "turn.get",
         "params": {
           "workspace_id": "ws-1a2b3c4d5e6f7a8b",
@@ -212,11 +218,11 @@
       }
     },
     {
-      "step": 8,
+      "step": 9,
       "action": "request",
       "request": {
         "v": 1,
-        "id": "req-sc010-8",
+        "id": "req-sc010-9",
         "op": "turn.events",
         "params": {
           "workspace_id": "ws-1a2b3c4d5e6f7a8b",
@@ -242,7 +248,7 @@
       }
     },
     {
-      "step": 9,
+      "step": 10,
       "action": "oracle",
       "oracle": {
         "launches": 1,

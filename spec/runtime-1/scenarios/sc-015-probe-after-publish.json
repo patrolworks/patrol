@@ -4,18 +4,22 @@
   "contract": "runtime/1",
   "contract_version": 1,
   "title": "A publish that wins the race makes absence impossible",
-  "description": "The publish commits its watermark and anchor before the absence probe runs; the probe must observe the anchor and must not claim absence (the mirror image of sc-005).",
+  "description": "Publish with fence 40 (watermark 39) commits the watermark and the anchor; the probe with fence 41 must observe the anchor and must not claim absence (the mirror image of sc-005).",
   "prelude": {
     "owner": "patrol",
     "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
     "ledger": {
       "epoch": "pe-0001",
-      "watermark": 40
+      "watermark": 39
     },
-    "fence_start": 41,
+    "fence_start": 40,
     "entities": {
-      "workspaces": [],
-      "artifacts": [],
+      "workspaces": [
+        "ws-1a2b3c4d5e6f7a8b"
+      ],
+      "artifacts": [
+        "art-5e6f7a8b9c0d1e2f"
+      ],
       "turns": []
     }
   },

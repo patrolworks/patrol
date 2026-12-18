@@ -41,5 +41,18 @@
       "retryable": false,
       "param": "input_fingerprint"
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "anchors": [
+      {
+        "id": "ws-1a2b3c4d5e6f7a8b",
+        "fingerprint": "different",
+        "state": "running"
+      }
+    ]
   }
 }

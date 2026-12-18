@@ -41,5 +41,11 @@
       "state": "running",
       "workspace_ref": "wsref-c4d5e6f7a8b9"
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    }
   }
 }

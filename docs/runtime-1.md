@@ -279,8 +279,9 @@ Canonical JSON rules (deliberately narrow so every language agrees byte-for-byte
 - `hello`, `health`, `artifact.get`, `artifact.list` and `turn.events` are read-only and MUST NOT mutate durable
   state (internal cursor bookkeeping is allowed but not observable).
 - **Exception — fenced absence probes.** `workspace.get`/`turn.get` with an `absence_fence` are *not* read-only: they
-  perform a durable compare-and-set that advances the namespace watermark before answering (§8.3/§8.6). The same call
-  without a fence stays read-only.
+  perform a durable compare-and-set that advances the namespace watermark before answering (§8.3/§8.6). A repeated
+  probe is idempotent only when it matches every recorded identity field (`op`, ids, ownership, `request_id`, `epoch`,
+  `fence`); otherwise it is `conflict`. The same call without a fence stays read-only.
 
 ### 4.4 Identifier non-reuse
 
@@ -720,10 +721,19 @@ compare-and-set in **every** operation that reads or advances it (publish and fe
    - no anchor exists for the id, or a tombstone exists with `teardown: "complete"`;
    - ownership matches and `checked_at_ms` is generated in this step (fresh, not older than
      `limits.stale_after_ms`);
-   - the CAS commits `watermark = fence` and `last_absence = {fence, kind}` durably; the answer is emitted only after
-     the commit. A CAS failure (a concurrent publish or another probe won) is `conflict`, never absence.
-3. Repeating a fenced probe with the **same** epoch and fence returns the recorded `last_absence` answer without
-   advancing anything; a higher fence re-probes with a new CAS; a lower or mismatched-epoch fence is `conflict`.
+   - the CAS commits `watermark = fence` and a **fully identified** `last_absence` durably:
+     `{op, workspace_id, turn_id?, ownership{owner,namespace}, request_id, fence, epoch, kind, checked_at_ms}`; the
+     answer is emitted only after the commit. A CAS failure (a concurrent publish or another probe won) is `conflict`,
+     never absence.
+3. `last_absence` is replayable **only** by a request that matches every recorded field exactly: `op`, `workspace_id`,
+   `turn_id` (for turn probes), `ownership` (owner and namespace), `request_id`, `epoch` and `fence`. Any difference —
+   another workspace/turn id, another owner/namespace, another `request_id`, another epoch — is **not** a replay:
+   - a probe for a **different** entity with `fence <= watermark` is `conflict` (stale fence), never an inherited
+     absence, so an absence proven for A can never authorize a Retry of B;
+   - the same entity with a **higher** fence re-probes with a new CAS;
+   - the same entity with a lower fence, or with the same fence but a different `request_id`, is `conflict`.
+   A replay must therefore be requested by the same logical request that produced the original answer (§4.1), which is
+   what makes a double Retry impossible: two distinct retries carry distinct `request_id`s.
 4. The result MUST carry `absence_kind`:
    - `never_launched` — no anchor was ever written and no create/start was observed: the **only** kind that permits
      a Retry of the same id;
@@ -760,7 +770,8 @@ not a clock:
 
 - The shell mints `publish_gate.fence` as a strictly increasing integer per namespace and sends it with every
   publishing call (`workspace.create`, `turn.start`). It is part of the request, not of the fingerprint (§4.2).
-- The backend keeps one durable **namespace state** `{epoch, watermark, last_absence?}` and performs an atomic
+- The backend keeps one durable **namespace state** `{epoch, watermark, last_absence?}` (with `last_absence` carrying
+  the full identity of §8.3 rule 2) and performs an atomic
   compare-and-set **before** launching anything: accept only when `publish_gate.epoch` equals the recorded epoch (or
   the namespace is in bootstrap) and `publish_gate.fence > watermark`; then persist `watermark = fence` together with
   the anchor in the same durable step. Publishing and fenced `get` (§8.3) use the **same** CAS over the same object,

@@ -81,5 +81,19 @@
         }
       }
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "anchors": [
+      {
+        "id": "turn-3c4d5e6f7a8b9c0d",
+        "fingerprint": "same",
+        "state": "exited"
+      }
+    ],
+    "receipt_available": true
   }
 }

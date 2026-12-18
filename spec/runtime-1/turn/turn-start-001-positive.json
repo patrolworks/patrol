@@ -49,5 +49,11 @@
         }
       }
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    }
   }
 }

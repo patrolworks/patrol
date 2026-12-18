@@ -34,5 +34,17 @@
       "param": "absence_fence"
     }
   },
-  "notes": "The tombstone proves a previous entity existed; it does not prove the removal completed."
+  "notes": "The tombstone proves a previous entity existed; it does not prove the removal completed.",
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "tombstones": [
+      {
+        "id": "ts-9c0d1e2f3a4b5c6d",
+        "teardown": "pending"
+      }
+    ]
+  }
 }

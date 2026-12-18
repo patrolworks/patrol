@@ -4,15 +4,15 @@
   "contract": "runtime/1",
   "contract_version": 1,
   "title": "A publish delivered after an absence answer is stale and never launches",
-  "description": "The in-flight publish was minted with the pre-fence fence. Absence advances the watermark, so the late delivery is refused as stale instead of launching a turn the shell already considers absent.",
+  "description": "Watermark 39: the probe uses fence 40 and answers never_launched, committing watermark 40. The in-flight publish was minted with fence 40, so when it finally arrives it is stale (fence <= watermark) and is refused. This is the assert that the absence answer really advanced the watermark.",
   "prelude": {
     "owner": "patrol",
     "namespace": "rt1-ns-7a8b9c0d1e2f3a4b",
     "ledger": {
       "epoch": "pe-0001",
-      "watermark": 40
+      "watermark": 39
     },
-    "fence_start": 41,
+    "fence_start": 40,
     "entities": {
       "workspaces": [
         "ws-1a2b3c4d5e6f7a8b"
@@ -60,7 +60,7 @@
           "absence_fence": {
             "epoch": "pe-0001",
             "window": "closed",
-            "fence": 41,
+            "fence": 40,
             "fenced_at_ms": 1765900300000
           },
           "request_id": "req-8b9c0d1e2f3a4b5c"
@@ -71,7 +71,10 @@
           "state": "absent_authoritative",
           "absence_kind": "never_launched"
         }
-      }
+      },
+      "capture": [
+        "result.absence_kind"
+      ]
     },
     {
       "step": 3,
@@ -128,7 +131,7 @@
           "absence_fence": {
             "epoch": "pe-0001",
             "window": "closed",
-            "fence": 41,
+            "fence": 40,
             "fenced_at_ms": 1765900300000
           },
           "request_id": "req-8b9c0d1e2f3a4b5c"
@@ -139,7 +142,8 @@
           "state": "absent_authoritative",
           "absence_kind": "never_launched"
         }
-      }
+      },
+      "note": "same request_id and fence: a recorded absence replays"
     },
     {
       "step": 5,

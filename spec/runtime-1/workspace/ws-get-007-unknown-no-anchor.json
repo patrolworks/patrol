@@ -32,5 +32,12 @@
       "workspace_id": "ws-1a2b3c4d5e6f7a8b",
       "state": "unknown"
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "state_readable": false
   }
 }

@@ -27,5 +27,11 @@
       "state": "unknown"
     }
   },
-  "notes": "absence_fence is required for absence; without it the honest answer is unknown."
+  "notes": "absence_fence is required for absence; without it the honest answer is unknown.",
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    }
+  }
 }

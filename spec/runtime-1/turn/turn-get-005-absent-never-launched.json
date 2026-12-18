@@ -37,5 +37,11 @@
       "anchor": "absent",
       "checked_at_ms": 1765900301000
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    }
   }
 }

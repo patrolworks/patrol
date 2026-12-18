@@ -40,5 +40,12 @@
       "code": "workspace_unavailable",
       "retryable": false
     }
+  },
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "provider_available": false
   }
 }

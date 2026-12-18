@@ -50,5 +50,18 @@
       }
     }
   },
-  "notes": "Replay never returns absent_authoritative: absence is not a turn.start outcome (contract 6.10)."
+  "notes": "Replay never returns absent_authoritative: absence is not a turn.start outcome (contract 6.10).",
+  "precondition": {
+    "ledger": {
+      "epoch": "pe-0001",
+      "watermark": 40
+    },
+    "anchors": [
+      {
+        "id": "turn-3c4d5e6f7a8b9c0d",
+        "fingerprint": "same",
+        "state": "running"
+      }
+    ]
+  }
 }
