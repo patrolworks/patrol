@@ -2796,6 +2796,17 @@ impl Store {
         })
     }
 
+    /// Record an audit-only append-only event in its own transaction with no domain effect
+    /// (used for blind-key lifecycle markers).
+    pub fn record_audit_event(
+        &self,
+        actor: ActorContext,
+        now: i64,
+        audit: &AuditRecord,
+    ) -> Result<(), StoreError> {
+        self.record_denial(actor, now, audit)
+    }
+
     /// Record an audited denial in its own transaction with no domain effect.
     pub fn record_denial(
         &self,

@@ -5,6 +5,10 @@
 //! deterministic accepted/failed plan (result, revision and digests).
 #![forbid(unsafe_code)]
 
+pub mod blind;
+pub mod catalog;
+mod catalog_data;
+
 /// Fake harness identifier stored in `executions.harness`.
 pub const FAKE_HARNESS: &str = "fake";
 /// Fake model identifier stored in `executions.model`.

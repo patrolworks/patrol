@@ -14,7 +14,7 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 | `patrol-kernel` | `crates/patrol-kernel` | Pure `#![no_std]` + `extern crate alloc` kernel: ordered `Value`, rubric/scoring, gates, selection and problems with no I/O dependencies |
 | `patrol-store` | `crates/patrol-store` | SQLite single-writer/WAL store, migrations, cards/requests/executions/outbox/approvals/audit and typed auth APIs |
 | `patrol-auth` | `crates/patrol-auth` | Authentication core: authorization policy, Argon2id passwords, sessions/CSRF, PAT, throttle and admin key proof |
-| `patrol-engine` | `crates/patrol-engine` | Pure deterministic fake engine: spec constants, attempt/dispatch-key derivation and accepted/failed plan digests (no SQLite, tokio, filesystem or clock) |
+| `patrol-engine` | `crates/patrol-engine` | Pure deterministic fake engine, HMAC blind ids (`blind`) and embedded data-only plugin/rubric catalog (`catalog`) with no SQLite/tokio/filesystem/clock runtime loading |
 | `patrol-server` | `crates/patrol-server` | Loopback HTTP/1.1 daemon lib/bin: auth wire, cards add/show/board/start/stop/retry/approve, admin online API, minimal SSE events, fake engine worker/outbox/witness/recovery, limits/timeouts, graceful shutdown |
 | `patrol-cli` | `crates/patrol-cli` | `patrol` binary: offline bootstrap/init/recover/PAT/doctor and online login/add/show/board/start/stop/retry/approve/admin user/session/token over loopback HTTP |
 
@@ -125,7 +125,8 @@ the HTTP layer must retry/translate it.
 
 - `patrol bootstrap --state-dir <DIR> --username <NAME> [--id <ID>]` — creates the first admin
   atomically through `create_first_admin` under `patrol.lock`, only when the database has zero users,
-  with Argon2id default parameters and a system audit row in the same transaction. The password is
+  with Argon2id default parameters and a system audit row in the same transaction; it also creates
+  the strict `blind.key` once under the same lock and records the `blind.key.init` audit marker. The password is
   prompted twice on a TTY with echo disabled (`rpassword =7.5.5`); it is never accepted from argv or
   environment variables.
 - `patrol recover --state-dir <DIR> --username <NAME>` — offline active-admin recovery while the
@@ -149,8 +150,10 @@ the HTTP layer must retry/translate it.
   (`runtime: local-trusted`, `same-uid`, `sandbox`, `readable-by-local-agent: database, token files,
   admin.key, blind.key`), warns that loopback HTTP is not TLS, cookies are visible to other local
   ports/services and loopback is not authentication, and validates 0700 state/backups/fake-effects
-  directories and 0600 database/store/token/admin.key/backup/fake-effect files (no symlinks, no
-  hardlinks) without printing paths or secrets.
+  directories and 0600 database/store/token/admin.key/blind.key/backup/fake-effect files (no
+  symlinks, no hardlinks; a present `blind.key` must be a 32-byte regular single-link owner-only
+  file; when absent, doctor accepts only a new/legacy state without key marker or execution state
+  and fails closed once initialized/execution state exists) without printing paths or secrets.
 
 All offline commands (`bootstrap`, `recover`, `token`, `doctor`) refuse to run with effective UID 0
 (root) before touching the filesystem. Root refusal uses `rustix =1.1.4` with only the `process`
@@ -163,8 +166,11 @@ only by `patrol-cli`.
 
 - Startup order: refuse effective UID 0 before any side effect (`rustix geteuid`) -> `Store::open`
   (acquires `patrol.lock`, second daemon refused) -> bind loopback `127.0.0.1` (or `[::1]`) on the
-  explicit `--port` -> rotate 32-byte `admin.key` (invalidates prior admin proofs; user sessions/PATs
-  remain) -> `AuthService::new` -> serve. SIGINT/SIGTERM stops accepting, drains connections and
+  explicit `--port` -> load strict `blind.key` (0600, CSPRNG, fsync file+dir; fail-closed if an
+  existing key is invalid; no rotation); if absent, create/migrate once only for a state without
+  key marker/execution state and record the audited marker (`blind.key.create` or
+  `blind.key.migrate_r1`) -> rotate 32-byte `admin.key` (invalidates prior admin proofs; user
+  sessions/PATs remain) -> `AuthService::new` -> serve. SIGINT/SIGTERM stops accepting, drains connections and
   releases `patrol.lock`. Logs never contain tokens, passwords, cookies or `admin.key`.
 - Fixed limits: 64 KiB request body (413), 64 headers / 16 KiB aggregate header limit (hyper 431/400),
   configured hyper timer with 2 s header-read timeout, 5 s body timeout and connection deadline;
@@ -450,3 +456,47 @@ only by `patrol-cli`.
 ### Store restore hardening debt
 
 `patrol-store` restores only autonomous backups produced by the backup API (adjacent SQLite sidecars are rejected), checks migration history/integrity/FKs and revokes sessions/tokens before publishing. Comparing `sqlite_master` audit triggers against the frozen migration content during restore remains documented hardening debt for a future migration/reinforcement card.
+
+
+### R2.1.1 catalog, blind key/HMAC and projection layer
+
+See `docs/R2.1.1.md` for the full notes. Summary:
+
+- **Catalog as data:** `patrol-engine` embeds 7 archived MIT plugins (32 files / 36,992 bytes /
+  18 `SKILL.md` / 10 unique themes) from `patrolworks/patrol` branch `archive/ts-pre-rust` commit
+  `58e56cc504e5e082cbf4a0606185dfda731a1f7e` plus 3 byte-identical `r2.0a1-{spec,plan,build}`
+  rubric copies via `include_str!` only (no runtime filesystem/network/global config/plugin
+  loader). The typed `patrol_engine::catalog` parser enforces a closed schema, size/depth/path
+  limits, regular non-executable `100644` inputs, no traversal/symlink/orphan references, exact
+  counts, SHA-256 provenance (`crates/patrol-engine/catalog/provenance.json`,
+  `crates/patrol-engine/catalog/NOTICE.md`, root `THIRD_PARTY_NOTICES.md`) and pinned archive tree
+  digest `83480092e45d563701b02cf238cf56644ec5deb853f97b032c12636a8c164401`. Frozen
+  `conformance/` stays untouched.
+- **Blind ids/HMAC:** `hmac = "=0.12.1"` (`default-features = false`) is the only new crate (with
+  already-pinned `sha2`/`getrandom`/`zeroize`). `patrol_engine::blind` implements the archived
+  candidate framing `patrol-candidate:v1:<cardKey>:<generation>:<round>:<rubricDigest>:<slot>`
+  (strict `cardKey`, canonical decimal `u64`, lowercase 64-hex digest, slot A/B/C) -> `c-` + 16
+  lowercase hex, collision detection, RFC 4231 primitive tests, golden vectors, truncated constant
+  time `verify_truncated_left` verification (never `verify_slice` on 8 bytes), additive opaque
+  review ids (`r-` + 16 hex) and public `v1:<16hex>` key fingerprint/kid.
+- **`blind.key` lifecycle:** `patrol init`/`bootstrap` creates the key once under the store
+  `patrol.lock` with `patrol_server::blind_key` (32 CSPRNG bytes `getrandom`, `0600`, owner UID,
+  `nlink=1`, regular, `O_NOFOLLOW` + `fstat`, `open wx`, fsync file and state dir, `Zeroizing`) and
+  records audit marker `blind.key.init`, so `init -> doctor` works with no manual fixture. Server
+  startup loads strictly fail-closed (missing/short/long/corrupt/`0644`/symlink/hardlink/wrong-owner/
+  swap) and never regenerates/overwrites; if the key is absent it creates/migrates once only when
+  the read-only store inspection finds no key marker and no execution state (auditing
+  `blind.key.create` or `blind.key.migrate_r1`), otherwise startup fails closed. No rotation in
+  R2.1; `patrol doctor` validates a present key and distinguishes creatable new/legacy states from
+  initialized/execution state missing-key errors; no key bytes in logs/errors/DTO/argv/env/fixtures.
+  Full DB+key/effect backup/restore remains R2.1.3.
+- **Projection layer:** `patrol_server::projection` provides opaque id validation/ordering,
+  blind card/board/execution/review/problem/outbox/audit/conflict/error/SSE views that omit
+  identity/lateral fields while preserving principal actor identity and internal audit, a single
+  audited reveal helper (`blind.reveal`, no re-blind after reveal) and the declared local-trusted
+  boundary (same UID/DB/key is not a sandbox). Audit projection uses a target-type allowlist and
+  drops free-form `reason` in the blind window; problem summaries are generated from closed problem
+  kinds; projected errors/conflicts use the closed `BlindErrorCode` enum. The closed surface list
+  is documented in `docs/R2.1.1.md`; route/CLI/SSE integration, multicandidate/score/selection
+  changes, the blind-window CAS/version token contract (`BlindCardView` omits version while
+  commands require `expected_version`) and A/B/C canary acceptance remain R2.1.2.

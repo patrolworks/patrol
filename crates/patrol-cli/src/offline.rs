@@ -11,6 +11,9 @@ use patrol_auth::{
     generate_pat_token, hash_password, hash_token, is_valid_pat, random_hex_bytes,
     validate_password, AuthError, PAT_DEFAULT_TTL_MS, PAT_PREFIX,
 };
+use patrol_server::blind_key::{
+    record_lifecycle_marker, BlindKey, BlindKeyError, BLIND_KEY_ACTION_INIT,
+};
 use patrol_store::{
     ActorContext, ActorKind as StoreActorKind, AuditRecord, NewFirstAdmin, NewToken, Origin, Store,
     StoreConfig, StoreError, UserRole,
@@ -391,6 +394,30 @@ pub(crate) fn prompt_passwords(
     Ok(first)
 }
 
+fn initialize_bootstrap_blind_key(store: &Store, euid: u32, now: i64) -> Result<(), CliError> {
+    let failed = || CliError::Failed("blind key initialization failed; fail-closed".to_string());
+    match BlindKey::load_from_state_dir(store.state_dir(), euid) {
+        Ok(_key) => {
+            let info = patrol_store::inspect_state(store.state_dir()).map_err(|_| failed())?;
+            if !info.blind_key_marker {
+                record_lifecycle_marker(store, BLIND_KEY_ACTION_INIT, now).map_err(|_| failed())?;
+            }
+            Ok(())
+        }
+        Err(BlindKeyError::Missing) => {
+            let info = patrol_store::inspect_state(store.state_dir()).map_err(|_| failed())?;
+            if info.requires_blind_key() {
+                return Err(failed());
+            }
+            let _key =
+                BlindKey::ensure_in_state_dir(store.state_dir(), euid).map_err(|_| failed())?;
+            record_lifecycle_marker(store, BLIND_KEY_ACTION_INIT, now).map_err(|_| failed())?;
+            Ok(())
+        }
+        Err(_) => Err(failed()),
+    }
+}
+
 pub fn bootstrap(
     ctx: &mut CliContext<'_>,
     state_dir: &Path,
@@ -418,6 +445,7 @@ pub fn bootstrap(
     let password_hash = hash_password(&password).map_err(map_auth_error)?;
     let mut password_bytes = password.into_bytes();
     password_bytes.fill(0);
+    initialize_bootstrap_blind_key(&store, ctx.euid, now)?;
     let audit_id = new_audit_id("aud")?;
     let audit = AuditRecord::new(audit_id, "bootstrap.first_admin", "user", "ok");
     let mut audit = audit;

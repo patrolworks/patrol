@@ -195,6 +195,46 @@ fn validate_fake_effects(dir: &Path, expected_uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_blind_key(state_dir: &Path, expected_uid: u32) -> Result<(), String> {
+    let path = state_dir.join("blind.key");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let required = patrol_store::inspect_state(state_dir)
+                .map(|info| info.requires_blind_key())
+                .unwrap_or(true);
+            if required {
+                return Err("blind.key is missing for existing state".to_string());
+            }
+            return Ok(());
+        }
+        Err(_) => return Err("blind.key unavailable".to_string()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err("blind.key must not be a symlink".to_string());
+    }
+    if !meta.is_file() {
+        return Err("blind.key must be a regular file".to_string());
+    }
+    if meta.nlink() != 1 {
+        return Err("blind.key must not be hard linked".to_string());
+    }
+    if meta.uid() != expected_uid {
+        return Err("blind.key owner mismatch".to_string());
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(format!(
+            "blind.key permissions must be 0600 (found {})",
+            mode_text(mode)
+        ));
+    }
+    if meta.len() != 32 {
+        return Err("blind.key must be exactly 32 bytes".to_string());
+    }
+    Ok(())
+}
+
 fn validate_state_permissions(
     state_dir: &Path,
     token_file: Option<&Path>,
@@ -217,6 +257,7 @@ fn validate_state_permissions(
         }
         Err(_) => return Err("store lock file patrol.lock is unavailable".to_string()),
     }
+    validate_blind_key(state_dir, euid)?;
     if let Some(token_file) = token_file {
         validate_token_file_permissions(token_file, euid)?;
     }
@@ -242,6 +283,7 @@ fn validate_state_permissions(
         let label = match name {
             "patrol.db" => "database",
             "admin.key" => "admin.key",
+            "blind.key" => "blind.key",
             "patrol.db-wal" | "patrol.db-shm" | "patrol.lock" => "store file",
             _ => "token/state file",
         };
@@ -254,4 +296,80 @@ fn validate_state_permissions(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "patrol-doctor-blind-{label}-{}-{count}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn write_key(dir: &Path, bytes: &[u8], mode: u32) {
+        let path = dir.join("blind.key");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn validate_blind_key_checks_mode_owner_type_links_length() {
+        let dir = temp_dir("validate");
+        let uid = fs::symlink_metadata(&dir).unwrap().uid();
+        // Empty/new state without marker or execution state: missing key is creatable.
+        validate_blind_key(&dir, uid).unwrap();
+        write_key(&dir, &[0x5a; 32], 0o600);
+        validate_blind_key(&dir, uid).unwrap();
+        assert_eq!(
+            validate_blind_key(&dir, uid.wrapping_add(1)).unwrap_err(),
+            "blind.key owner mismatch"
+        );
+        write_key(&dir, &[0x5a; 32], 0o644);
+        assert_eq!(
+            validate_blind_key(&dir, uid).unwrap_err(),
+            "blind.key permissions must be 0600 (found 0644)"
+        );
+        write_key(&dir, &[0x5a; 16], 0o600);
+        assert_eq!(
+            validate_blind_key(&dir, uid).unwrap_err(),
+            "blind.key must be exactly 32 bytes"
+        );
+        let target = dir.join("target");
+        fs::write(&target, [0x5a; 32]).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(dir.join("blind.key")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("blind.key")).unwrap();
+        assert_eq!(
+            validate_blind_key(&dir, uid).unwrap_err(),
+            "blind.key must not be a symlink"
+        );
+        fs::remove_file(dir.join("blind.key")).unwrap();
+        let hard = dir.join("hard");
+        fs::hard_link(&target, &hard).unwrap();
+        fs::rename(&hard, dir.join("blind.key")).unwrap();
+        assert_eq!(
+            validate_blind_key(&dir, uid).unwrap_err(),
+            "blind.key must not be hard linked"
+        );
+        fs::remove_file(dir.join("blind.key")).unwrap();
+        fs::create_dir(dir.join("blind.key")).unwrap();
+        assert_eq!(
+            validate_blind_key(&dir, uid).unwrap_err(),
+            "blind.key must be a regular file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

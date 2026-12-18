@@ -3777,6 +3777,7 @@ fn error_code_label(error: &patrol_server::ServerError) -> &'static str {
         patrol_server::ServerError::Store(_) => "store",
         patrol_server::ServerError::Bind(_) => "bind",
         patrol_server::ServerError::AdminKey => "admin_key",
+        patrol_server::ServerError::BlindKey => "blind_key",
         patrol_server::ServerError::Auth => "auth",
     }
 }

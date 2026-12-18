@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "patrol-architecture-reviewer",
+  "version": "0.2.0",
+  "description": "Patrol workflow: architecture-reviewer persona and the themes it uses.",
+  "author": "Patrol Works",
+  "license": "MIT",
+  "keywords": ["patrol", "workflow", "persona", "skills", "review"]
+}
