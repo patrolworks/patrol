@@ -5,6 +5,8 @@
 //! deterministic accepted/failed plan (result, revision and digests).
 #![forbid(unsafe_code)]
 
+pub use patrol_contracts as contracts;
+
 pub mod blind;
 pub mod catalog;
 mod catalog_data;

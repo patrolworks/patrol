@@ -212,7 +212,7 @@ pub(crate) struct AppState {
     pub engine: Arc<EngineCore>,
     pub worker: Arc<WorkerControl>,
     #[allow(dead_code)]
-    pub(crate) blind_key: Option<BlindKey>,
+    pub(crate) blind_key: Option<Arc<BlindKey>>,
     pub events: Arc<EventHub>,
     pub sse_semaphore: Arc<Semaphore>,
     pub sse_users: Arc<sse::SseUserLimits>,
@@ -399,7 +399,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         )));
     }
     let port = local_addr.port();
-    let blind_key = initialize_blind_key(&store, config.euid, now)?;
+    let blind_key = Arc::new(initialize_blind_key(&store, config.euid, now)?);
     let admin_key =
         AdminKey::generate_in_state_dir(store.state_dir()).map_err(|_| ServerError::AdminKey)?;
     let auth = AuthService::new(admin_key).map_err(|_| ServerError::Auth)?;
@@ -412,7 +412,8 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
             config.engine_lease_ms,
         )
         .map_err(ServerError::Engine)?
-        .with_events(Arc::clone(&events)),
+        .with_events(Arc::clone(&events))
+        .with_blind_key(Arc::clone(&blind_key)),
     );
     // Boot recovery runs under patrol.lock after admin/auth initialization and before worker or
     // HTTP acceptance; it cleans `.tmp-*` before classifying finals.
@@ -437,7 +438,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         admission_timeout: config.admission_timeout,
         engine,
         worker: Arc::clone(&worker_control),
-        blind_key: Some(blind_key),
+        blind_key: Some(Arc::clone(&blind_key)),
         events,
         sse_semaphore: Arc::new(Semaphore::new(sse::MAX_CONCURRENT_SSE_CONNECTIONS)),
         sse_users: Arc::new(sse::SseUserLimits::new()),

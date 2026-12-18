@@ -23,8 +23,10 @@ use patrol_store::{
     StoreError, WriteTxn,
 };
 
+use crate::blind_key::BlindKey;
 use crate::events::{CardEvent, EventHub};
 use crate::hooks::{EngineCheckpoint, EngineHooks, HookAction};
+use crate::spec;
 use crate::witness::{EffectWitness, PublishOutcome, WitnessError, WitnessRecord, WitnessState};
 
 pub const ENGINE_LEASE_MS: i64 = 2_000;
@@ -91,6 +93,7 @@ struct ClaimWork {
     execution_id: String,
     claim_id: String,
     state: ExecState,
+    effect_type: String,
 }
 
 enum SettlementResult {
@@ -612,6 +615,7 @@ fn settle_record_txn(
     expected_exec_state: ExecState,
     expected_claim_id: &str,
     record: &WitnessRecord,
+    key: Option<&BlindKey>,
 ) -> Result<SettlementResult, StoreError> {
     if record.execution_id != execution_id {
         return mark_uncertain_txn(
@@ -622,6 +626,52 @@ fn settle_record_txn(
             Some(expected_claim_id),
             "witness_execution_mismatch",
         );
+    }
+    if let Some(execution) = txn.execution_by_dispatch_key(&record.dispatch_key)? {
+        if let Some(card) = txn.card_by_id(&execution.card_id)? {
+            if card.workflow.as_deref() == Some(spec::SPEC_WORKFLOW) {
+                let Some(key) = key else {
+                    return mark_uncertain_txn(
+                        txn,
+                        execution_id,
+                        expected_exec_state,
+                        &record.dispatch_key,
+                        Some(expected_claim_id),
+                        "blind_key_unavailable",
+                    );
+                };
+                let Some(outbox) = txn.outbox_by_dispatch_key(&record.dispatch_key)? else {
+                    return Ok(SettlementResult::Stale);
+                };
+                if outbox.status != OutboxStatus::Claimed
+                    || outbox.claim_id.as_deref() != Some(expected_claim_id)
+                {
+                    return Ok(SettlementResult::Stale);
+                }
+                return match spec::settle_spec_execution(
+                    txn,
+                    &card.id,
+                    execution_id,
+                    &record.result,
+                    Some(expected_claim_id),
+                    txn.now(),
+                    key,
+                ) {
+                    Ok(event) => Ok(SettlementResult::Settled {
+                        result: record.result.clone(),
+                        card: event,
+                    }),
+                    Err(_) => mark_uncertain_txn(
+                        txn,
+                        execution_id,
+                        expected_exec_state,
+                        &record.dispatch_key,
+                        Some(expected_claim_id),
+                        "spec_settle_failed",
+                    ),
+                };
+            }
+        }
     }
     match patrol_engine::outcome_from_result(&record.dispatch_key, &record.result) {
         Some(patrol_engine::FakeOutcome::Accepted) => settle_done_txn(
@@ -658,6 +708,7 @@ pub struct EngineCore {
     effect_gate: Arc<Mutex<()>>,
     claim_seq: AtomicU64,
     events: Option<Arc<EventHub>>,
+    blind_key: Option<Arc<BlindKey>>,
 }
 
 impl EngineCore {
@@ -678,12 +729,19 @@ impl EngineCore {
             effect_gate: Arc::new(Mutex::new(())),
             claim_seq: AtomicU64::new(0),
             events: None,
+            blind_key: None,
         }
     }
 
     /// Attach the server card-change broadcast hub (optional; direct engine tests stay silent).
     pub fn with_events(mut self, events: Arc<EventHub>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    /// Attach the daemon blind key for Spec vertical fake jobs.
+    pub fn with_blind_key(mut self, key: Arc<BlindKey>) -> Self {
+        self.blind_key = Some(key);
         self
     }
 
@@ -877,6 +935,7 @@ impl EngineCore {
         let expected_state = execution.state;
         let actor = system_actor();
         let dk = dispatch_key.clone();
+        let key = self.blind_key.clone();
         let action = self
             .store
             .write(actor, now, move |txn| {
@@ -933,6 +992,7 @@ impl EngineCore {
                                 ExecState::Running,
                                 &claim_id,
                                 &record,
+                                key.as_deref(),
                             )? {
                                 SettlementResult::Settled { card, .. } => {
                                     Ok(RecoveryAction::Settled(card))
@@ -963,6 +1023,7 @@ impl EngineCore {
                                 ExecState::Collecting,
                                 &claim_id,
                                 &record,
+                                key.as_deref(),
                             )? {
                                 SettlementResult::Settled { card, .. } => {
                                     Ok(RecoveryAction::Settled(card))
@@ -1077,11 +1138,31 @@ impl EngineCore {
         let Some(card_payload) = verified else {
             return Ok(ProcessOutcome::Stopped);
         };
-        let plan = patrol_engine::plan(&claim.dispatch_key, &card_payload);
+        let spec_result: Option<String> = if claim.effect_type == spec::EFFECT_SPEC_FAKE {
+            let key = self
+                .blind_key
+                .as_ref()
+                .ok_or_else(|| EngineError::Invalid("blind key unavailable".to_string()))?;
+            let read = self.store.read_view().map_err(EngineError::Store)?;
+            let execution = read
+                .execution_by_dispatch_key(&claim.dispatch_key)
+                .map_err(EngineError::Store)?
+                .ok_or_else(|| EngineError::Invalid("execution missing".to_string()))?;
+            Some(
+                spec::spec_plan_for_execution(&read, &execution.card_id, &claim.execution_id, key)
+                    .map_err(|_| EngineError::Invalid("spec plan failed".to_string()))?,
+            )
+        } else {
+            None
+        };
+        let plan_result = match (&spec_result, claim.effect_type.as_str()) {
+            (Some(result), _) => result.clone(),
+            (None, _) => patrol_engine::plan(&claim.dispatch_key, &card_payload).result,
+        };
         let publication = match self.witness.publish(
             &claim.dispatch_key,
             &claim.execution_id,
-            &plan.result,
+            &plan_result,
             self.hooks.as_ref(),
         ) {
             Ok(outcome) => outcome,
@@ -1198,6 +1279,7 @@ impl EngineCore {
                         execution_id: execution.id,
                         claim_id: claim_id.clone(),
                         state,
+                        effect_type: entry.effect_type,
                     }));
                 }
                 Ok(None)
@@ -1338,6 +1420,8 @@ impl EngineCore {
         let execution_id = claim.execution_id.clone();
         let claim_id = claim.claim_id.clone();
         let record = record.clone();
+        let key = self.blind_key.clone();
+        let spec_job = claim.effect_type == spec::EFFECT_SPEC_FAKE;
         let result = self
             .store
             .write(actor, now, move |txn| {
@@ -1347,9 +1431,13 @@ impl EngineCore {
                     ExecState::Collecting,
                     &claim_id,
                     &record,
+                    key.as_deref(),
                 )?;
-                let outcome =
-                    patrol_engine::outcome_from_result(&record.dispatch_key, &record.result);
+                let outcome = if spec_job {
+                    Some(patrol_engine::FakeOutcome::Accepted)
+                } else {
+                    patrol_engine::outcome_from_result(&record.dispatch_key, &record.result)
+                };
                 Ok(match settled {
                     SettlementResult::Settled { result, card } => (
                         ProcessOutcome::Completed {
