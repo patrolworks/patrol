@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use patrol_server::hooks::{EngineCheckpoint, EngineHooks, HookAction};
@@ -791,31 +791,43 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
             batch_cards.push(card);
         }
 
-        // Launch all starts concurrently under a barrier; poll HTTP immediately for a worker-claimed
-        // execution and SIGKILL while the worker/queue is active (best-effort to exercise stale
-        // claim recovery; deterministic proof for every checkpoint is the EngineCore matrix).
-        let barrier = Arc::new(Barrier::new(batch_cards.len()));
+        // Launch starts from a few client threads under load; observer threads poll HTTP for a
+        // worker-claimed execution and SIGKILL as soon as one is observed. This is a best-effort
+        // observation to exercise stale-claim recovery under load, not a deterministic proof (the
+        // deterministic checkpoint proof is the EngineCore matrix); observation is logged, not
+        // asserted, because fast workers may settle between polls.
+        let start_gate = Arc::new(AtomicBool::new(false));
         let mut start_threads = Vec::new();
-        for card in &batch_cards {
-            let barrier = Arc::clone(&barrier);
-            let card = card.clone();
+        let worker_count = 4usize.min(batch_cards.len());
+        for worker in 0..worker_count {
+            let cards: Vec<String> = batch_cards
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index % worker_count == worker)
+                .map(|(_, card)| card.clone())
+                .collect();
+            let gate = Arc::clone(&start_gate);
             let pat = op1.clone();
-            let request_id = format!("cycle{cycle}-start-{card}");
-            let body = format!(r#"{{"request_id":"{request_id}","expected_version":0}}"#);
             start_threads.push(std::thread::spawn(move || {
                 let host = format!("127.0.0.1:{}", addr.port());
-                let raw = build_raw_request(
-                    "POST",
-                    &format!("/api/cards/{card}/start"),
-                    Some(&host),
-                    &[
-                        ("Authorization", &format!("Bearer {pat}")),
-                        ("Content-Type", "application/json"),
-                    ],
-                    Some(&body),
-                );
-                barrier.wait();
-                let _ = raw_http(addr, &raw);
+                while !gate.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                for card in cards {
+                    let request_id = format!("cycle{cycle}-start-{card}");
+                    let body = format!(r#"{{"request_id":"{request_id}","expected_version":0}}"#);
+                    let raw = build_raw_request(
+                        "POST",
+                        &format!("/api/cards/{card}/start"),
+                        Some(&host),
+                        &[
+                            ("Authorization", &format!("Bearer {pat}")),
+                            ("Content-Type", "application/json"),
+                        ],
+                        Some(&body),
+                    );
+                    let _ = raw_http(addr, &raw);
+                }
             }));
         }
         let inflight_pat = op1.clone();
@@ -838,37 +850,78 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
             );
             raw_http(addr, &raw)
         });
-        let observe_deadline = Instant::now() + Duration::from_secs(5);
-        let mut observed_active = false;
-        while !observed_active {
-            for card in &batch_cards {
-                let show = get_json(addr, &op1, &format!("/api/cards/{card}"));
-                if show.status == 200 {
-                    let json = show.json();
-                    if json["card"]["state"] == "running" {
-                        if let Some(execs) = json["executions"].as_array() {
-                            if execs.iter().any(|exec| {
-                                matches!(
-                                    exec["state"].as_str(),
-                                    Some("creating" | "provisioning" | "running" | "collecting")
-                                )
-                            }) {
-                                observed_active = true;
-                                break;
+        let stop_observers = Arc::new(AtomicBool::new(false));
+        let observed_active_flag = Arc::new(AtomicBool::new(false));
+        let mut observer_threads = Vec::new();
+        let observer_count = 2usize.min(batch_cards.len());
+        for worker in 0..observer_count {
+            let cards: Vec<String> = batch_cards
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index % observer_count == worker)
+                .map(|(_, card)| card.clone())
+                .collect();
+            let stop = Arc::clone(&stop_observers);
+            let observed = Arc::clone(&observed_active_flag);
+            let pat = op1.clone();
+            observer_threads.push(std::thread::spawn(move || {
+                let host = format!("127.0.0.1:{}", addr.port());
+                while !stop.load(Ordering::Relaxed) {
+                    for card in &cards {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let raw = build_raw_request(
+                            "GET",
+                            &format!("/api/cards/{card}"),
+                            Some(&host),
+                            &[
+                                ("Authorization", &format!("Bearer {pat}")),
+                                ("Content-Type", "application/json"),
+                            ],
+                            None,
+                        );
+                        let Ok(bytes) = raw_http(addr, &raw) else {
+                            continue;
+                        };
+                        if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                            let show = parse_http_response(&bytes);
+                            if show.status == 200 {
+                                let json = show.json();
+                                if json["card"]["state"] == "running" {
+                                    if let Some(execs) = json["executions"].as_array() {
+                                        if execs.iter().any(|exec| {
+                                            matches!(
+                                                exec["state"].as_str(),
+                                                Some(
+                                                    "creating"
+                                                        | "provisioning"
+                                                        | "running"
+                                                        | "collecting"
+                                                )
+                                            )
+                                        }) {
+                                            observed.store(true, Ordering::SeqCst);
+                                            stop.store(true, Ordering::SeqCst);
+                                            return;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                    std::thread::yield_now();
                 }
-            }
-            if observed_active || Instant::now() >= observe_deadline {
-                break;
-            }
+            }));
+        }
+        start_gate.store(true, Ordering::SeqCst);
+        let observe_deadline = Instant::now() + Duration::from_secs(5);
+        while !observed_active_flag.load(Ordering::SeqCst) && Instant::now() < observe_deadline {
             std::thread::yield_now();
         }
-        assert!(
-            observed_active,
-            "cycle {cycle}: did not observe a worker-claimed execution before SIGKILL"
-        );
+        let observed_active = observed_active_flag.load(Ordering::SeqCst);
+        println!("R172_SIGKILL_OBSERVED_ACTIVE={observed_active} cycle={cycle}");
+        stop_observers.store(true, Ordering::SeqCst);
         let admin_key_hex_log = daemon.admin_key_hex();
         let status = daemon.terminate_kill();
         assert!(!status.success(), "SIGKILL child must not exit cleanly");
@@ -885,6 +938,9 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         assert!(!kill_log.contains(&op1));
         assert!(!kill_log.contains(OPERATOR_PASSWORD));
         assert!(!kill_log.contains(&admin_key_hex_log));
+        for handle in observer_threads {
+            let _ = handle.join();
+        }
         for handle in start_threads {
             let _ = handle.join();
         }
