@@ -794,6 +794,12 @@ fn parse_start_ack(card_id: &str, bytes: &[u8]) -> Option<StartAck> {
     })
 }
 
+fn send_sigkill_direct(pid: u32) {
+    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
+}
+
 #[test]
 fn real_binary_sigkill_recovery_invariants_cycles() {
     let dir = TestDir::new("real-sigkill");
@@ -813,6 +819,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         let mut sse = SseClient::open(addr, &[("Cookie", web.cookie.as_str())]);
         sse.assert_sse_headers();
         let admin_key_hex_log = daemon.admin_key_hex();
+        let daemon_pid = daemon.pid();
 
         let mut batch_cards = Vec::new();
         if cycle == 0 {
@@ -954,6 +961,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
             let pat = op1.clone();
             observer_threads.push(std::thread::spawn(move || {
                 let host = format!("127.0.0.1:{}", addr.port());
+                let kill_target = daemon_pid;
                 while !stop.load(Ordering::Relaxed) {
                     for card in &cards {
                         if stop.load(Ordering::Relaxed) {
@@ -989,6 +997,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                                                 )
                                             )
                                         }) {
+                                            send_sigkill_direct(kill_target);
                                             observed.store(true, Ordering::SeqCst);
                                             stop.store(true, Ordering::SeqCst);
                                             return;
