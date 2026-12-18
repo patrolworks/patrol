@@ -812,6 +812,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         assert_eq!(web.status, 200);
         let mut sse = SseClient::open(addr, &[("Cookie", web.cookie.as_str())]);
         sse.assert_sse_headers();
+        let admin_key_hex_log = daemon.admin_key_hex();
 
         let mut batch_cards = Vec::new();
         if cycle == 0 {
@@ -1009,7 +1010,6 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         let observed_active = observed_active_flag.load(Ordering::SeqCst);
         println!("R172_SIGKILL_OBSERVED_ACTIVE={observed_active} cycle={cycle}");
         stop_observers.store(true, Ordering::SeqCst);
-        let admin_key_hex_log = daemon.admin_key_hex();
         let status = daemon.terminate_kill();
         assert!(!status.success(), "SIGKILL child must not exit cleanly");
         #[cfg(unix)]

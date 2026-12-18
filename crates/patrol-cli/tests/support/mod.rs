@@ -554,11 +554,7 @@ impl Daemon {
         let Some(mut child) = self.child.take() else {
             panic!("daemon already terminated");
         };
-        let pid = child.id().to_string();
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid])
-            .status()
-            .expect("send SIGKILL");
+        child.kill().expect("send SIGKILL");
         let status = wait_child_timeout(&mut child, Duration::from_secs(10), &self.log)
             .unwrap_or_else(|e| panic!("{e}"));
         self.join_readers();
