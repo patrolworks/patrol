@@ -1406,7 +1406,6 @@ fn round_for(
             candidate_artifact_digest: None,
             candidate_content_sha256: None,
         };
-        insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
         let execution_audit =
             new_audit_record("engine.execution.create", "execution", Some(&exec_id))?;
         txn.create_execution(
@@ -1426,6 +1425,7 @@ fn round_for(
                 dispatch_key: dk.clone(),
             },
         )?;
+        insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
         enqueue_spec_outbox(txn, &card.id, &dk, &exec_id, snapshot, fixture)?;
     }
     let _ = (now, fixture);
@@ -1541,7 +1541,6 @@ fn create_retry_producer(
         candidate_artifact_digest: None,
         candidate_content_sha256: None,
     };
-    insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
     let audit = new_audit_record("engine.execution.create", "execution", Some(&exec_id))?;
     let execution = txn.create_execution(
         &audit,
@@ -1561,6 +1560,7 @@ fn create_retry_producer(
         },
     )?;
     let _ = execution;
+    insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
     enqueue_spec_outbox(txn, &card.id, &dk, &exec_id, snapshot, &snapshot.fixture)?;
     Ok(dk)
 }
@@ -1634,7 +1634,6 @@ fn create_review_execution_keyed(
         candidate_artifact_digest: Some(candidate_artifact_digest.to_string()),
         candidate_content_sha256: Some(candidate_content_sha256.to_string()),
     };
-    insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
     let audit = new_audit_record("engine.execution.create", "execution", Some(&exec_id))?;
     txn.create_execution(
         &audit,
@@ -1653,6 +1652,7 @@ fn create_review_execution_keyed(
             dispatch_key: dk.clone(),
         },
     )?;
+    insert_artifact_txn(txn, &card.id, Some(&exec_id), KIND_BIND, &bind, "spec.bind")?;
     if snapshot.fixture.review_mode == "fake-auto" {
         enqueue_review_outbox(txn, &card.id, &dk, &exec_id, snapshot, &snapshot.fixture)?;
     }

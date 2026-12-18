@@ -104,28 +104,50 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
             handle_spec_admin_quota(state, &request, now)
         }
         ("POST", path) if card_command_target(path, "/start").is_some() => {
-            if spec_request_uses_token(&request) {
+            let spec_hit = spec_request_uses_token(&request)
+                || spec_card_path(
+                    state,
+                    card_command_target(path, "/start").as_deref().unwrap_or(""),
+                );
+            if spec_hit {
                 handle_spec_launch(state, &request, now, LaunchKind::Start)
             } else {
                 handle_launch_card(state, &request, now, LaunchKind::Start)
             }
         }
         ("POST", path) if card_command_target(path, "/retry").is_some() => {
-            if spec_request_uses_token(&request) {
+            let spec_hit = spec_request_uses_token(&request)
+                || spec_card_path(
+                    state,
+                    card_command_target(path, "/retry").as_deref().unwrap_or(""),
+                );
+            if spec_hit {
                 handle_spec_launch(state, &request, now, LaunchKind::Retry)
             } else {
                 handle_launch_card(state, &request, now, LaunchKind::Retry)
             }
         }
         ("POST", path) if card_command_target(path, "/stop").is_some() => {
-            if spec_request_uses_token(&request) {
+            let spec_hit = spec_request_uses_token(&request)
+                || spec_card_path(
+                    state,
+                    card_command_target(path, "/stop").as_deref().unwrap_or(""),
+                );
+            if spec_hit {
                 handle_spec_stop(state, &request, now)
             } else {
                 handle_stop_card(state, &request, now)
             }
         }
         ("POST", path) if card_command_target(path, "/approve").is_some() => {
-            if spec_request_uses_token(&request) {
+            let spec_hit = spec_request_uses_token(&request)
+                || spec_card_path(
+                    state,
+                    card_command_target(path, "/approve")
+                        .as_deref()
+                        .unwrap_or(""),
+                );
+            if spec_hit {
                 handle_spec_approve(state, &request, now)
             } else {
                 handle_approve_card(state, &request, now)
@@ -3591,6 +3613,15 @@ fn spec_request_uses_token(request: &WireRequest) -> bool {
         .unwrap_or(false)
 }
 
+fn spec_card_path(state: &AppState, card_id: &str) -> bool {
+    state
+        .store
+        .read_view()
+        .ok()
+        .and_then(|view| view.card_by_id(card_id).ok().flatten())
+        .is_some_and(|card| spec::is_spec_card(&card))
+}
+
 fn map_spec_error(error: spec::SpecError) -> ApiResponse {
     match error {
         spec::SpecError::Validation(message) => validation_error(&message),
@@ -3856,9 +3887,9 @@ fn handle_spec_launch(
                 &actor_id,
                 &request_id,
                 if kind as u8 == LaunchKind::Start as u8 {
-                    "spec.card.start"
+                    "card.start"
                 } else {
-                    "spec.card.retry"
+                    "card.retry"
                 },
                 matches!(kind, LaunchKind::Retry),
                 now,
@@ -4622,7 +4653,13 @@ fn handle_spec_admin_quota(state: &AppState, request: &WireRequest, now: i64) ->
     if request.method != "POST" {
         return error_response(405, "method_not_allowed", "method not allowed");
     }
-    let Some(card_id) = card_subpath(&request.path, "quota") else {
+    let Some(card_id) = request
+        .path
+        .strip_prefix("/api/admin/cards/")
+        .and_then(|rest| rest.strip_suffix("/quota"))
+        .filter(|rest| !rest.is_empty() && !rest.contains('/'))
+        .and_then(|rest| percent_decode(rest, false))
+    else {
         return error_response(404, "not_found", "not found");
     };
     let principal =

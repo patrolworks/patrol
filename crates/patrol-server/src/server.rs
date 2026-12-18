@@ -353,7 +353,21 @@ impl Drop for RunningServer {
 /// audited marker so any later deletion is fail-closed instead of regenerated).
 fn initialize_blind_key(store: &Store, euid: u32, now: i64) -> Result<BlindKey, ServerError> {
     match BlindKey::load_from_state_dir(store.state_dir(), euid) {
-        Ok(key) => Ok(key),
+        Ok(key) => {
+            // n8: crash between key creation and marker can leave a valid key without marker;
+            // record the marker once under the same store lock before accepting executions.
+            let info = patrol_store::inspect_state(store.state_dir())
+                .map_err(|_| ServerError::BlindKey)?;
+            if !info.blind_key_marker {
+                let action = if info.persisted_state {
+                    BLIND_KEY_ACTION_MIGRATE_R1
+                } else {
+                    BLIND_KEY_ACTION_CREATE
+                };
+                record_lifecycle_marker(store, action, now).map_err(|_| ServerError::BlindKey)?;
+            }
+            Ok(key)
+        }
         Err(BlindKeyError::Missing) => {
             let info = patrol_store::inspect_state(store.state_dir())
                 .map_err(|_| ServerError::BlindKey)?;
