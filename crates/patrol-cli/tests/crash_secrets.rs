@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use patrol_server::hooks::{EngineCheckpoint, EngineHooks, HookAction};
+use patrol_server::witness::{EffectWitness, WitnessState};
 use patrol_server::{start, EngineCore, NoopHooks, ProcessOutcome, ServerConfig};
 use patrol_store::{
     ActorContext, ActorKind as StoreActorKind, AuditRecord, CardState, ExecState, NewCard,
@@ -716,6 +717,83 @@ fn assert_no_tmp_residuals_public(state: &Path) {
     assert_no_tmp_residuals(state);
 }
 
+#[derive(Debug, Clone)]
+struct StartAck {
+    card_id: String,
+    response_body: String,
+    card_version: i64,
+    card_state: String,
+    execution_id: String,
+    dispatch_key: String,
+}
+
+#[derive(Debug, Clone)]
+struct StartRecord {
+    card_id: String,
+    request_id: String,
+    ack: Option<StartAck>,
+}
+
+/// Parse a complete HTTP 200 start response. Partial/transport-truncated responses and non-200
+/// responses are classified as no complete ack (their DB state is checked all-or-nothing later).
+fn parse_start_ack(card_id: &str, bytes: &[u8]) -> Option<StartAck> {
+    let split = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&bytes[..split]);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next()?;
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if status != 200 {
+        return None;
+    }
+    let content_length = head.split("\r\n").skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    let raw_body = &bytes[split + 4..];
+    let body_bytes = match content_length {
+        Some(length) if raw_body.len() >= length => &raw_body[..length],
+        Some(_) => return None,
+        None => raw_body,
+    };
+    let response_body = std::str::from_utf8(body_bytes).ok()?.to_string();
+    let json: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
+    let response_card = json.get("card")?;
+    let response_card_id = response_card.get("id")?.as_str()?;
+    let card_version = response_card.get("version")?.as_i64()?;
+    let card_state = response_card.get("state")?.as_str()?;
+    if response_card_id != card_id || card_version != 1 || card_state != "running" {
+        return None;
+    }
+    let execution_id = json.get("execution_id")?.as_str()?;
+    let dispatch_key = json.get("dispatch_key")?.as_str()?;
+    let execution = json.get("execution")?;
+    let execution_obj_id = execution.get("id")?.as_str()?;
+    let execution_card_id = execution.get("card_id")?.as_str()?;
+    let execution_dispatch_key = execution.get("dispatch_key")?.as_str()?;
+    let execution_state = execution.get("state")?.as_str()?;
+    if execution_id.is_empty()
+        || dispatch_key.is_empty()
+        || execution_obj_id != execution_id
+        || execution_card_id != card_id
+        || execution_dispatch_key != dispatch_key
+        || execution_state != "intent"
+    {
+        return None;
+    }
+    Some(StartAck {
+        card_id: card_id.to_string(),
+        response_body,
+        card_version,
+        card_state: card_state.to_string(),
+        execution_id: execution_id.to_string(),
+        dispatch_key: dispatch_key.to_string(),
+    })
+}
+
 #[test]
 fn real_binary_sigkill_recovery_invariants_cycles() {
     let dir = TestDir::new("real-sigkill");
@@ -813,6 +891,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                 while !gate.load(Ordering::SeqCst) {
                     std::thread::yield_now();
                 }
+                let mut results = Vec::with_capacity(cards.len());
                 for card in cards {
                     let request_id = format!("cycle{cycle}-start-{card}");
                     let body = format!(r#"{{"request_id":"{request_id}","expected_version":0}}"#);
@@ -826,8 +905,16 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                         ],
                         Some(&body),
                     );
-                    let _ = raw_http(addr, &raw);
+                    let ack = raw_http(addr, &raw)
+                        .ok()
+                        .and_then(|bytes| parse_start_ack(&card, &bytes));
+                    results.push(StartRecord {
+                        card_id: card,
+                        request_id,
+                        ack,
+                    });
                 }
+                results
             }));
         }
         let inflight_pat = op1.clone();
@@ -941,9 +1028,34 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         for handle in observer_threads {
             let _ = handle.join();
         }
+        let mut start_records: std::collections::BTreeMap<String, StartRecord> =
+            std::collections::BTreeMap::new();
         for handle in start_threads {
-            let _ = handle.join();
+            for record in handle.join().expect("start thread must not panic") {
+                assert!(
+                    start_records
+                        .insert(record.card_id.clone(), record)
+                        .is_none(),
+                    "duplicate start record"
+                );
+            }
         }
+        assert_eq!(
+            start_records.len(),
+            batch_cards.len(),
+            "cycle {cycle}: every batch card must have a start record"
+        );
+        for card in &batch_cards {
+            assert!(
+                start_records.contains_key(card),
+                "cycle {cycle}: missing start record for {card}"
+            );
+        }
+        let start_ack_count = start_records.values().filter(|r| r.ack.is_some()).count();
+        println!(
+            "R172_SIGKILL_START_ACKS={start_ack_count}/{} cycle={cycle}",
+            start_records.len()
+        );
         let inflight_result = inflight.join().unwrap();
         let mut inflight_200_card: Option<String> = None;
         let mut inflight_503 = false;
@@ -1116,6 +1228,113 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                     view.card_by_id(card_id).unwrap().is_some(),
                     "request card must exist after crash/recovery"
                 );
+            }
+        }
+        // Every start is checked against its observed response: a complete HTTP 200 must be
+        // backed by persisted request result, linked execution, settlement and valid witness;
+        // starts without a complete 200 must be all-or-nothing in the DB (never accept backlog v0
+        // when a complete 200 was returned).
+        let witness_check = EffectWitness::new(&state, dir.uid());
+        for start_card in &batch_cards {
+            let record = start_records
+                .get(start_card)
+                .expect("start record must exist for every batch card");
+            let card = view
+                .card_by_id(start_card)
+                .unwrap()
+                .unwrap_or_else(|| panic!("cycle {cycle}: start card {start_card} missing"));
+            let execs = view.executions_by_card(start_card).unwrap();
+            let request = view
+                .request_by_actor_request("u-op1", &record.request_id)
+                .unwrap();
+            if let Some(ack) = &record.ack {
+                let request = request.unwrap_or_else(|| {
+                    panic!(
+                        "cycle {cycle}: complete HTTP 200 start {} for card {} has no persisted request row",
+                        record.request_id, start_card
+                    )
+                });
+                assert_eq!(request.card_id.as_deref(), Some(start_card.as_str()));
+                assert_eq!(request.action, "card.start");
+                assert_eq!(request.expected_version, Some(0));
+                assert_eq!(request.status, "done");
+                assert_eq!(
+                    request.result.as_deref(),
+                    Some(ack.response_body.as_str()),
+                    "cycle {cycle}: persisted request result differs from HTTP 200 start body for {start_card}"
+                );
+                assert_eq!(ack.card_id, *start_card);
+                assert_ne!(
+                    card.state,
+                    CardState::Backlog,
+                    "cycle {cycle}: complete HTTP 200 start {} cannot remain backlog v0",
+                    record.request_id
+                );
+                assert_eq!(card.state, CardState::AwaitingApproval);
+                assert_eq!(card.version, 2);
+                assert_eq!(ack.card_version, 1);
+                assert_eq!(ack.card_state, "running");
+                assert_eq!(
+                    execs.len(),
+                    1,
+                    "cycle {cycle}: one execution for {start_card}"
+                );
+                assert_eq!(execs[0].id, ack.execution_id);
+                assert_eq!(execs[0].card_id, *start_card);
+                assert_eq!(execs[0].dispatch_key, ack.dispatch_key);
+                assert_eq!(execs[0].state, ExecState::Accepted);
+                let outbox = view
+                    .outbox_by_dispatch_key(&ack.dispatch_key)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("cycle {cycle}: HTTP 200 start outbox missing for {start_card}")
+                    });
+                assert_eq!(outbox.status, OutboxStatus::Done);
+                match witness_check.classify(&ack.dispatch_key) {
+                    WitnessState::Valid(record) => {
+                        assert_eq!(record.dispatch_key, ack.dispatch_key);
+                        assert_eq!(record.execution_id, ack.execution_id);
+                    }
+                    _ => panic!("cycle {cycle}: HTTP 200 start witness not valid for {start_card}"),
+                }
+            } else {
+                match (&request, card.state, card.version, execs.len()) {
+                    (None, CardState::Backlog, 0, 0) => {}
+                    (Some(request), CardState::AwaitingApproval, 2, 1) => {
+                        assert_eq!(request.card_id.as_deref(), Some(start_card.as_str()));
+                        assert_eq!(request.action, "card.start");
+                        assert_eq!(request.expected_version, Some(0));
+                        assert_eq!(request.status, "done");
+                        assert_eq!(execs[0].card_id, *start_card);
+                        assert_eq!(execs[0].state, ExecState::Accepted);
+                        let outbox = view
+                            .outbox_by_dispatch_key(&execs[0].dispatch_key)
+                            .unwrap()
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "cycle {cycle}: unacknowledged committed start has no outbox for {start_card}"
+                                )
+                            });
+                        assert_eq!(outbox.status, OutboxStatus::Done);
+                        match witness_check.classify(&execs[0].dispatch_key) {
+                            WitnessState::Valid(record) => {
+                                assert_eq!(record.dispatch_key, execs[0].dispatch_key);
+                                assert_eq!(record.execution_id, execs[0].id);
+                            }
+                            _ => panic!(
+                                "cycle {cycle}: unacknowledged committed start witness not valid for {start_card}"
+                            ),
+                        }
+                    }
+                    other => panic!(
+                        "cycle {cycle}: start {} without complete 200 must be all-or-nothing in DB, got request={:?} card_state={:?} version={} execs={}",
+                        record.request_id,
+                        other.0.as_ref().map(|r| r.request_id.clone()),
+                        other.1,
+                        other.2,
+                        other.3
+                    ),
+                }
             }
         }
         let inflight_request = view
