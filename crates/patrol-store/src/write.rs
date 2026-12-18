@@ -1584,6 +1584,36 @@ impl WriteTxn<'_> {
         audit: &AuditRecord,
         artifact: NewArtifact,
     ) -> Result<ArtifactMeta, StoreError> {
+        if matches!(
+            artifact.kind.as_str(),
+            "effect-origin-v2" | "effect-window-v2" | "effect-proof-v2"
+        ) {
+            return Err(validation(
+                "effect artifacts require strict effect writer methods",
+            ));
+        }
+        self.insert_artifact_row(audit, artifact)
+    }
+
+    pub(crate) fn insert_effect_artifact_inner(
+        &mut self,
+        audit: &AuditRecord,
+        artifact: NewArtifact,
+    ) -> Result<ArtifactMeta, StoreError> {
+        if !matches!(
+            artifact.kind.as_str(),
+            "effect-origin-v2" | "effect-window-v2" | "effect-proof-v2"
+        ) {
+            return Err(validation("not an effect artifact kind"));
+        }
+        self.insert_artifact_row(audit, artifact)
+    }
+
+    fn insert_artifact_row(
+        &mut self,
+        audit: &AuditRecord,
+        artifact: NewArtifact,
+    ) -> Result<ArtifactMeta, StoreError> {
         validate_non_empty("artifact.id", &artifact.id)?;
         validate_non_empty("artifact.card_id", &artifact.card_id)?;
         validate_non_empty("artifact.kind", &artifact.kind)?;
@@ -3195,6 +3225,25 @@ mod unit_tests {
         assert!(txn.is_failed());
         let after = txn.run_effect(|_| Ok(()));
         assert!(matches!(after, Err(StoreError::TransactionFailed)));
+    }
+
+    #[test]
+    fn reject_execution_strict_propagates_query_errors_instead_of_fail_open() {
+        let mut conn = dummy_connection();
+        let actor = ActorContext::new("unit-actor", ActorKind::Human, Origin::Cli);
+        let txn = WriteTxn {
+            conn: &mut conn,
+            actor,
+            now: 0,
+            failed: false,
+            state_dir: std::path::PathBuf::new(),
+            uid: 0,
+        };
+        let result = crate::effect::reject_execution_strict(&txn, "exec-missing-table");
+        assert!(
+            matches!(result, Err(StoreError::Database(_))),
+            "SQL error must propagate fail-closed, got {result:?}"
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::error::map_sqlite;
@@ -795,6 +795,70 @@ fn expected_ledger(
     Ok((bytes, ledger))
 }
 
+fn extract_json_u64(content: &[u8], field: &str) -> Option<i64> {
+    let text = std::str::from_utf8(content).ok()?;
+    for marker in [format!("\"{field}\":"), format!("\"{field}\": ")] {
+        if let Some(start) = text.find(&marker) {
+            let rest = &text[start + marker.len()..];
+            let end = rest
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if end > 0 {
+                return rest[..end].parse::<i64>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn current_round_has_decision(
+    txn: &WriteTxn<'_>,
+    card_id: &str,
+    execution_id: &str,
+) -> Result<bool, StoreError> {
+    let metas = txn.artifacts_for_execution(execution_id)?;
+    let Some(bind_meta) = metas
+        .iter()
+        .find(|meta| meta.kind == "spec-execution-bind-v1")
+    else {
+        return Err(conflict("evidence_insufficient"));
+    };
+    let bind = txn
+        .artifact_by_id(&bind_meta.id)?
+        .ok_or_else(|| conflict("evidence_insufficient"))?;
+    if bind.meta.digest != sha256_hex(&bind.content)
+        || bind.meta.sha256 != bind.meta.digest
+        || bind.meta.size != bind.content.len() as i64
+    {
+        return Err(conflict("evidence_insufficient"));
+    }
+    let generation = extract_json_u64(&bind.content, "generation")
+        .ok_or_else(|| conflict("evidence_insufficient"))?;
+    let round = extract_json_u64(&bind.content, "round")
+        .ok_or_else(|| conflict("evidence_insufficient"))?;
+    for meta in txn
+        .artifacts_for_card(card_id)?
+        .into_iter()
+        .filter(|meta| meta.kind == "spec-decision-v1")
+    {
+        let decision = txn
+            .artifact_by_id(&meta.id)?
+            .ok_or_else(|| conflict("evidence_insufficient"))?;
+        if decision.meta.digest != sha256_hex(&decision.content)
+            || decision.meta.sha256 != decision.meta.digest
+            || decision.meta.size != decision.content.len() as i64
+        {
+            return Err(conflict("evidence_insufficient"));
+        }
+        if extract_json_u64(&decision.content, "generation") == Some(generation)
+            && extract_json_u64(&decision.content, "round") == Some(round)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn restore_quarantined(txn: &WriteTxn<'_>) -> Result<bool, StoreError> {
     let count: i64 = txn
         .conn
@@ -1183,7 +1247,7 @@ impl WriteTxn<'_> {
                 metadata: "{}".to_string(),
             };
             let window_audit = new_audit(audit, "effect.window_opened", &entry.id, "open");
-            txn.insert_artifact_inner(&window_audit, meta)
+            txn.insert_effect_artifact_inner(&window_audit, meta)
         })
     }
 
@@ -1716,6 +1780,22 @@ impl WriteTxn<'_> {
                     {
                         return Err(conflict("evidence_insufficient"));
                     }
+                    // Retry must target the single unresolved strict uncertain and only an active
+                    // round (no decision/reveal for its current generation/round); a Blocked card
+                    // is unblocked only when this uncertain is the sole cause.
+                    let uncertain_count: i64 = txn
+                        .conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM outbox o JOIN executions x ON x.dispatch_key = o.dispatch_key WHERE x.card_id = ?1 AND o.effect_type = ?2 AND o.status = 'uncertain'",
+                            params![card.id, EFFECT_STRICT_V2],
+                            |row| row.get(0),
+                        )
+                        .map_err(map_sqlite)?;
+                    if uncertain_count != 1
+                        || current_round_has_decision(txn, &card.id, &execution.id)?
+                    {
+                        return Err(conflict("evidence_insufficient"));
+                    }
                     if card.state == CardState::Blocked {
                         let changed_card = txn
                             .conn
@@ -1948,7 +2028,8 @@ pub(crate) fn reject_execution_strict(
             params![execution_id, EFFECT_STRICT_V2],
             |row| row.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(map_sqlite)?;
     if strict.is_some() {
         return Err(conflict("strict_effect_required"));
     }
@@ -2467,6 +2548,22 @@ mod protocol_tests {
                 Ok(())
             })
             .unwrap();
+        let bind_content = br#"{"generation":1,"round":1}"#.to_vec();
+        let bind = NewArtifact {
+            id: "bind-retry".to_string(),
+            execution_id: Some("exec-1".to_string()),
+            card_id: "card-1".to_string(),
+            kind: "spec-execution-bind-v1".to_string(),
+            digest: sha256_hex(&bind_content),
+            content: bind_content,
+            metadata: "{}".to_string(),
+        };
+        fx.store
+            .write(actor(), 100, move |txn| {
+                txn.insert_artifact(&audit("bind", "exec-1"), bind)?;
+                Ok(())
+            })
+            .unwrap();
         // Mark uncertain before opening any window (never-opened positive, no final present).
         let dk_mark = dk.clone();
         fx.store
@@ -2574,5 +2671,414 @@ mod protocol_tests {
         });
         assert!(matches!(enq, Err(StoreError::Conflict(_))));
         let _ = dk2;
+    }
+
+    fn ready_running(label: &str) -> (Fixture, String, String) {
+        let (fx, dk, payload, _payload_sha, artifact, expected_sha, _plan) = setup(label);
+        enqueue_fixture(&fx, &dk, &payload, artifact);
+        let dk_adv = dk.clone();
+        fx.store
+            .write(actor(), 100, move |txn| {
+                txn.claim_strict_effect(&audit("claim", "out-1"), "out-1", "claim-1", 500)?;
+                txn.advance_strict_execution(
+                    &audit("step", "exec-1"),
+                    &dk_adv,
+                    "claim-1",
+                    1,
+                    ExecState::Creating,
+                    ExecState::Provisioning,
+                )?;
+                txn.advance_strict_execution(
+                    &audit("step", "exec-1"),
+                    &dk_adv,
+                    "claim-1",
+                    1,
+                    ExecState::Provisioning,
+                    ExecState::Running,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        (fx, dk, expected_sha)
+    }
+
+    #[test]
+    fn strict_cancel_requires_never_opened_and_real_absence() {
+        // Open window (even with no ledger yet) blocks pre-publication cancel.
+        let (fx, dk, expected) = ready_running("cancel-window");
+        let dk_open = dk.clone();
+        let exp = expected.clone();
+        fx.store
+            .write(actor(), 100, move |txn| {
+                txn.open_effect_window(&audit("window", "out-1"), &dk_open, "claim-1", 1, &exp)
+            })
+            .unwrap();
+        let dk_cancel = dk.clone();
+        let canceled = fx.store.write(actor(), 100, move |txn| {
+            txn.cancel_strict_before_publish(&audit("cancel", "out-1"), &dk_cancel)
+        });
+        assert!(matches!(canceled, Err(StoreError::Conflict(_))));
+        let view = fx.store.read_view().unwrap();
+        assert_eq!(
+            view.outbox_by_dispatch_key(&dk).unwrap().unwrap().status,
+            OutboxStatus::Claimed
+        );
+        assert_eq!(
+            view.audit_entries()
+                .unwrap()
+                .iter()
+                .filter(|e| e.action == "effect.cancel_before_publish")
+                .count(),
+            0
+        );
+        assert!(view
+            .artifacts_for_execution("exec-1")
+            .unwrap()
+            .iter()
+            .any(|m| m.kind == KIND_WINDOW_V2));
+        drop(view);
+
+        // A present final ledger (even with window still closed) blocks cancel.
+        let (fx, dk, _) = ready_running("cancel-ledger");
+        write_final(&fx.state, &dk, b"present-ledger");
+        let dk_cancel = dk.clone();
+        let canceled = fx.store.write(actor(), 100, move |txn| {
+            txn.cancel_strict_before_publish(&audit("cancel", "out-1"), &dk_cancel)
+        });
+        assert!(matches!(canceled, Err(StoreError::Conflict(_))));
+        let view = fx.store.read_view().unwrap();
+        assert_eq!(
+            view.outbox_by_dispatch_key(&dk).unwrap().unwrap().status,
+            OutboxStatus::Claimed
+        );
+        drop(view);
+
+        // Positive control: NeverOpened + real absence cancels without any final.
+        let (fx, dk, _) = ready_running("cancel-clean");
+        let dk_cancel = dk.clone();
+        let outbox = fx
+            .store
+            .write(actor(), 100, move |txn| {
+                txn.cancel_strict_before_publish(&audit("cancel", "out-1"), &dk_cancel)
+            })
+            .unwrap();
+        assert_eq!(outbox.status, OutboxStatus::Done);
+        assert_eq!(outbox.result.as_deref(), Some("cancelled_before_publish"));
+        let view = fx.store.read_view().unwrap();
+        assert_eq!(
+            view.execution_by_dispatch_key(&dk).unwrap().unwrap().state,
+            ExecState::Cancelled
+        );
+        assert_eq!(
+            view.audit_entries()
+                .unwrap()
+                .iter()
+                .filter(|e| e.action == "effect.cancel_before_publish")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn strict_requeue_requires_never_opened_absence_and_no_window() {
+        // Window open (no ledger): requeue is rejected even with expired lease.
+        let (fx, dk, expected) = ready_running("requeue-window");
+        let dk_open = dk.clone();
+        fx.store
+            .write(actor(), 100, move |txn| {
+                txn.open_effect_window(&audit("window", "out-1"), &dk_open, "claim-1", 1, &expected)
+            })
+            .unwrap();
+        let dk_req = dk.clone();
+        let res = fx.store.write(actor(), 1000, move |txn| {
+            txn.requeue_strict_pre_window(&audit("requeue", "out-1"), &dk_req, "claim-1", 1)
+        });
+        assert!(matches!(res, Err(StoreError::Conflict(_))));
+        let view = fx.store.read_view().unwrap();
+        assert_eq!(
+            view.outbox_by_dispatch_key(&dk).unwrap().unwrap().status,
+            OutboxStatus::Claimed
+        );
+        drop(view);
+
+        // Final ledger present without window: requeue is rejected.
+        let (fx, dk, _) = ready_running("requeue-ledger");
+        write_final(&fx.state, &dk, b"present-ledger");
+        let dk_req = dk.clone();
+        let res = fx.store.write(actor(), 1000, move |txn| {
+            txn.requeue_strict_pre_window(&audit("requeue", "out-1"), &dk_req, "claim-1", 1)
+        });
+        assert!(matches!(res, Err(StoreError::Conflict(_))));
+        let view = fx.store.read_view().unwrap();
+        assert_eq!(
+            view.outbox_by_dispatch_key(&dk).unwrap().unwrap().status,
+            OutboxStatus::Claimed
+        );
+        drop(view);
+
+        // Positive control: NeverOpened + absence + expired lease requeues same key/fence+1.
+        let (fx, dk, _) = ready_running("requeue-clean");
+        let dk_req = dk.clone();
+        let outbox = fx
+            .store
+            .write(actor(), 1000, move |txn| {
+                txn.requeue_strict_pre_window(&audit("requeue", "out-1"), &dk_req, "claim-1", 1)
+            })
+            .unwrap();
+        assert_eq!(outbox.status, OutboxStatus::Pending);
+        assert_eq!(outbox.claim_id, None);
+        assert_eq!(outbox.attempts, 2);
+        let view = fx.store.read_view().unwrap();
+        assert_eq!(
+            view.execution_by_dispatch_key(&dk).unwrap().unwrap().state,
+            ExecState::Intent
+        );
+        assert_eq!(
+            view.audit_entries()
+                .unwrap()
+                .iter()
+                .filter(|e| e.action == "effect.requeue")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn strict_retry_rejects_decision_and_multiple_uncertain() {
+        // Decision/reveal for the current round blocks Retry even on a blocked card.
+        let (fx, dk, _) = ready_running("retry-decision");
+        let bind_content = br#"{"generation":1,"round":1}"#.to_vec();
+        let bind = NewArtifact {
+            id: "bind-1".to_string(),
+            execution_id: Some("exec-1".to_string()),
+            card_id: "card-1".to_string(),
+            kind: "spec-execution-bind-v1".to_string(),
+            digest: sha256_hex(&bind_content),
+            content: bind_content,
+            metadata: "{}".to_string(),
+        };
+        fx.store
+            .write(actor(), 100, move |txn| {
+                txn.insert_artifact(&audit("bind", "exec-1"), bind)?;
+                Ok(())
+            })
+            .unwrap();
+        let dk_mark = dk.clone();
+        fx.store
+            .write(actor(), 150, move |txn| {
+                txn.mark_strict_uncertain(
+                    &audit("uncertain", "out-1"),
+                    &dk_mark,
+                    "operator_review",
+                    Some("claim-1"),
+                    Some(1),
+                )
+            })
+            .unwrap();
+        let decision_content = br#"{"generation":1,"round":1}"#.to_vec();
+        let decision = NewArtifact {
+            id: "decision-1".to_string(),
+            execution_id: None,
+            card_id: "card-1".to_string(),
+            kind: "spec-decision-v1".to_string(),
+            digest: sha256_hex(&decision_content),
+            content: decision_content,
+            metadata: "{}".to_string(),
+        };
+        fx.store
+            .write(actor(), 160, move |txn| {
+                txn.insert_artifact(&audit("decision", "card-1"), decision)?;
+                Ok(())
+            })
+            .unwrap();
+        let dk_retry = dk.clone();
+        let res = fx.store.write(actor(), 2000, move |txn| {
+            txn.resolve_strict_uncertain(
+                &audit("retry", "out-1"),
+                &dk_retry,
+                StrictResolution::Retry,
+                "verified pre-window absence",
+            )
+        });
+        assert!(matches!(res, Err(StoreError::Conflict(_))));
+        let view = fx.store.read_view().unwrap();
+        assert_eq!(
+            view.outbox_by_dispatch_key(&dk).unwrap().unwrap().status,
+            OutboxStatus::Uncertain
+        );
+        assert_eq!(
+            view.card_by_id("card-1").unwrap().unwrap().state,
+            CardState::Blocked
+        );
+        drop(view);
+
+        // A second strict uncertain on the same card blocks Retry (not the sole blocked cause).
+        let (fx, dk, _) = ready_running("retry-multi");
+        let bind_content = br#"{"generation":1,"round":1}"#.to_vec();
+        let bind = NewArtifact {
+            id: "bind-multi".to_string(),
+            execution_id: Some("exec-1".to_string()),
+            card_id: "card-1".to_string(),
+            kind: "spec-execution-bind-v1".to_string(),
+            digest: sha256_hex(&bind_content),
+            content: bind_content,
+            metadata: "{}".to_string(),
+        };
+        fx.store
+            .write(actor(), 100, move |txn| {
+                txn.insert_artifact(&audit("bind", "exec-1"), bind)?;
+                Ok(())
+            })
+            .unwrap();
+        let origin_bytes = {
+            let view = fx.store.read_view().unwrap();
+            view.artifact_content(&origin_artifact_id(&dk))
+                .unwrap()
+                .unwrap()
+        };
+        let origin1 = decode_origin(&origin_bytes).unwrap();
+        let dk2 = "card_key:spec:1:spec:B:0".to_string();
+        let plan2 = br#"{"outcome":"succeeded"}"#.to_vec();
+        let payload2 = "{\"second\":true}".to_string();
+        let origin2 = OriginV2 {
+            effect_type: EFFECT_STRICT_V2.to_string(),
+            dispatch_key: dk2.clone(),
+            outbox_id: "out-2".to_string(),
+            execution_id: "exec-2".to_string(),
+            card_id: "card-1".to_string(),
+            snapshot_digest: origin1.snapshot_digest.clone(),
+            bind_digest: origin1.bind_digest.clone(),
+            payload_sha256: sha256_hex(payload2.as_bytes()),
+            expected_result_sha256: sha256_hex(&plan2),
+            expected_result: plan2,
+            kid: origin1.kid.clone(),
+            key_version: "v1".to_string(),
+        };
+        let content2 = encode_origin(&origin2).unwrap();
+        let artifact2 = NewArtifact {
+            id: origin_artifact_id(&dk2),
+            execution_id: Some("exec-2".to_string()),
+            card_id: "card-1".to_string(),
+            kind: KIND_ORIGIN_V2.to_string(),
+            digest: sha256_hex(&content2),
+            content: content2,
+            metadata: "{}".to_string(),
+        };
+        let dk2_owned = dk2.clone();
+        fx.store
+            .write(actor(), 100, move |txn| {
+                txn.create_execution(
+                    &audit("execution.create", "exec-2"),
+                    NewExecution {
+                        id: "exec-2".to_string(),
+                        card_id: "card-1".to_string(),
+                        stage: Stage::Spec,
+                        slot: "B".to_string(),
+                        harness: "fake-b".to_string(),
+                        model: "fake".to_string(),
+                        attempt: 1,
+                        infra_retry: 0,
+                        result_status: None,
+                        candidate_sha: None,
+                        state: ExecState::Intent,
+                        dispatch_key: dk2_owned.clone(),
+                    },
+                )?;
+                txn.enqueue_strict_effect(
+                    &audit("effect.origin", "out-2"),
+                    NewOutbox {
+                        id: "out-2".to_string(),
+                        dispatch_key: dk2_owned.clone(),
+                        effect_type: EFFECT_STRICT_V2.to_string(),
+                        payload: payload2,
+                    },
+                    artifact2,
+                )?;
+                txn.mark_strict_uncertain(
+                    &audit("uncertain", "out-2"),
+                    &dk2_owned,
+                    "operator_review",
+                    None,
+                    Some(0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let dk_mark = dk.clone();
+        fx.store
+            .write(actor(), 150, move |txn| {
+                txn.mark_strict_uncertain(
+                    &audit("uncertain", "out-1"),
+                    &dk_mark,
+                    "operator_review",
+                    Some("claim-1"),
+                    Some(1),
+                )
+            })
+            .unwrap();
+        let dk_retry = dk.clone();
+        let res = fx.store.write(actor(), 2000, move |txn| {
+            txn.resolve_strict_uncertain(
+                &audit("retry-multi", "out-1"),
+                &dk_retry,
+                StrictResolution::Retry,
+                "verified pre-window absence",
+            )
+        });
+        assert!(matches!(res, Err(StoreError::Conflict(_))));
+        let view = fx.store.read_view().unwrap();
+        let count = view
+            .executions_by_card("card-1")
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                view.outbox_by_dispatch_key(&e.dispatch_key)
+                    .unwrap()
+                    .is_some_and(|o| o.status == OutboxStatus::Uncertain)
+            })
+            .count();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn generic_insert_artifact_rejects_effect_marker_kinds() {
+        let (fx, dk, payload, _ps, artifact, _es, _plan) = setup("artifact-gate");
+        enqueue_fixture(&fx, &dk, &payload, artifact);
+        let origin_count = fx
+            .store
+            .read_view()
+            .unwrap()
+            .artifacts_for_execution("exec-1")
+            .unwrap()
+            .len();
+        for (kind, id) in [
+            ("effect-origin-v2", "forged-origin"),
+            ("effect-window-v2", "forged-window"),
+            ("effect-proof-v2", "forged-proof"),
+        ] {
+            let content = b"forged-effect-marker".to_vec();
+            let digest = sha256_hex(&content);
+            let forged = NewArtifact {
+                id: id.to_string(),
+                execution_id: Some("exec-1".to_string()),
+                card_id: "card-1".to_string(),
+                kind: kind.to_string(),
+                digest,
+                content,
+                metadata: "{}".to_string(),
+            };
+            let result = fx.store.write(actor(), 100, move |txn| {
+                txn.insert_artifact(&audit("forge", id), forged)
+            });
+            assert!(
+                matches!(result, Err(StoreError::Validation(_))),
+                "{kind} must be rejected via generic insert_artifact"
+            );
+        }
+        let view = fx.store.read_view().unwrap();
+        assert_eq!(
+            view.artifacts_for_execution("exec-1").unwrap().len(),
+            origin_count
+        );
     }
 }

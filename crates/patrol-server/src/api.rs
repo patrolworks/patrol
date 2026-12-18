@@ -4992,6 +4992,7 @@ fn handle_spec_admin_outbox(
                 candidates.push((eff, outbox.id, outbox.dispatch_key));
             }
             candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            let unique_uncertain = candidates.len() == 1;
             let selected = match effect_ref.as_deref() {
                 Some(requested) => candidates
                     .iter()
@@ -5041,7 +5042,8 @@ fn handle_spec_admin_outbox(
                             Some(StoreStage::Spec) | Some(StoreStage::SpecReview)
                         )
                         && current_ctx.decision.is_none()
-                        && matches!(current.state, CardState::Running | CardState::Blocked);
+                        && (current.state == CardState::Running
+                            || (current.state == CardState::Blocked && unique_uncertain));
                     let event = if active_round {
                         if current.state == CardState::Blocked {
                             spec::unblock_spec_txn(txn, &current).map_err(map_spec_to_store)?;

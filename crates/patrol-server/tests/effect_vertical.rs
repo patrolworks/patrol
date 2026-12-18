@@ -43,6 +43,18 @@ impl EngineHooks for AbortOnceAtGate {
     }
 }
 
+struct AlwaysAbortAtGate;
+
+impl EngineHooks for AlwaysAbortAtGate {
+    fn checkpoint(&self, point: EngineCheckpoint) -> HookAction {
+        if point == EngineCheckpoint::AfterEffectGate {
+            HookAction::Abort
+        } else {
+            HookAction::Continue
+        }
+    }
+}
+
 struct AbortOnceBeforeLink {
     aborted: AtomicBool,
     signal: Option<Arc<AtomicBool>>,
@@ -159,6 +171,38 @@ fn add_spec_card(addr: std::net::SocketAddr, pat: &str, request_id: &str) -> (St
             "workflow": "spec-multi-v1",
             "payload": {"fixture": {
                 "outcome": {"A": "succeeded", "B": "succeeded", "C": "succeeded"},
+                "review_outcome": {"A": "scored", "B": "scored", "C": "scored"},
+                "scores": {"A": 3, "B": 4, "C": 3},
+                "review_mode": "fake-auto"
+            }},
+        }),
+    );
+    assert_eq!(add.status, 200, "{}", add.body_text());
+    let body = add.json();
+    (
+        body["card"]["id"].as_str().unwrap().to_string(),
+        body["version_token"].as_str().unwrap().to_string(),
+    )
+}
+
+fn add_spec_card_uniform(
+    addr: std::net::SocketAddr,
+    pat: &str,
+    request_id: &str,
+    outcome: &str,
+) -> (String, String) {
+    let add = post(
+        addr,
+        pat,
+        "/api/cards",
+        &json!({
+            "request_id": request_id,
+            "repo": "repo",
+            "key": request_id,
+            "title": "Spec effect failed branch",
+            "workflow": "spec-multi-v1",
+            "payload": {"fixture": {
+                "outcome": {"A": outcome, "B": outcome, "C": outcome},
                 "review_outcome": {"A": "scored", "B": "scored", "C": "scored"},
                 "scores": {"A": 3, "B": 4, "C": 3},
                 "review_mode": "fake-auto"
@@ -1124,5 +1168,115 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
             2,
             "the two still pre-window sibling jobs cancel; the post-window row stays uncertain"
         );
+    });
+}
+
+#[test]
+fn strict_admin_done_active_round_failed_and_blocked_outcomes_materialize_receipt() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for (outcome, expected_status) in [("failed", "contract"), ("blocked", "blocked")] {
+            let dir = TestDir::new(&format!("effect-done-{outcome}"));
+            let state = dir.state();
+            seed_default_users(&state);
+            let mut config = scoped_server(&state);
+            config.hooks = Arc::new(AbortOnceBeforeLink::new());
+            let server = start(config).await.unwrap();
+            let addr = server.local_addr();
+            let admin = pat_for(addr, "admin", "admin-password-123");
+            let admin_key = admin_key_hex(&state);
+            let (card_id, token) =
+                add_spec_card_uniform(addr, &admin, &format!("done-{outcome}-1"), outcome);
+            let start_resp = post(
+                addr,
+                &admin,
+                &format!("/api/cards/{card_id}/start"),
+                &json!({"request_id": "start-1", "expected_version_token": token}),
+            );
+            assert_eq!(start_resp.status, 200, "{}", start_resp.body_text());
+            wait_uncertain_via_admin(addr, &card_id, &admin, &admin_key);
+            server.shutdown().await;
+            let prepared = prepare_valid_ledger_for_uncertain(&state, &card_id);
+
+            // Keep sibling workers paused after claim so card remains Running while we inspect
+            // the settled domain effects deterministically.
+            let mut config = scoped_server(&state);
+            config.hooks = Arc::new(AlwaysAbortAtGate);
+            let server = start(config).await.unwrap();
+            let addr = server.local_addr();
+            let admin_key = admin_key_hex(&state);
+            let admin = pat_for(addr, "admin", "admin-password-123");
+            let card_show = get(addr, &admin, &format!("/api/cards/{card_id}")).json();
+            let current_token = card_show["version_token"].as_str().unwrap().to_string();
+            write_prepared_ledger(&prepared);
+            let good_done = admin_request(
+                addr,
+                "POST",
+                &format!("/api/admin/cards/{card_id}/outbox/resolve"),
+                &admin,
+                &admin_key,
+                Some(&json!({
+                    "request_id": format!("resolve-done-{outcome}"),
+                    "expected_version_token": current_token,
+                    "expected_state": "uncertain",
+                    "resolution": "done",
+                    "reason": "confirmed failed outcome ledger",
+                })),
+            );
+            assert_eq!(good_done.status, 200, "{}", good_done.body_text());
+            let good_body = good_done.json();
+            let response_state = good_body["card"]["state"].as_str().unwrap();
+            assert!(
+                matches!(response_state, "running" | "blocked"),
+                "{outcome}: {good_body}"
+            );
+            if response_state == "blocked" {
+                assert_eq!(good_body["decision"]["decision"], "no_winner", "{outcome}");
+            }
+            server.shutdown().await;
+
+            let store = Store::open(StoreConfig::new(&state), 1).unwrap();
+            let view = store.read_view().unwrap();
+            let execution = view
+                .execution_by_id(&prepared.execution_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(execution.state, ExecState::Failed, "{outcome}");
+            let receipt = view
+                .receipt_by_execution(&prepared.execution_id)
+                .unwrap()
+                .expect("failed/blocked outcome must also materialize a receipt");
+            assert_eq!(receipt.status, expected_status, "{outcome}");
+            let card = view.card_by_id(&card_id).unwrap().unwrap();
+            assert!(
+                matches!(
+                    card.state,
+                    patrol_store::CardState::Running | patrol_store::CardState::Blocked
+                ),
+                "{outcome}: {:?}",
+                card.state
+            );
+            if card.state == patrol_store::CardState::Blocked {
+                assert!(view
+                    .artifacts_for_card(&card_id)
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.kind == "spec-decision-v1"));
+            }
+            let outbox = view
+                .outbox_by_dispatch_key(&prepared.dispatch_key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(outbox.status, OutboxStatus::Done);
+            let audit = view.audit_entries().unwrap();
+            assert_eq!(
+                audit.iter().filter(|e| e.action == "card.unblock").count(),
+                1
+            );
+        }
     });
 }
