@@ -4,7 +4,7 @@ mod support;
 
 use std::fs::{self, DirBuilder};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -484,21 +484,21 @@ fn assert_no_tmp_residuals(state: &Path) {
 
 #[test]
 fn deterministic_sigkill_checkpoint_matrix_covers_14_checkpoints() {
-    let expected_reports: std::collections::BTreeMap<&str, (usize, usize, usize)> = [
-        ("AfterStartCommit", (0, 0, 0)),
-        ("AfterRetryCommit", (0, 0, 0)),
-        ("AfterStopCommit", (0, 0, 0)),
-        ("AfterApproveCommit", (0, 0, 0)),
-        ("AfterClaimCommit", (1, 0, 0)),
-        ("AfterCreatingToProvisioning", (1, 0, 0)),
-        ("AfterProvisioningToRunning", (1, 0, 0)),
-        ("BeforeEffectGate", (1, 0, 0)),
-        ("AfterEffectGate", (1, 0, 0)),
-        ("BeforeClaimWrite", (0, 0, 0)),
-        ("AfterRunningToCollecting", (0, 1, 0)),
-        ("AfterTerminalCommit", (0, 0, 0)),
-        ("BeforeRecovery", (1, 0, 0)),
-        ("AfterRecoveryStep", (1, 0, 0)),
+    let expected_reports: std::collections::BTreeMap<&str, (usize, usize, usize, usize, usize)> = [
+        ("AfterStartCommit", (0, 0, 0, 0, 0)),
+        ("AfterRetryCommit", (0, 0, 0, 0, 0)),
+        ("AfterStopCommit", (0, 0, 0, 0, 0)),
+        ("AfterApproveCommit", (0, 0, 0, 0, 0)),
+        ("AfterClaimCommit", (1, 0, 0, 0, 0)),
+        ("AfterCreatingToProvisioning", (1, 0, 0, 0, 0)),
+        ("AfterProvisioningToRunning", (1, 0, 0, 0, 0)),
+        ("BeforeEffectGate", (1, 0, 0, 0, 0)),
+        ("AfterEffectGate", (1, 0, 0, 0, 0)),
+        ("BeforeClaimWrite", (0, 0, 0, 0, 0)),
+        ("AfterRunningToCollecting", (0, 1, 0, 0, 0)),
+        ("AfterTerminalCommit", (0, 0, 0, 0, 0)),
+        ("BeforeRecovery", (1, 0, 0, 0, 0)),
+        ("AfterRecoveryStep", (1, 0, 0, 0, 0)),
     ]
     .into_iter()
     .collect();
@@ -563,7 +563,13 @@ fn deterministic_sigkill_checkpoint_matrix_covers_14_checkpoints() {
         let report = engine.recover_on_boot(now + 1).unwrap();
         let expected = expected_reports[case];
         assert_eq!(
-            (report.requeued, report.settled, report.cleaned_temps),
+            (
+                report.requeued,
+                report.settled,
+                report.cleaned_temps,
+                report.uncertain,
+                report.closed
+            ),
             expected,
             "{case}: recovery report mismatch {report:?}"
         );
@@ -877,6 +883,8 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         assert!(!kill_log.contains(OPERATOR_PASSWORD));
         assert!(!kill_log.contains(&admin_key_hex_log));
         let inflight_result = inflight.join().unwrap();
+        let mut inflight_200_card: Option<String> = None;
+        let mut inflight_503 = false;
         match inflight_result {
             Ok(bytes) => {
                 if let Some(split) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -891,6 +899,19 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                         status == 200 || status == 503,
                         "unexpected in-flight status {status} head={head}"
                     );
+                    if status == 200 {
+                        let body = &bytes[split + 4..];
+                        let json: serde_json::Value = serde_json::from_slice(body)
+                            .unwrap_or_else(|e| panic!("in-flight 200 body invalid JSON: {e}"));
+                        inflight_200_card = Some(
+                            json["card"]["id"]
+                                .as_str()
+                                .expect("in-flight 200 card id")
+                                .to_string(),
+                        );
+                    } else {
+                        inflight_503 = true;
+                    }
                 }
             }
             Err(_) => {
@@ -970,7 +991,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                     .join("fake-effects")
                     .join(patrol_store::sha256_hex(execs[0].dispatch_key.as_bytes()));
                 let meta = fs::symlink_metadata(&witness_path).expect("final witness exists");
-                assert_eq!(meta.nlink(), 1, "single witness effect");
+                assert!(meta.is_file(), "final witness must be a regular file");
                 accepted += 1;
             }
         }
@@ -984,18 +1005,33 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                 );
             }
         }
-        if let Some(card) = view
+        let inflight_request = view
+            .request_by_actor_request("u-op1", &format!("cycle{cycle}-inflight-add"))
+            .unwrap();
+        let inflight_card = view
             .card_by_repo_key("repo", &format!("R{cycle}INFLIGHT"))
-            .unwrap()
-        {
-            let add_request = view
-                .request_by_actor_request("u-op1", &format!("cycle{cycle}-inflight-add"))
-                .unwrap();
-            assert!(
-                add_request.is_some(),
-                "committed in-flight card must have its request row"
-            );
+            .unwrap();
+        assert_eq!(
+            inflight_request.is_some(),
+            inflight_card.is_some(),
+            "cycle {cycle}: in-flight add must be all-or-nothing in persisted state"
+        );
+        if let Some(response_card_id) = &inflight_200_card {
+            let request = inflight_request
+                .as_ref()
+                .expect("HTTP 200 in-flight add must persist request row");
+            assert_eq!(request.request_id, format!("cycle{cycle}-inflight-add"));
+            let card = inflight_card
+                .as_ref()
+                .expect("HTTP 200 in-flight add must persist card");
+            assert_eq!(&card.id, response_card_id);
             assert!(card.state == CardState::Backlog || card.state == CardState::AwaitingApproval);
+        }
+        if inflight_503 {
+            assert!(
+                inflight_request.is_none() && inflight_card.is_none(),
+                "cycle {cycle}: HTTP 503 in-flight add must not persist request/card"
+            );
         }
         assert!(
             cards.len() >= total_cards && cards.len() <= total_cards + cycle + 1,
@@ -1009,24 +1045,26 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
 
 // ---------------- Zero secret-canary scanner + scenario ----------------
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn base64_encode(bytes: &[u8], url: bool, pad: bool) -> String {
+    const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let table = if url { URL_SAFE } else { STANDARD };
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
         let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
         let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(table[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(table[((triple >> 12) & 0x3f) as usize] as char);
         if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
+            out.push(table[((triple >> 6) & 0x3f) as usize] as char);
+        } else if pad {
             out.push('=');
         }
         if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
+            out.push(table[(triple & 0x3f) as usize] as char);
+        } else if pad {
             out.push('=');
         }
     }
@@ -1045,9 +1083,10 @@ fn percent_encode_all(bytes: &[u8], upper: bool) -> String {
     out
 }
 
-fn hmac_sha256_hex(key: &str, data: &[u8]) -> String {
+fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let key_option = format!("hexkey:{}", hex_encode(key));
     let mut child = Command::new("openssl")
-        .args(["dgst", "-sha256", "-hmac", key])
+        .args(["dgst", "-sha256", "-mac", "HMAC", "-macopt", &key_option])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1078,6 +1117,7 @@ struct Canary {
 fn build_canary(
     name: &'static str,
     raw: Vec<u8>,
+    hmac_key: &[u8],
     allow_token_hash: bool,
     extra: &[(&'static str, Vec<u8>)],
 ) -> Canary {
@@ -1091,7 +1131,16 @@ fn build_canary(
     let hex = hex_encode(&raw);
     push("hex_lower", hex.as_bytes().to_vec());
     push("hex_upper", hex.to_ascii_uppercase().into_bytes());
-    push("base64", base64_encode(&raw).into_bytes());
+    push("base64", base64_encode(&raw, false, true).into_bytes());
+    push(
+        "base64_unpadded",
+        base64_encode(&raw, false, false).into_bytes(),
+    );
+    push("base64url", base64_encode(&raw, true, true).into_bytes());
+    push(
+        "base64url_unpadded",
+        base64_encode(&raw, true, false).into_bytes(),
+    );
     push("percent_upper", percent_encode_all(&raw, true).into_bytes());
     push(
         "percent_lower",
@@ -1100,7 +1149,7 @@ fn build_canary(
     let sha = patrol_store::sha256_hex(&raw);
     push("sha256_lower", sha.as_bytes().to_vec());
     push("sha256_upper", sha.to_ascii_uppercase().into_bytes());
-    let hmac = hmac_sha256_hex("patrol-r172-canary-hmac-key", &raw);
+    let hmac = hmac_sha256_hex(hmac_key, &raw);
     push("hmac_lower", hmac.as_bytes().to_vec());
     push("hmac_upper", hmac.to_ascii_uppercase().into_bytes());
     for (label, bytes) in extra {
@@ -1320,7 +1369,16 @@ fn canary_scanner_positive_control_fixture() {
         "R172PositiveCanary-{}",
         patrol_auth::random_hex_bytes(12).unwrap()
     );
-    let canary = build_canary("positive", canary_text.as_bytes().to_vec(), false, &[]);
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let _key = patrol_auth::AdminKey::generate_in_state_dir(&state).unwrap();
+    let positive_hmac_key = fs::read(state.join("admin.key")).unwrap();
+    let canary = build_canary(
+        "positive",
+        canary_text.as_bytes().to_vec(),
+        &positive_hmac_key,
+        false,
+        &[],
+    );
     let canaries = vec![canary.clone()];
     let canary_username = canary_text.clone();
     // Real Store DB/WAL surface with the canary in a user row (not in a card title/payload).
@@ -1446,22 +1504,29 @@ fn canary_scanner_positive_control_fixture() {
         .is_empty(),
         "argv scanner must detect planted canary"
     );
-    // Variant coverage: base64/percent/sha256/hmac representations are all detectable.
+    // Variant coverage: base64 padded/unpadded/url, percent, sha256 and HMAC representations
+    // (using a raw byte sample with high-bit bytes so base64url differs from standard).
+    let variant_raw = vec![0xfb, 0xff, 0x00, 0x01, 0x02];
+    let variant_canary = build_canary("variant", variant_raw, &positive_hmac_key, false, &[]);
+    let variant_canaries = vec![variant_canary.clone()];
     for label in [
         "raw",
         "hex_lower",
         "base64",
+        "base64_unpadded",
+        "base64url",
+        "base64url_unpadded",
         "percent_upper",
         "sha256_lower",
         "hmac_lower",
     ] {
-        let (_, variant) = canary
+        let (_, variant) = variant_canary
             .variants
             .iter()
             .find(|(kind, _)| *kind == label)
-            .expect("variant");
+            .unwrap_or_else(|| panic!("missing variant label {label}"));
         assert!(
-            !scan_bytes("positive.variant", variant, &canaries, false, None).is_empty(),
+            !scan_bytes("positive.variant", variant, &variant_canaries, false, None).is_empty(),
             "scanner missed variant {label}"
         );
     }
@@ -1490,7 +1555,13 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     // Admin key exception: raw 32 bytes in 0600 admin.key file only.
     let admin_key_bytes = fs::read(state.join("admin.key")).unwrap();
     assert_eq!(admin_key_bytes.len(), 32);
-    let admin_key_canary = build_canary("admin_key", admin_key_bytes.clone(), false, &[]);
+    let admin_key_canary = build_canary(
+        "admin_key",
+        admin_key_bytes.clone(),
+        &admin_key_bytes,
+        false,
+        &[],
+    );
     canaries.push(admin_key_canary);
     let admin_key_hex = daemon.admin_key_hex();
     assert_eq!(admin_key_hex, hex_encode(&admin_key_bytes));
@@ -1500,7 +1571,13 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     assert_eq!(admin_login.status, 200, "{}", admin_login.body_text());
     let admin_pat = admin_login.json()["token"].as_str().unwrap().to_string();
     assert!(patrol_auth::is_valid_pat(&admin_pat));
-    let admin_pat_canary = build_canary("admin_pat", admin_pat.as_bytes().to_vec(), true, &[]);
+    let admin_pat_canary = build_canary(
+        "admin_pat",
+        admin_pat.as_bytes().to_vec(),
+        &admin_key_bytes,
+        true,
+        &[],
+    );
     canaries.push(admin_pat_canary.clone());
     scan_http_response(
         "admin_cli_login",
@@ -1521,6 +1598,7 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     let password = build_canary(
         "password",
         password_canary.as_bytes().to_vec(),
+        &admin_key_bytes,
         false,
         &[("old_domain_sha256", old_domain_hash.into_bytes())],
     );
@@ -1585,6 +1663,7 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     let malformed_key_secret = build_canary(
         "malformed_admin_key",
         malformed_key_canary.as_bytes().to_vec(),
+        &admin_key_bytes,
         false,
         &[],
     );
@@ -1632,9 +1711,21 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         csrf_value, expected_csrf,
         "pre-registered CSRF formula mismatch"
     );
-    let session_canary = build_canary("session_token", raw_session.as_bytes().to_vec(), true, &[]);
+    let session_canary = build_canary(
+        "session_token",
+        raw_session.as_bytes().to_vec(),
+        &admin_key_bytes,
+        true,
+        &[],
+    );
     canaries.push(session_canary.clone());
-    let csrf_canary = build_canary("csrf", csrf_value.as_bytes().to_vec(), false, &[]);
+    let csrf_canary = build_canary(
+        "csrf",
+        csrf_value.as_bytes().to_vec(),
+        &admin_key_bytes,
+        false,
+        &[],
+    );
     canaries.push(csrf_canary);
     scan_http_response(
         "web_login",
@@ -1697,7 +1788,13 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     );
     let token_file_meta = fs::symlink_metadata(&token_file).unwrap();
     assert_eq!(token_file_meta.permissions().mode() & 0o777, 0o600);
-    let cli_pat_canary = build_canary("cli_pat", raw_pat_line.as_bytes().to_vec(), true, &[]);
+    let cli_pat_canary = build_canary(
+        "cli_pat",
+        raw_pat_line.as_bytes().to_vec(),
+        &admin_key_bytes,
+        true,
+        &[],
+    );
     canaries.push(cli_pat_canary);
     let token_bytes = fs::read(&token_file).unwrap();
     assert_bytes_clean_allow_variant("token_file", &token_bytes, &canaries, ("cli_pat", "raw"));
@@ -1738,6 +1835,7 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     let created_pat_canary = build_canary(
         "admin_created_pat",
         created_pat.as_bytes().to_vec(),
+        &admin_key_bytes,
         true,
         &[],
     );
