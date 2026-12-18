@@ -728,63 +728,128 @@ struct StartAck {
 }
 
 #[derive(Debug, Clone)]
+enum StartResponse {
+    NoCompleteResponse,
+    Complete200(StartAck),
+    InvalidCompleteResponse(String),
+    CompleteNon200(u16),
+}
+
+#[derive(Debug, Clone)]
 struct StartRecord {
     card_id: String,
     request_id: String,
-    ack: Option<StartAck>,
+    response: StartResponse,
 }
 
-/// Parse a complete HTTP 200 start response. Partial/transport-truncated responses and non-200
-/// responses are classified as no complete ack (their DB state is checked all-or-nothing later).
-fn parse_start_ack(card_id: &str, bytes: &[u8]) -> Option<StartAck> {
-    let split = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&bytes[..split]);
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next()?;
-    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
-    if status != 200 {
-        return None;
+fn required_str<'a>(obj: &'a serde_json::Value, field: &str, ctx: &str) -> Result<&'a str, String> {
+    obj.get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("missing/invalid {ctx}.{field}"))
+}
+
+fn required_i64(obj: &serde_json::Value, field: &str, ctx: &str) -> Result<i64, String> {
+    obj.get(field)
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| format!("missing/invalid {ctx}.{field}"))
+}
+
+fn require_nullable_str(obj: &serde_json::Value, field: &str, ctx: &str) -> Result<(), String> {
+    match obj.get(field) {
+        Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => Ok(()),
+        Some(_) => Err(format!("invalid {ctx}.{field} type")),
+        None => Err(format!("missing {ctx}.{field}")),
     }
-    let content_length = head.split("\r\n").skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        if name.eq_ignore_ascii_case("content-length") {
-            value.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    });
-    let raw_body = &bytes[split + 4..];
-    let body_bytes = match content_length {
-        Some(length) if raw_body.len() >= length => &raw_body[..length],
-        Some(_) => return None,
-        None => raw_body,
-    };
-    let response_body = std::str::from_utf8(body_bytes).ok()?.to_string();
-    let json: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
-    let response_card = json.get("card")?;
-    let response_card_id = response_card.get("id")?.as_str()?;
-    let card_version = response_card.get("version")?.as_i64()?;
-    let card_state = response_card.get("state")?.as_str()?;
-    if response_card_id != card_id || card_version != 1 || card_state != "running" {
-        return None;
+}
+
+fn require_nullable_i64(obj: &serde_json::Value, field: &str, ctx: &str) -> Result<(), String> {
+    match obj.get(field) {
+        Some(serde_json::Value::Null) | Some(serde_json::Value::Number(_)) => Ok(()),
+        Some(_) => Err(format!("invalid {ctx}.{field} type")),
+        None => Err(format!("missing {ctx}.{field}")),
     }
-    let execution_id = json.get("execution_id")?.as_str()?;
-    let dispatch_key = json.get("dispatch_key")?.as_str()?;
-    let execution = json.get("execution")?;
-    let execution_obj_id = execution.get("id")?.as_str()?;
-    let execution_card_id = execution.get("card_id")?.as_str()?;
-    let execution_dispatch_key = execution.get("dispatch_key")?.as_str()?;
-    let execution_state = execution.get("state")?.as_str()?;
-    if execution_id.is_empty()
-        || dispatch_key.is_empty()
-        || execution_obj_id != execution_id
+}
+
+/// Validate a fully received HTTP 200 `/start` body against the complete response schema.
+fn parse_start_ack(card_id: &str, body_bytes: &[u8]) -> Result<StartAck, String> {
+    let response_body = std::str::from_utf8(body_bytes)
+        .map_err(|error| format!("body is not UTF-8: {error}"))?
+        .to_string();
+    let json: serde_json::Value = serde_json::from_slice(body_bytes)
+        .map_err(|error| format!("body is not valid JSON: {error}"))?;
+    let response_card = json
+        .get("card")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| "missing card object".to_string())?;
+    let response_card_id = required_str(response_card, "id", "card")?;
+    if response_card_id != card_id {
+        return Err(format!(
+            "card.id {response_card_id:?} does not match requested {card_id:?}"
+        ));
+    }
+    for field in ["repo", "key", "kind", "title", "state", "created_by"] {
+        let _ = required_str(response_card, field, "card")?;
+    }
+    for field in ["parent_id", "parent", "stage", "workflow"] {
+        require_nullable_str(response_card, field, "card")?;
+    }
+    require_nullable_i64(response_card, "attempt", "card")?;
+    for field in ["version", "created_at", "updated_at"] {
+        let _ = required_i64(response_card, field, "card")?;
+    }
+    let card_version = required_i64(response_card, "version", "card")?;
+    let card_state = required_str(response_card, "state", "card")?;
+    if card_version != 1 || card_state != "running" {
+        return Err(format!(
+            "unexpected card start state/version: {card_state} v{card_version}"
+        ));
+    }
+    let execution_id = json
+        .get("execution_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "missing/empty execution_id".to_string())?;
+    let dispatch_key = json
+        .get("dispatch_key")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "missing/empty dispatch_key".to_string())?;
+    let execution = json
+        .get("execution")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| "missing execution object".to_string())?;
+    for field in [
+        "id",
+        "card_id",
+        "stage",
+        "slot",
+        "harness",
+        "model",
+        "state",
+        "dispatch_key",
+    ] {
+        let _ = required_str(execution, field, "execution")?;
+    }
+    for field in ["result_status", "candidate_sha"] {
+        require_nullable_str(execution, field, "execution")?;
+    }
+    for field in ["attempt", "infra_retry", "created_at", "updated_at"] {
+        let _ = required_i64(execution, field, "execution")?;
+    }
+    let execution_obj_id = required_str(execution, "id", "execution")?;
+    let execution_card_id = required_str(execution, "card_id", "execution")?;
+    let execution_dispatch_key = required_str(execution, "dispatch_key", "execution")?;
+    let execution_state = required_str(execution, "state", "execution")?;
+    if execution_obj_id != execution_id
         || execution_card_id != card_id
         || execution_dispatch_key != dispatch_key
         || execution_state != "intent"
     {
-        return None;
+        return Err(format!(
+            "execution linkage mismatch: id={execution_obj_id} card={execution_card_id} dispatch={execution_dispatch_key} state={execution_state}"
+        ));
     }
-    Some(StartAck {
+    Ok(StartAck {
         card_id: card_id.to_string(),
         response_body,
         card_version,
@@ -794,10 +859,101 @@ fn parse_start_ack(card_id: &str, bytes: &[u8]) -> Option<StartAck> {
     })
 }
 
-fn send_sigkill_direct(pid: u32) {
-    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+/// Classify a `/start` client result. Framing vs contract validation are separate: only a
+/// transport error / truncated header or body yields `NoCompleteResponse`; a complete HTTP
+/// response is always validated (a complete 200 with invalid schema is an invalid response, not
+/// "no response"), so it can never silently fall into the all-or-nothing branch.
+fn classify_start_response(card_id: &str, result: std::io::Result<Vec<u8>>) -> StartResponse {
+    let Ok(bytes) = result else {
+        return StartResponse::NoCompleteResponse;
+    };
+    if bytes.is_empty() {
+        return StartResponse::NoCompleteResponse;
     }
+    let Some(split) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return StartResponse::NoCompleteResponse;
+    };
+    let head = match std::str::from_utf8(&bytes[..split]) {
+        Ok(text) => text,
+        Err(_) => {
+            return StartResponse::InvalidCompleteResponse(
+                "response head is not valid UTF-8".to_string(),
+            )
+        }
+    };
+    let mut lines = head.split("\r\n");
+    let Some(status_line) = lines.next() else {
+        return StartResponse::InvalidCompleteResponse("missing status line".to_string());
+    };
+    let mut status_parts = status_line.split_whitespace();
+    let version = status_parts.next().unwrap_or("");
+    let status = match status_parts
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+    {
+        Some(value) if version.starts_with("HTTP/") => value,
+        _ => {
+            return StartResponse::InvalidCompleteResponse(format!(
+                "malformed status line {status_line:?}"
+            ))
+        }
+    };
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return StartResponse::InvalidCompleteResponse(format!(
+                "malformed response header {line:?}"
+            ));
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return StartResponse::InvalidCompleteResponse(
+                    "duplicate content-length header".to_string(),
+                );
+            }
+            match value.trim().parse::<usize>() {
+                Ok(length) => content_length = Some(length),
+                Err(_) => {
+                    return StartResponse::InvalidCompleteResponse(format!(
+                        "invalid content-length {value:?}"
+                    ))
+                }
+            }
+        }
+    }
+    let raw_body = &bytes[split + 4..];
+    let body_bytes = match content_length {
+        Some(length) if raw_body.len() < length => return StartResponse::NoCompleteResponse,
+        Some(length) => &raw_body[..length],
+        None => raw_body,
+    };
+    if status != 200 {
+        return StartResponse::CompleteNon200(status);
+    }
+    match parse_start_ack(card_id, body_bytes) {
+        Ok(ack) => StartResponse::Complete200(ack),
+        Err(reason) => {
+            StartResponse::InvalidCompleteResponse(format!("HTTP 200 schema invalid: {reason}"))
+        }
+    }
+}
+
+fn send_sigkill_direct(pid: u32) -> Result<(), String> {
+    let pid =
+        rustix::process::Pid::from_raw(pid as i32).ok_or_else(|| format!("invalid pid {pid}"))?;
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL)
+        .map_err(|error| format!("kill failed: {error}"))
+}
+
+#[derive(Debug, Default)]
+struct ObserverStats {
+    polls_ok: u64,
+    parse_failures: u64,
+    transport_errors: u64,
+    non_200_responses: u64,
 }
 
 #[test]
@@ -913,13 +1069,11 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                         ],
                         Some(&body),
                     );
-                    let ack = raw_http(addr, &raw)
-                        .ok()
-                        .and_then(|bytes| parse_start_ack(&card, &bytes));
+                    let response = classify_start_response(&card, raw_http(addr, &raw));
                     results.push(StartRecord {
                         card_id: card,
                         request_id,
-                        ack,
+                        response,
                     });
                 }
                 results
@@ -947,6 +1101,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         });
         let stop_observers = Arc::new(AtomicBool::new(false));
         let observed_active_flag = Arc::new(AtomicBool::new(false));
+        let kill_result_slot = Arc::new(Mutex::new(None::<Result<(), String>>));
         let mut observer_threads = Vec::new();
         let observer_count = 2usize.min(batch_cards.len());
         for worker in 0..observer_count {
@@ -958,14 +1113,16 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                 .collect();
             let stop = Arc::clone(&stop_observers);
             let observed = Arc::clone(&observed_active_flag);
+            let kill_result_slot = Arc::clone(&kill_result_slot);
             let pat = op1.clone();
             observer_threads.push(std::thread::spawn(move || {
                 let host = format!("127.0.0.1:{}", addr.port());
                 let kill_target = daemon_pid;
+                let mut stats = ObserverStats::default();
                 while !stop.load(Ordering::Relaxed) {
                     for card in &cards {
                         if stop.load(Ordering::Relaxed) {
-                            return;
+                            return stats;
                         }
                         let raw = build_raw_request(
                             "GET",
@@ -977,38 +1134,71 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                             ],
                             None,
                         );
-                        let Ok(bytes) = raw_http(addr, &raw) else {
+                        let bytes = match raw_http(addr, &raw) {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                stats.transport_errors += 1;
+                                continue;
+                            }
+                        };
+                        let Some(split) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                        else {
+                            stats.parse_failures += 1;
                             continue;
                         };
-                        if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                            let show = parse_http_response(&bytes);
-                            if show.status == 200 {
-                                let json = show.json();
-                                if json["card"]["state"] == "running" {
-                                    if let Some(execs) = json["executions"].as_array() {
-                                        if execs.iter().any(|exec| {
-                                            matches!(
-                                                exec["state"].as_str(),
-                                                Some(
-                                                    "creating"
-                                                        | "provisioning"
-                                                        | "running"
-                                                        | "collecting"
-                                                )
-                                            )
-                                        }) {
-                                            send_sigkill_direct(kill_target);
-                                            observed.store(true, Ordering::SeqCst);
-                                            stop.store(true, Ordering::SeqCst);
-                                            return;
-                                        }
-                                    }
+                        let head = String::from_utf8_lossy(&bytes[..split]);
+                        let status: Option<u16> = head
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .and_then(|value| value.parse().ok());
+                        let Some(status) = status else {
+                            stats.parse_failures += 1;
+                            continue;
+                        };
+                        if status != 200 {
+                            stats.non_200_responses += 1;
+                            continue;
+                        }
+                        let json: serde_json::Value =
+                            match serde_json::from_slice(&bytes[split + 4..]) {
+                                Ok(json) => json,
+                                Err(_) => {
+                                    stats.parse_failures += 1;
+                                    continue;
                                 }
+                            };
+                        stats.polls_ok += 1;
+                        let running = json
+                            .get("card")
+                            .and_then(|card| card.get("state"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("running");
+                        let active = json
+                            .get("executions")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|execs| {
+                                execs.iter().any(|exec| {
+                                    matches!(
+                                        exec.get("state").and_then(serde_json::Value::as_str),
+                                        Some(
+                                            "creating" | "provisioning" | "running" | "collecting"
+                                        )
+                                    )
+                                })
+                            });
+                        if running && active {
+                            if !observed.swap(true, Ordering::SeqCst) {
+                                let result = send_sigkill_direct(kill_target);
+                                *kill_result_slot.lock().unwrap() = Some(result);
+                                stop.store(true, Ordering::SeqCst);
                             }
+                            return stats;
                         }
                     }
                     std::thread::yield_now();
                 }
+                stats
             }));
         }
         start_gate.store(true, Ordering::SeqCst);
@@ -1034,9 +1224,26 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         assert!(!kill_log.contains(&op1));
         assert!(!kill_log.contains(OPERATOR_PASSWORD));
         assert!(!kill_log.contains(&admin_key_hex_log));
+        let mut observer_stats = ObserverStats::default();
         for handle in observer_threads {
-            let _ = handle.join();
+            let stats = handle.join().expect("observer thread must not panic");
+            observer_stats.polls_ok += stats.polls_ok;
+            observer_stats.parse_failures += stats.parse_failures;
+            observer_stats.transport_errors += stats.transport_errors;
+            observer_stats.non_200_responses += stats.non_200_responses;
         }
+        let kill_result_text = match kill_result_slot.lock().unwrap().take() {
+            Some(Ok(())) => "ok".to_string(),
+            Some(Err(error)) => format!("error: {error}"),
+            None => "not_sent".to_string(),
+        };
+        println!(
+            "R172_SIGKILL_OBSERVER_STATS cycle={cycle} observed_active={observed_active} polls_ok={} parse_failures={} transport_errors={} non_200={} kill_result={kill_result_text}",
+            observer_stats.polls_ok,
+            observer_stats.parse_failures,
+            observer_stats.transport_errors,
+            observer_stats.non_200_responses
+        );
         let mut start_records: std::collections::BTreeMap<String, StartRecord> =
             std::collections::BTreeMap::new();
         for handle in start_threads {
@@ -1060,9 +1267,27 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                 "cycle {cycle}: missing start record for {card}"
             );
         }
-        let start_ack_count = start_records.values().filter(|r| r.ack.is_some()).count();
+        let mut start_ack_count = 0usize;
+        let mut start_non200_count = 0usize;
+        let mut start_no_response_count = 0usize;
+        let mut start_invalid = Vec::new();
+        for record in start_records.values() {
+            match &record.response {
+                StartResponse::Complete200(_) => start_ack_count += 1,
+                StartResponse::CompleteNon200(_) => start_non200_count += 1,
+                StartResponse::NoCompleteResponse => start_no_response_count += 1,
+                StartResponse::InvalidCompleteResponse(reason) => start_invalid.push(format!(
+                    "start {} (card {}): {reason}",
+                    record.request_id, record.card_id
+                )),
+            }
+        }
+        assert!(
+            start_invalid.is_empty(),
+            "cycle {cycle}: complete HTTP response failed schema/contract validation: {start_invalid:#?}"
+        );
         println!(
-            "R172_SIGKILL_START_ACKS={start_ack_count}/{} cycle={cycle}",
+            "R172_SIGKILL_START_RESPONSES acks={start_ack_count}/{} non200={start_non200_count} no_response={start_no_response_count} cycle={cycle}",
             start_records.len()
         );
         let inflight_result = inflight.join().unwrap();
@@ -1241,8 +1466,9 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         }
         // Every start is checked against its observed response: a complete HTTP 200 must be
         // backed by persisted request result, linked execution, settlement and valid witness;
-        // starts without a complete 200 must be all-or-nothing in the DB (never accept backlog v0
-        // when a complete 200 was returned).
+        // a complete non-200 must not persist anything; only transport-truncated/absent responses
+        // use the DB all-or-nothing branch. Complete responses with invalid schema already failed
+        // before recovery.
         let witness_check = EffectWitness::new(&state, dir.uid());
         for start_card in &batch_cards {
             let record = start_records
@@ -1256,58 +1482,82 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
             let request = view
                 .request_by_actor_request("u-op1", &record.request_id)
                 .unwrap();
-            if let Some(ack) = &record.ack {
-                let request = request.unwrap_or_else(|| {
-                    panic!(
-                        "cycle {cycle}: complete HTTP 200 start {} for card {} has no persisted request row",
-                        record.request_id, start_card
-                    )
-                });
-                assert_eq!(request.card_id.as_deref(), Some(start_card.as_str()));
-                assert_eq!(request.action, "card.start");
-                assert_eq!(request.expected_version, Some(0));
-                assert_eq!(request.status, "done");
-                assert_eq!(
-                    request.result.as_deref(),
-                    Some(ack.response_body.as_str()),
-                    "cycle {cycle}: persisted request result differs from HTTP 200 start body for {start_card}"
-                );
-                assert_eq!(ack.card_id, *start_card);
-                assert_ne!(
-                    card.state,
-                    CardState::Backlog,
-                    "cycle {cycle}: complete HTTP 200 start {} cannot remain backlog v0",
-                    record.request_id
-                );
-                assert_eq!(card.state, CardState::AwaitingApproval);
-                assert_eq!(card.version, 2);
-                assert_eq!(ack.card_version, 1);
-                assert_eq!(ack.card_state, "running");
-                assert_eq!(
-                    execs.len(),
-                    1,
-                    "cycle {cycle}: one execution for {start_card}"
-                );
-                assert_eq!(execs[0].id, ack.execution_id);
-                assert_eq!(execs[0].card_id, *start_card);
-                assert_eq!(execs[0].dispatch_key, ack.dispatch_key);
-                assert_eq!(execs[0].state, ExecState::Accepted);
-                let outbox = view
-                    .outbox_by_dispatch_key(&ack.dispatch_key)
-                    .unwrap()
-                    .unwrap_or_else(|| {
-                        panic!("cycle {cycle}: HTTP 200 start outbox missing for {start_card}")
+            match &record.response {
+                StartResponse::Complete200(ack) => {
+                    let request = request.unwrap_or_else(|| {
+                        panic!(
+                            "cycle {cycle}: complete HTTP 200 start {} for card {} has no persisted request row",
+                            record.request_id, start_card
+                        )
                     });
-                assert_eq!(outbox.status, OutboxStatus::Done);
-                match witness_check.classify(&ack.dispatch_key) {
-                    WitnessState::Valid(record) => {
-                        assert_eq!(record.dispatch_key, ack.dispatch_key);
-                        assert_eq!(record.execution_id, ack.execution_id);
+                    assert_eq!(request.card_id.as_deref(), Some(start_card.as_str()));
+                    assert_eq!(request.action, "card.start");
+                    assert_eq!(request.expected_version, Some(0));
+                    assert_eq!(request.status, "done");
+                    assert_eq!(
+                        request.result.as_deref(),
+                        Some(ack.response_body.as_str()),
+                        "cycle {cycle}: persisted request result differs from HTTP 200 start body for {start_card}"
+                    );
+                    assert_eq!(ack.card_id, *start_card);
+                    assert_ne!(
+                        card.state,
+                        CardState::Backlog,
+                        "cycle {cycle}: complete HTTP 200 start {} cannot remain backlog v0",
+                        record.request_id
+                    );
+                    assert_eq!(card.state, CardState::AwaitingApproval);
+                    assert_eq!(card.version, 2);
+                    assert_eq!(ack.card_version, 1);
+                    assert_eq!(ack.card_state, "running");
+                    assert_eq!(
+                        execs.len(),
+                        1,
+                        "cycle {cycle}: one execution for {start_card}"
+                    );
+                    assert_eq!(execs[0].id, ack.execution_id);
+                    assert_eq!(execs[0].card_id, *start_card);
+                    assert_eq!(execs[0].dispatch_key, ack.dispatch_key);
+                    assert_eq!(execs[0].state, ExecState::Accepted);
+                    let outbox = view
+                        .outbox_by_dispatch_key(&ack.dispatch_key)
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "cycle {cycle}: HTTP 200 start outbox missing for {start_card}"
+                            )
+                        });
+                    assert_eq!(outbox.status, OutboxStatus::Done);
+                    match witness_check.classify(&ack.dispatch_key) {
+                        WitnessState::Valid(record) => {
+                            assert_eq!(record.dispatch_key, ack.dispatch_key);
+                            assert_eq!(record.execution_id, ack.execution_id);
+                        }
+                        _ => panic!(
+                            "cycle {cycle}: HTTP 200 start witness not valid for {start_card}"
+                        ),
                     }
-                    _ => panic!("cycle {cycle}: HTTP 200 start witness not valid for {start_card}"),
                 }
-            } else {
-                match (&request, card.state, card.version, execs.len()) {
+                StartResponse::CompleteNon200(status) => {
+                    assert!(
+                        request.is_none(),
+                        "cycle {cycle}: complete HTTP {status} start {} must not persist request",
+                        record.request_id
+                    );
+                    assert_eq!(
+                        card.state,
+                        CardState::Backlog,
+                        "cycle {cycle}: complete HTTP {status} start {} must not persist card",
+                        record.request_id
+                    );
+                    assert_eq!(card.version, 0);
+                    assert!(
+                        execs.is_empty(),
+                        "cycle {cycle}: complete HTTP {status} start {} must not persist execution",
+                        record.request_id
+                    );
+                }
+                StartResponse::NoCompleteResponse => match (&request, card.state, card.version, execs.len()) {
                     (None, CardState::Backlog, 0, 0) => {}
                     (Some(request), CardState::AwaitingApproval, 2, 1) => {
                         assert_eq!(request.card_id.as_deref(), Some(start_card.as_str()));
@@ -1336,13 +1586,16 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                         }
                     }
                     other => panic!(
-                        "cycle {cycle}: start {} without complete 200 must be all-or-nothing in DB, got request={:?} card_state={:?} version={} execs={}",
+                        "cycle {cycle}: start {} without complete response must be all-or-nothing in DB, got request={:?} card_state={:?} version={} execs={}",
                         record.request_id,
                         other.0.as_ref().map(|r| r.request_id.clone()),
                         other.1,
                         other.2,
                         other.3
                     ),
+                },
+                StartResponse::InvalidCompleteResponse(reason) => {
+                    panic!("cycle {cycle}: invalid complete start response: {reason}")
                 }
             }
         }
@@ -1578,6 +1831,94 @@ fn assert_text_fields_clean<'a>(
     for (field, value) in fields {
         assert_text_clean(&format!("{table}.{field}[{id}]"), value, canaries);
     }
+}
+
+/// Read and scan live/post-stop DB/WAL/SHM raw files. The DB file is mandatory and every read
+/// error other than an absent WAL/SHM sidecar is propagated.
+fn scan_raw_state_files(label: &str, state: &Path, canaries: &[Canary]) -> usize {
+    let db_path = state.join("patrol.db");
+    let db_bytes = fs::read(&db_path)
+        .unwrap_or_else(|error| panic!("{label}: read {} failed: {error}", db_path.display()));
+    assert!(!db_bytes.is_empty(), "{label}: patrol.db must be non-empty");
+    assert_raw_db_clean(&format!("{label}.patrol.db"), &db_bytes, canaries);
+    let mut scanned = 1usize;
+    for name in ["patrol.db-wal", "patrol.db-shm"] {
+        let path = state.join(name);
+        match fs::read(&path) {
+            Ok(bytes) => {
+                assert_raw_db_clean(&format!("{label}.{name}"), &bytes, canaries);
+                scanned += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("{label}: read {} failed: {error}", path.display()),
+        }
+    }
+    scanned
+}
+
+/// Scan every regular file in fake-effects; require at least one witness file and propagate all
+/// directory/read errors.
+fn scan_fake_effects_raw(label: &str, state: &Path, canaries: &[Canary]) -> usize {
+    let dir = state.join("fake-effects");
+    let entries = fs::read_dir(&dir)
+        .unwrap_or_else(|error| panic!("{label}: read_dir {} failed: {error}", dir.display()));
+    let mut files = 0usize;
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|error| panic!("{label}: read_dir entry failed: {error}"));
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .unwrap_or_else(|error| panic!("{label}: metadata {} failed: {error}", path.display()));
+        if meta.is_file() {
+            let bytes = fs::read(&path)
+                .unwrap_or_else(|error| panic!("{label}: read {} failed: {error}", path.display()));
+            assert_bytes_clean(
+                &format!(
+                    "{label}.fake-effects[{}]",
+                    entry.file_name().to_string_lossy()
+                ),
+                &bytes,
+                canaries,
+            );
+            files += 1;
+        }
+    }
+    assert!(
+        files > 0,
+        "{label}: fake-effects must contain at least one witness file"
+    );
+    files
+}
+
+fn wait_for_witness_file(state: &Path, timeout: Duration) {
+    let dir = state.join("fake-effects");
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            if entries.flatten().any(|entry| entry.path().is_file()) {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected at least one fake-effects witness before stop"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn sqlite_scalar(db: &Path, sql: &str) -> String {
+    let output = Command::new("sqlite3")
+        .args(["-batch", "-noheader"])
+        .arg(db)
+        .arg(sql)
+        .output()
+        .expect("sqlite3 CLI is required for logical table coverage checks");
+    assert!(
+        output.status.success(),
+        "sqlite3 failed for {sql:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 fn assert_bytes_clean_allow_variant(
     label: &str,
@@ -2247,6 +2588,7 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
     );
     assert_eq!(started.status, 200, "{}", started.body_text());
     scan_http_response("card_add", &started, &canaries, &[], None);
+    wait_for_witness_file(&state, Duration::from_secs(10));
 
     // CLI add using canary user PAT file; argv carries no secret payload.
     let add_args = vec![
@@ -2309,26 +2651,12 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         assert_text_clean("cli_argv_constructed", &argv.join(" "), &canaries);
     }
 
-    // Live DB/WAL/SHM and fake-effects raw surfaces while daemon is alive.
-    let mut live_scanned = 0usize;
-    for name in ["patrol.db", "patrol.db-wal", "patrol.db-shm"] {
-        let path = state.join(name);
-        if let Ok(bytes) = fs::read(&path) {
-            assert_raw_db_clean(&format!("live.{name}"), &bytes, &canaries);
-            live_scanned += 1;
-        }
-    }
-    assert!(live_scanned >= 1, "patrol.db must be scanned");
-    let effects_dir = state.join("fake-effects");
-    if let Ok(entries) = fs::read_dir(&effects_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let bytes = fs::read(&path).unwrap();
-                assert_bytes_clean("fake-effects", &bytes, &canaries);
-            }
-        }
-    }
+    // Live DB/WAL/SHM and fake-effects raw surfaces while daemon is alive (required DB and
+    // non-empty witness; read errors propagate).
+    let live_db_files = scan_raw_state_files("live", &state, &canaries);
+    assert!(live_db_files >= 1);
+    let live_witness_files = scan_fake_effects_raw("live", &state, &canaries);
+    assert!(live_witness_files >= 1);
     let bad_change_password = web_post(
         addr,
         &session,
@@ -2793,6 +3121,86 @@ fn zero_secret_canary_matrix_with_closed_exceptions() {
         outbox_scanned > 0,
         "outbox logical table must be scanned (no rows found)"
     );
-    // Raw files outside exceptions (new.json/exports etc.) are covered by DB scans above.
+    drop(view);
+    drop(store);
+
+    // Post-stop raw surfaces AFTER the last request (bad_change_password) and graceful stop:
+    // DB readable and non-empty, fake-effects witness non-empty, all paths scanned, errors
+    // propagated (no silent if-let ignore).
+    let stopped_db_files = scan_raw_state_files("stopped", &state, &canaries);
+    assert!(stopped_db_files >= 1);
+    let stopped_witness_files = scan_fake_effects_raw("stopped", &state, &canaries);
+    assert!(stopped_witness_files >= 1);
+
+    // Prove there are no unenumerated logical rows/tables outside the fixture roots: quotas and
+    // cardless problems must be empty, every card belongs to the scanned repo, and every request/
+    // session/token row hangs off an enumerated user row.
+    let db_path = state.join("patrol.db");
+    let mut table_names: Vec<String> = sqlite_scalar(
+        &db_path,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    table_names.sort();
+    let mut expected_tables: Vec<String> = [
+        "approvals",
+        "artifacts",
+        "audit_log",
+        "cards",
+        "executions",
+        "outbox",
+        "problems",
+        "quota_closures",
+        "quota_holds",
+        "quotas",
+        "receipts",
+        "requests",
+        "schema_migrations",
+        "scores",
+        "selections",
+        "sessions",
+        "tokens",
+        "users",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    expected_tables.sort();
+    assert_eq!(
+        table_names, expected_tables,
+        "logical schema tables changed; extend the all-table scan"
+    );
+    assert_eq!(
+        sqlite_scalar(&db_path, "SELECT count(*) FROM quotas;"),
+        "0",
+        "quotas table must be proven empty or enumerated/scanned"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &db_path,
+            "SELECT count(*) FROM problems WHERE card_id IS NULL;"
+        ),
+        "0",
+        "cardless problems must be proven empty or enumerated/scanned"
+    );
+    assert_eq!(
+        sqlite_scalar(&db_path, "SELECT count(*) FROM cards WHERE repo <> 'repo';"),
+        "0",
+        "all cards must belong to the scanned repo root"
+    );
+    for sql in [
+        "SELECT count(*) FROM requests WHERE actor_id NOT IN (SELECT id FROM users);",
+        "SELECT count(*) FROM sessions WHERE user_id NOT IN (SELECT id FROM users);",
+        "SELECT count(*) FROM tokens WHERE user_id NOT IN (SELECT id FROM users);",
+    ] {
+        assert_eq!(
+            sqlite_scalar(&db_path, sql),
+            "0",
+            "rows outside enumerated users roots: {sql}"
+        );
+    }
+
     let _ = (server_log, admin_key_hex);
 }
