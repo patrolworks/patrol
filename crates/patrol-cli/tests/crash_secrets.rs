@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use patrol_server::hooks::{EngineCheckpoint, EngineHooks, HookAction};
@@ -724,8 +724,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
     let fixed_seed: u64 = 0x05ee_d202_6120_6172;
     println!("R172_SIGKILL_SEED=0x{fixed_seed:016x}");
     let mut rng = fixed_seed;
-    let mut total_started = 0usize;
-    let mut total_cards = 0usize;
+    let mut all_cards: Vec<String> = Vec::new();
     for cycle in 0..3usize {
         let mut daemon = Daemon::start(&state);
         let addr = daemon.addr;
@@ -736,7 +735,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         let mut sse = SseClient::open(addr, &[("Cookie", web.cookie.as_str())]);
         sse.assert_sse_headers();
 
-        let mut started = Vec::new();
+        let mut batch_cards = Vec::new();
         if cycle == 0 {
             // Real TTY input via script (macOS/Linux; fail clearly if script is unavailable).
             let tty_token_file = dir.path.join("tty-cycle.pat");
@@ -777,47 +776,53 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                 .as_str()
                 .unwrap()
                 .to_string();
-            let started_response = post_json(
-                addr,
-                &op1,
-                &format!("/api/cards/{card}/start"),
-                r#"{"request_id":"cycle0-tty-start","expected_version":0}"#,
-            );
-            assert_eq!(
-                started_response.status,
-                200,
-                "{}",
-                started_response.body_text()
-            );
-            started.push(card);
-            total_cards += 1;
-            total_started += 1;
+            all_cards.push(card.clone());
+            batch_cards.push(card);
         }
 
         rng = rng
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let n_cards = 6 + ((rng >> 33) as usize % 4);
+        let n_cards = 16 + ((rng >> 33) as usize % 5);
         for index in 0..n_cards {
             let key = format!("R{cycle}C{index}");
             let card = add_card(addr, &op1, &format!("cycle{cycle}-add-{index}"), &key);
-            started.push(card.clone());
-            total_cards += 1;
-            let response = post_json(
-                addr,
-                &op1,
-                &format!("/api/cards/{card}/start"),
-                &format!(r#"{{"request_id":"cycle{cycle}-start-{index}","expected_version":0}}"#),
-            );
-            assert_eq!(response.status, 200, "{}", response.body_text());
-            total_started += 1;
-            // Let the worker run concurrently under load; no sleep for synchronization.
+            all_cards.push(card.clone());
+            batch_cards.push(card);
         }
-        // One HTTP command in flight while SIGKILL arrives, with SSE still open.
+
+        // Launch all starts concurrently under a barrier; poll HTTP immediately for a worker-claimed
+        // execution and SIGKILL while the worker/queue is active (best-effort to exercise stale
+        // claim recovery; deterministic proof for every checkpoint is the EngineCore matrix).
+        let barrier = Arc::new(Barrier::new(batch_cards.len()));
+        let mut start_threads = Vec::new();
+        for card in &batch_cards {
+            let barrier = Arc::clone(&barrier);
+            let card = card.clone();
+            let pat = op1.clone();
+            let request_id = format!("cycle{cycle}-start-{card}");
+            let body = format!(r#"{{"request_id":"{request_id}","expected_version":0}}"#);
+            start_threads.push(std::thread::spawn(move || {
+                let host = format!("127.0.0.1:{}", addr.port());
+                let raw = build_raw_request(
+                    "POST",
+                    &format!("/api/cards/{card}/start"),
+                    Some(&host),
+                    &[
+                        ("Authorization", &format!("Bearer {pat}")),
+                        ("Content-Type", "application/json"),
+                    ],
+                    Some(&body),
+                );
+                barrier.wait();
+                let _ = raw_http(addr, &raw);
+            }));
+        }
         let inflight_pat = op1.clone();
         let inflight_req = format!("cycle{cycle}-inflight-add");
+        let inflight_key = format!("R{cycle}INFLIGHT");
         let inflight_body = format!(
-            r#"{{"request_id":"{inflight_req}","repo":"repo","key":"R{cycle}INFLIGHT","title":"T"}}"#
+            r#"{{"request_id":"{inflight_req}","repo":"repo","key":"{inflight_key}","title":"T"}}"#
         );
         let inflight = std::thread::spawn(move || {
             let host = format!("127.0.0.1:{}", addr.port());
@@ -833,12 +838,10 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
             );
             raw_http(addr, &raw)
         });
-        // Observe an active/claimed worker state via HTTP before SIGKILL, so boot recovery of a
-        // stale claimed outbox is actually exercised (not only pending outboxes).
         let observe_deadline = Instant::now() + Duration::from_secs(5);
         let mut observed_active = false;
         while !observed_active {
-            for card in &started {
+            for card in &batch_cards {
                 let show = get_json(addr, &op1, &format!("/api/cards/{card}"));
                 if show.status == 200 {
                     let json = show.json();
@@ -882,6 +885,9 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         assert!(!kill_log.contains(&op1));
         assert!(!kill_log.contains(OPERATOR_PASSWORD));
         assert!(!kill_log.contains(&admin_key_hex_log));
+        for handle in start_threads {
+            let _ = handle.join();
+        }
         let inflight_result = inflight.join().unwrap();
         let mut inflight_200_card: Option<String> = None;
         let mut inflight_503 = false;
@@ -903,19 +909,19 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                         let body = &bytes[split + 4..];
                         let json: serde_json::Value = serde_json::from_slice(body)
                             .unwrap_or_else(|e| panic!("in-flight 200 body invalid JSON: {e}"));
-                        inflight_200_card = Some(
-                            json["card"]["id"]
-                                .as_str()
-                                .expect("in-flight 200 card id")
-                                .to_string(),
-                        );
+                        let card_id = json["card"]["id"]
+                            .as_str()
+                            .expect("in-flight 200 card id")
+                            .to_string();
+                        all_cards.push(card_id.clone());
+                        inflight_200_card = Some(card_id);
                     } else {
                         inflight_503 = true;
                     }
                 }
             }
             Err(_) => {
-                // Connection may close while the request is in flight; persisted state is checked.
+                // Connection may close while request is in flight; persisted state is checked.
             }
         }
         assert!(
@@ -923,7 +929,7 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
             "SIGKILL must close open SSE connection"
         );
 
-        // Reopen the same state dir; second daemon must be refused while the first is alive.
+        // Reopen same state dir; second daemon refused; wait every started card to settle.
         let mut recovered_daemon = Daemon::start(&state);
         let (second_status, second_stderr) = run_server_expect_fail(&state);
         assert!(!second_status.success(), "second daemon must be refused");
@@ -934,24 +940,50 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
         );
         let recovered_addr = recovered_daemon.addr;
         let recovered_op1 = pat_for(recovered_addr, OP1_USER, OPERATOR_PASSWORD);
-        for card in &started {
-            let show = wait_card_state(recovered_addr, &recovered_op1, card, "awaiting-approval");
-            assert_eq!(show.json()["card"]["version"], 2, "card {card}");
-            assert_eq!(show.json()["executions"][0]["state"], "accepted");
+        let settle_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut all_settled = true;
+            for card in &all_cards {
+                let show = get_json(
+                    recovered_addr,
+                    &recovered_op1,
+                    &format!("/api/cards/{card}"),
+                );
+                if show.status != 200 {
+                    all_settled = false;
+                    break;
+                }
+                let json = show.json();
+                let state_text = json["card"]["state"].as_str().unwrap_or("");
+                if state_text == "backlog" {
+                    assert_eq!(json["card"]["version"], 0);
+                    continue;
+                }
+                if state_text == "awaiting-approval" {
+                    let terminal = json["executions"].as_array().is_some_and(|execs| {
+                        execs.iter().all(|exec| {
+                            matches!(
+                                exec["state"].as_str(),
+                                Some("accepted" | "failed" | "cancelled")
+                            )
+                        })
+                    });
+                    if terminal {
+                        continue;
+                    }
+                }
+                all_settled = false;
+                break;
+            }
+            if all_settled {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_deadline,
+                "cycle {cycle}: cards did not settle after recovery (no orphan running execution)"
+            );
+            std::thread::yield_now();
         }
-        let entries: Vec<String> = fs::read_dir(state.join("fake-effects"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
-        assert!(
-            entries.iter().all(|name| !name.starts_with(".tmp-")),
-            "no residual witness temp: {entries:?}"
-        );
-        assert_eq!(
-            entries.len(),
-            total_started,
-            "witness <=1 per accepted effect"
-        );
         assert_no_tmp_residuals_public(&state);
         drop(sse);
         let clean_status = recovered_daemon.terminate_graceful();
@@ -995,7 +1027,32 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                 accepted += 1;
             }
         }
-        assert_eq!(accepted, total_started, "all accepted effects unique");
+        let witness_entries: Vec<String> = fs::read_dir(state.join("fake-effects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            witness_entries
+                .iter()
+                .all(|name| !name.starts_with(".tmp-")),
+            "no residual witness temp: {witness_entries:?}"
+        );
+        assert_eq!(
+            witness_entries.len(),
+            accepted,
+            "witness <=1 per accepted effect (unique count)"
+        );
+        assert_eq!(
+            accepted,
+            cards
+                .iter()
+                .filter(|c| c.state == CardState::AwaitingApproval)
+                .count()
+        );
+        assert!(cards
+            .iter()
+            .all(|card| card.state == CardState::Backlog
+                || card.state == CardState::AwaitingApproval));
         let requests = view.requests_by_actor("u-op1").unwrap();
         for request in &requests {
             if let Some(card_id) = &request.card_id {
@@ -1025,7 +1082,8 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                 .as_ref()
                 .expect("HTTP 200 in-flight add must persist card");
             assert_eq!(&card.id, response_card_id);
-            assert!(card.state == CardState::Backlog || card.state == CardState::AwaitingApproval);
+            assert_eq!(card.state, CardState::Backlog);
+            assert_eq!(card.version, 0);
         }
         if inflight_503 {
             assert!(
@@ -1033,11 +1091,6 @@ fn real_binary_sigkill_recovery_invariants_cycles() {
                 "cycle {cycle}: HTTP 503 in-flight add must not persist request/card"
             );
         }
-        assert!(
-            cards.len() >= total_cards && cards.len() <= total_cards + cycle + 1,
-            "unexpected card count {} for total announced {total_cards} at cycle {cycle}",
-            cards.len()
-        );
         drop(view);
         drop(store);
     }
