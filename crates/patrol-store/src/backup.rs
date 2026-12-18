@@ -391,11 +391,14 @@ where
                 "requires bundle restore".to_string(),
             ));
         }
+        migrations::migrate_staging_to_latest(&staging_conn, now).map_err(invalid_restore)?;
+        migrations::validate_stream_epoch(&staging_conn).map_err(invalid_restore)?;
 
         staging_conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|error| invalid_restore(map_sqlite(error)))?;
         let revocations = (|| -> Result<(usize, usize), StoreError> {
+            migrations::rotate_stream_epoch(&staging_conn).map_err(invalid_restore)?;
             let sessions = staging_conn
                 .execute(
                     "UPDATE sessions SET revoked_at = ?1 WHERE revoked_at IS NULL",
@@ -819,6 +822,11 @@ impl crate::Store {
                             |row| row.get(0),
                         )
                         .map_err(map_sqlite)?;
+                    if schema_version >= 2 {
+                        migrations::validate_stream_epoch(conn).map_err(|_| {
+                            StoreError::BackupFailed("stream_epoch invalid".to_string())
+                        })?;
+                    }
                     let mut stmt = conn
                         .prepare(
                             "SELECT dispatch_key, effect_type FROM outbox ORDER BY dispatch_key",
@@ -1063,6 +1071,7 @@ fn quarantine_staging_conn(
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|error| invalid_restore(map_sqlite(error)))?;
     let outcome = (|| -> Result<(usize, usize, usize), StoreError> {
+        migrations::rotate_stream_epoch(conn).map_err(invalid_restore)?;
         let sessions = conn
             .execute(
                 "UPDATE sessions SET revoked_at = ?1 WHERE revoked_at IS NULL",
@@ -1166,11 +1175,32 @@ fn quarantine_staging_conn(
         )
         .map_err(|error| invalid_restore(map_sqlite(error)))?;
         for card_id in affected_cards {
-            conn.execute(
-                "UPDATE cards SET state='blocked', version=version+1, updated_at=?1 WHERE id=?2 AND state NOT IN ('stopped','done','discarded','awaiting-approval','blocked')",
-                params![now, card_id],
-            )
-            .map_err(|error| invalid_restore(map_sqlite(error)))?;
+            let changed = conn
+                .execute(
+                    "UPDATE cards SET state='blocked', version=version+1, updated_at=?1 WHERE id=?2 AND state NOT IN ('stopped','done','discarded','awaiting-approval','blocked')",
+                    params![now, card_id],
+                )
+                .map_err(|error| invalid_restore(map_sqlite(error)))?;
+            if changed == 1 {
+                let (version, repo, workflow): (i64, String, Option<String>) = conn
+                    .query_row(
+                        "SELECT version, repo, workflow FROM cards WHERE id=?1",
+                        params![card_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(|error| invalid_restore(map_sqlite(error)))?;
+                let cursor_id = crate::rand::random_16().map_err(invalid_restore)?;
+                let visibility = if workflow.as_deref() == Some("spec-multi-v1") {
+                    "blind_public"
+                } else {
+                    "public"
+                };
+                conn.execute(
+                    "INSERT INTO card_events (card_id, version, cursor_id, visibility, kind, repo, created_at) VALUES (?1,?2,?3,?4,'state_transition',?5,?6)",
+                    params![card_id, version, cursor_id.as_slice(), visibility, repo, now],
+                )
+                .map_err(|error| invalid_restore(map_sqlite(error)))?;
+            }
         }
         Ok((sessions, tokens, quarantined))
     })();
@@ -1331,6 +1361,8 @@ where
             .busy_timeout(Duration::ZERO)
             .map_err(|error| invalid_restore(map_sqlite(error)))?;
         validate_staging_database(&staging_conn)?;
+        migrations::migrate_staging_to_latest(&staging_conn, now).map_err(invalid_restore)?;
+        migrations::validate_stream_epoch(&staging_conn).map_err(invalid_restore)?;
         validate_bundle_key_binding(&staging_conn, &input.key_fingerprint, &input.key_id)?;
         validate_done_strict_evidence(&staging_conn, input)?;
         let (revoked_sessions, revoked_tokens, quarantined_outbox) =

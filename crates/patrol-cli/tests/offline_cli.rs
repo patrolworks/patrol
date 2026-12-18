@@ -1896,3 +1896,29 @@ fn token_file_rejects_fake_effects_reserved_name_and_component() {
     let doctor_args = strings(&["doctor", "--state-dir", state_text]);
     assert!(run_cli(&doctor_args, uid, false, NOW + 2, &[]).0.is_ok());
 }
+
+#[test]
+fn doctor_reports_schema_version_and_stream_epoch_without_secret_or_path() {
+    let dir = TestDir::new();
+    let uid = dir.uid();
+    let state = dir.state("doctor-v2");
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let epoch = {
+        let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
+        let epoch = store.read_view().unwrap().stream_epoch().unwrap();
+        epoch
+    };
+    let args = strings(&["doctor", "--state-dir", state.to_str().unwrap()]);
+    let (result, out, prompts) = run_cli(&args, uid, false, NOW, &[]);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(prompts.is_empty());
+    assert!(out.contains("schema: v2\n"), "{out}");
+    let expected_epoch: String = epoch.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert!(
+        out.contains(&format!("stream_epoch: {expected_epoch}\n")),
+        "{out}"
+    );
+    let state_text = state.to_str().unwrap();
+    assert!(!out.contains(state_text));
+    assert!(!out.contains("patrol.db"));
+}

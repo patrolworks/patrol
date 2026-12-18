@@ -4,10 +4,10 @@ use rusqlite::{params, Connection, OptionalExtension, Params, Row};
 
 use crate::error::map_sqlite;
 use crate::model::{
-    is_sha256_hex, ActorKind, Approval, Artifact, ArtifactMeta, AuditEntry, Card, CardKind,
-    CardState, ExecState, Execution, Origin, OutboxEntry, OutboxStatus, Problem, Quota,
-    QuotaClosure, QuotaHold, Receipt, RequestRecord, Score, Selection, Session, Stage, Token, User,
-    UserRole,
+    is_sha256_hex, ActorKind, Approval, Artifact, ArtifactMeta, AuditEntry, Card, CardEventKind,
+    CardEventRecord, CardEventVisibility, CardKind, CardState, ExecState, Execution, Origin,
+    OutboxEntry, OutboxStatus, Problem, Quota, QuotaClosure, QuotaHold, Receipt, RequestRecord,
+    Score, Selection, Session, Stage, Token, User, UserRole,
 };
 use crate::{Reader, StoreError};
 
@@ -1151,6 +1151,141 @@ impl Reader<'_> {
             )
         })
     }
+    pub fn event_head(&self, repo: Option<&str>) -> Result<Option<CardEventRecord>, StoreError> {
+        self.with_read(|conn| fetch_event_head(conn, repo))
+    }
+
+    pub fn event_by_cursor_id(
+        &self,
+        cursor_id: &[u8; 16],
+    ) -> Result<Option<CardEventRecord>, StoreError> {
+        self.with_read(|conn| fetch_event_by_cursor_id(conn, cursor_id))
+    }
+
+    pub fn events_after(
+        &self,
+        seq: i64,
+        repo: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CardEventRecord>, StoreError> {
+        self.with_read(|conn| fetch_events_after(conn, seq, repo, limit))
+    }
+
+    pub fn stream_epoch(&self) -> Result<[u8; 16], StoreError> {
+        self.with_read(fetch_stream_epoch)
+    }
+}
+
+pub(crate) const CARD_EVENT_COLUMNS: &str =
+    "seq, card_id, version, cursor_id, visibility, kind, repo, created_at";
+
+pub(crate) fn card_event_from_row(row: &Row<'_>) -> rusqlite::Result<CardEventRecord> {
+    let cursor: Vec<u8> = row.get(3)?;
+    let visibility: String = row.get(4)?;
+    let kind: String = row.get(5)?;
+    let mut cursor_id = [0u8; 16];
+    if cursor.len() != 16 {
+        return Err(invalid_enum("card_events.cursor_id"));
+    }
+    cursor_id.copy_from_slice(&cursor);
+    Ok(CardEventRecord {
+        seq: row.get(0)?,
+        card_id: row.get(1)?,
+        version: row.get(2)?,
+        cursor_id,
+        visibility: CardEventVisibility::parse(&visibility)
+            .ok_or_else(|| invalid_enum("card_events.visibility"))?,
+        kind: CardEventKind::parse(&kind).ok_or_else(|| invalid_enum("card_events.kind"))?,
+        repo: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+pub(crate) fn fetch_event_head(
+    conn: &Connection,
+    repo: Option<&str>,
+) -> Result<Option<CardEventRecord>, StoreError> {
+    match repo {
+        Some(repo) => query_optional(
+            conn,
+            &format!(
+                "SELECT {CARD_EVENT_COLUMNS} FROM card_events WHERE repo = ?1 ORDER BY seq DESC LIMIT 1"
+            ),
+            params![repo],
+            card_event_from_row,
+        ),
+        None => query_optional(
+            conn,
+            &format!("SELECT {CARD_EVENT_COLUMNS} FROM card_events ORDER BY seq DESC LIMIT 1"),
+            [],
+            card_event_from_row,
+        ),
+    }
+}
+
+pub(crate) fn fetch_event_by_cursor_id(
+    conn: &Connection,
+    cursor_id: &[u8],
+) -> Result<Option<CardEventRecord>, StoreError> {
+    if cursor_id.len() != 16 {
+        return Err(StoreError::Validation(
+            "cursor_id must be 16 bytes".to_string(),
+        ));
+    }
+    query_optional(
+        conn,
+        &format!("SELECT {CARD_EVENT_COLUMNS} FROM card_events WHERE cursor_id = ?1"),
+        params![cursor_id],
+        card_event_from_row,
+    )
+}
+
+pub(crate) fn fetch_events_after(
+    conn: &Connection,
+    seq: i64,
+    repo: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CardEventRecord>, StoreError> {
+    if seq < 0 {
+        return Err(StoreError::Validation(
+            "event cursor sequence must be non-negative".to_string(),
+        ));
+    }
+    let limit = limit.clamp(1, 512) as i64;
+    match repo {
+        Some(repo) => query_all(
+            conn,
+            &format!(
+                "SELECT {CARD_EVENT_COLUMNS} FROM card_events WHERE seq > ?1 AND repo = ?2 ORDER BY seq ASC LIMIT ?3"
+            ),
+            params![seq, repo, limit],
+            card_event_from_row,
+        ),
+        None => query_all(
+            conn,
+            &format!(
+                "SELECT {CARD_EVENT_COLUMNS} FROM card_events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"
+            ),
+            params![seq, limit],
+            card_event_from_row,
+        ),
+    }
+}
+
+pub(crate) fn fetch_stream_epoch(conn: &Connection) -> Result<[u8; 16], StoreError> {
+    let epoch: Vec<u8> = conn
+        .query_row("SELECT epoch FROM stream_epoch WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .map_err(|_| StoreError::Corrupt("stream_epoch missing".to_string()))?;
+    if epoch.len() != 16 {
+        return Err(StoreError::Corrupt(
+            "stream_epoch length invalid".to_string(),
+        ));
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&epoch);
+    Ok(out)
 }
 
 pub(crate) fn validate_hash_lookup(hash: &str) -> Result<(), StoreError> {

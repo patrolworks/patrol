@@ -936,6 +936,16 @@ fn update_outbox_uncertain_txn(
             if changed_card != 1 {
                 return Err(conflict("card_version_mismatch"));
             }
+            let visibility = if card.workflow.as_deref() == Some("spec-multi-v1") {
+                crate::model::CardEventVisibility::BlindPublic
+            } else {
+                crate::model::CardEventVisibility::Public
+            };
+            txn.append_public_card_event(
+                &card.id,
+                visibility,
+                crate::model::CardEventKind::StateTransition,
+            )?;
         } else if card.state == CardState::Blocked {
             // Already blocked: leave version stable.
         }
@@ -1823,6 +1833,11 @@ impl WriteTxn<'_> {
                         if changed_card != 1 {
                             return Err(conflict("evidence_insufficient"));
                         }
+                        txn.append_public_card_event(
+                            &card.id,
+                            crate::model::CardEventVisibility::BlindPublic,
+                            crate::model::CardEventKind::StateTransition,
+                        )?;
                     }
                     let fence = entry
                         .attempts

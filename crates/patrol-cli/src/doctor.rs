@@ -35,6 +35,28 @@ pub fn run_doctor(
         .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
     validate_state_permissions(state_dir, token_file, euid)
         .map_err(|issue| CliError::Failed(format!("doctor permission check failed: {issue}")))?;
+    let inspection = patrol_store::inspect_state(state_dir)
+        .map_err(|_| CliError::Failed("doctor schema inspection failed".to_string()))?;
+    if inspection.valid_database {
+        writeln!(out, "schema: v{}", inspection.schema_version)
+            .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
+        match inspection.stream_epoch {
+            Some(epoch) => {
+                let text: String = epoch.iter().map(|byte| format!("{byte:02x}")).collect();
+                writeln!(out, "stream_epoch: {text}")
+                    .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
+            }
+            None if inspection.schema_version >= 2 => {
+                return Err(CliError::Failed(
+                    "stream_epoch is missing for schema v2".to_string(),
+                ));
+            }
+            None => {
+                writeln!(out, "stream_epoch: absent")
+                    .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
+            }
+        }
+    }
     writeln!(out, "permissions: ok")
         .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
     Ok(())

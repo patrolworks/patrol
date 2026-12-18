@@ -24,6 +24,8 @@ pub const BLIND_KEY_BYTES: usize = 32;
 pub const OPAQUE_HEX_CHARS: usize = 16;
 /// Full HMAC-SHA256 CAS token domain for blind-window version preconditions.
 pub const CARD_CAS_DOMAIN: &str = "patrol-card-cas:v1";
+/// HMAC domain for opaque SSE cursor tokens (`patrol-sse-cursor:v1`).
+pub const SSE_CURSOR_DOMAIN: &str = "patrol-sse-cursor:v1";
 /// HMAC domain for opaque admin outbox resolution refs (`e-` + 16 hex).
 pub const EFFECT_ADMIN_DOMAIN: &str = "patrol-effect-admin:v1";
 /// Public key-id/fingerprint version tag (never secret).
@@ -522,6 +524,94 @@ pub fn validate_effect_admin_ref(text: &str) -> Result<(), BlindError> {
     Ok(())
 }
 
+/// Parsed/verified opaque SSE cursor token parts (never contains seq/version).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SseCursorToken {
+    pub epoch: [u8; 16],
+    pub cursor_id: [u8; 16],
+}
+
+fn sse_cursor_material(
+    epoch: &[u8; 16],
+    scope: &str,
+    cursor_id: &[u8; 16],
+) -> Result<Vec<u8>, BlindError> {
+    if scope.is_empty()
+        || scope.len() > 600
+        || scope.bytes().any(|b| b.is_ascii_control() || b == 0)
+        || epoch.iter().all(|b| *b == 0)
+    {
+        return Err(BlindError::InvalidCardKey);
+    }
+    let mut out = Vec::new();
+    framing_field(&mut out, SSE_CURSOR_DOMAIN.as_bytes())?;
+    framing_field(&mut out, epoch)?;
+    framing_field(&mut out, scope.as_bytes())?;
+    framing_field(&mut out, cursor_id)?;
+    Ok(out)
+}
+
+fn decode_hex_n<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != N * 2 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = [0u8; N];
+    for index in 0..N {
+        let hi = lower_hex_value(bytes[index * 2])?;
+        let lo = lower_hex_value(bytes[index * 2 + 1])?;
+        out[index] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Create an opaque SSE cursor token `v1.<epoch hex>.<cursor_id hex>.<MAC hex>` with full
+/// HMAC-SHA256 over length-prefixed domain/epoch/scope/cursor_id using `blind.key` (never
+/// `admin.key`). The token contains no sequence/version numbers.
+pub fn sse_cursor_token(
+    key: &[u8],
+    epoch: &[u8; 16],
+    scope: &str,
+    cursor_id: &[u8; 16],
+) -> Result<String, BlindError> {
+    validate_key(key)?;
+    let material = sse_cursor_material(epoch, scope, cursor_id)?;
+    let tag = hmac_tag_bytes(key, &material)?;
+    Ok(format!(
+        "v1.{}.{}.{}",
+        encode_lower_hex(epoch),
+        encode_lower_hex(cursor_id),
+        encode_lower_hex(&tag)
+    ))
+}
+
+/// Verify an opaque SSE cursor token in constant time for the exact scope. Rejects malformed
+/// shape/hex/MAC before any database lookup.
+pub fn verify_sse_cursor_token(
+    key: &[u8],
+    scope: &str,
+    token: &str,
+) -> Result<SseCursorToken, BlindError> {
+    validate_key(key)?;
+    let mut parts = token.split('.');
+    let version = parts.next().ok_or(BlindError::InvalidOpaqueId)?;
+    let epoch_hex = parts.next().ok_or(BlindError::InvalidOpaqueId)?;
+    let cursor_hex = parts.next().ok_or(BlindError::InvalidOpaqueId)?;
+    let mac_hex = parts.next().ok_or(BlindError::InvalidOpaqueId)?;
+    if version != "v1" || parts.next().is_some() {
+        return Err(BlindError::InvalidOpaqueId);
+    }
+    let epoch = decode_hex_n::<16>(epoch_hex).ok_or(BlindError::InvalidOpaqueId)?;
+    let cursor_id = decode_hex_n::<16>(cursor_hex).ok_or(BlindError::InvalidOpaqueId)?;
+    let mac = decode_hex_n::<32>(mac_hex).ok_or(BlindError::InvalidOpaqueId)?;
+    let material = sse_cursor_material(&epoch, scope, &cursor_id)?;
+    let mut hmac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| BlindError::Crypto)?;
+    hmac.update(&material);
+    hmac.verify_slice(&mac)
+        .map_err(|_| BlindError::InvalidOpaqueId)?;
+    Ok(SseCursorToken { epoch, cursor_id })
+}
+
 /// Strict shape check for write APIs: `v1.` plus 64 lowercase hex characters.
 pub fn validate_cas_token_shape(token: &str) -> Result<(), BlindError> {
     let Some(hex) = token.strip_prefix("v1.") else {
@@ -987,5 +1077,86 @@ card", 1, 0, 0, "legacy"
         let shifted = card_version_token(&key, "card-17", 0, 0, 0, "legacy").unwrap();
         let other_split = card_version_token(&key, "card-1", 70, 0, 0, "legacy").unwrap();
         assert_ne!(shifted, other_split);
+    }
+
+    #[test]
+    fn sse_cursor_token_is_opaque_hmac_scoped_and_strict() {
+        let key: Vec<u8> = (0u8..32).collect();
+        let other: Vec<u8> = (1u8..33).collect();
+        let epoch = [0x11u8; 16];
+        let cursor = [0x22u8; 16];
+        let token = sse_cursor_token(&key, &epoch, "global", &cursor).unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "v1");
+        assert_eq!(parts[1], "11".repeat(16));
+        assert_eq!(parts[2], "22".repeat(16));
+        assert_eq!(parts[3].len(), 64);
+        assert!(parts.iter().skip(1).all(|part| part
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))));
+        assert!(!token.contains("seq"));
+        assert!(!token.contains("version"));
+        let verified = verify_sse_cursor_token(&key, "global", &token).unwrap();
+        assert_eq!(verified.epoch, epoch);
+        assert_eq!(verified.cursor_id, cursor);
+        // Scope binding: repo/global material is part of the length-prefixed MAC input.
+        for scope in ["repo:a", "repo:global", "repo:repo:a", "GLOBAL"] {
+            assert_eq!(
+                verify_sse_cursor_token(&key, scope, &token),
+                Err(BlindError::InvalidOpaqueId)
+            );
+        }
+        assert_eq!(
+            verify_sse_cursor_token(&key, "", &token),
+            Err(BlindError::InvalidCardKey)
+        );
+        let repo_token = sse_cursor_token(&key, &epoch, "repo:a", &cursor).unwrap();
+        assert_ne!(repo_token, token);
+        assert!(verify_sse_cursor_token(&key, "repo:a", &repo_token).is_ok());
+        assert_eq!(
+            verify_sse_cursor_token(&key, "repo:ab", &repo_token),
+            Err(BlindError::InvalidOpaqueId)
+        );
+        // Different blind key (admin key cannot sign/verify cursor tokens).
+        assert_eq!(
+            verify_sse_cursor_token(&other, "global", &token),
+            Err(BlindError::InvalidOpaqueId)
+        );
+        assert_ne!(
+            sse_cursor_token(&other, &epoch, "global", &cursor).unwrap(),
+            token
+        );
+        // Zero epoch and invalid/control scopes are rejected.
+        assert_eq!(
+            sse_cursor_token(&key, &[0u8; 16], "global", &cursor),
+            Err(BlindError::InvalidCardKey)
+        );
+        for scope in ["", "bad\nscope", "bad\u{0}scope"] {
+            assert_eq!(
+                sse_cursor_token(&key, &epoch, scope, &cursor),
+                Err(BlindError::InvalidCardKey)
+            );
+        }
+        // Strict wire shape negatives (uppercase, wrong lengths, extra fields, version).
+        for bad in [
+            format!("v2.{}", &token[3..]),
+            token.replace("11", "AA"),
+            format!("{token}.x"),
+            format!(
+                "v1.{}.{}.{}",
+                "11".repeat(16),
+                "22".repeat(16),
+                "00".repeat(32)
+            ),
+            format!("v1.{}.{}.{}", "12".repeat(16), "22".repeat(16), &parts[3]),
+            format!("v1.{}.{}.{}", "11".repeat(16), "23".repeat(16), &parts[3]),
+        ] {
+            assert_eq!(
+                verify_sse_cursor_token(&key, "global", &bad),
+                Err(BlindError::InvalidOpaqueId),
+                "{bad}"
+            );
+        }
     }
 }

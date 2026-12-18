@@ -43,7 +43,7 @@ pub(crate) struct ApiResponse {
 }
 
 impl ApiResponse {
-    fn json(status: u16, body: String) -> Self {
+    pub(crate) fn json(status: u16, body: String) -> Self {
         Self {
             status,
             headers: Vec::new(),
@@ -87,6 +87,7 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
     }
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/health") => handle_health(state, &request),
+        ("GET", "/api/events/head") => crate::sse::handle_head_sync(state, &request, now),
         ("POST", "/api/auth/login") => handle_web_login(state, &request, now),
         ("POST", "/api/auth/cli/login") => handle_cli_login(state, &request, now),
         ("POST", "/api/auth/logout") => handle_logout(state, &request, now),
@@ -198,6 +199,7 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
                     | "/api/cards"
                     | "/api/board"
                     | "/api/events"
+                    | "/api/events/head"
             ) || request.path.starts_with("/api/cards/")
                 || request.path.starts_with("/api/admin/")
                 || request.path.starts_with("/api/auth/tokens/");
@@ -2422,6 +2424,10 @@ fn handle_show_card(state: &AppState, request: &WireRequest, now: i64) -> ApiRes
         Ok(auth) => auth,
         Err(response) => return response,
     };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
     let csrf: Vec<String> = if auth.is_web {
         auth.csrf_values.clone()
     } else {
@@ -2449,38 +2455,39 @@ fn handle_show_card(state: &AppState, request: &WireRequest, now: i64) -> ApiRes
         &auth.principal,
         &operation,
         now,
-        move |txn,
-              _audit|
-              -> Result<(Card, Vec<Execution>, Vec<patrol_store::Selection>), StoreError> {
+        move |txn, _audit| -> Result<String, StoreError> {
             let card = txn
                 .card_by_id(&lookup_id)?
                 .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+            let scope = crate::cursor::EventScope::Repo(card.repo.clone());
+            let cursor = crate::cursor::head_token(txn, key.as_ref(), &scope)
+                .map_err(|_| StoreError::Database("cursor unavailable".to_string()))?;
+            if spec::is_spec_card(&card) {
+                let (_, mut value) =
+                    spec_body(txn, &card, key.as_ref(), None).map_err(map_spec_to_store)?;
+                value["cursor"] = Value::String(cursor);
+                return Ok(value.to_string());
+            }
             let executions = txn.executions_by_card(&lookup_id)?;
             let selections = txn.selections_for_card(&lookup_id)?;
-            Ok((card, executions, selections))
-        },
-    );
-    match result {
-        Ok((card, executions, selections)) => {
-            if spec::is_spec_card(&card) {
-                return spec_show_response(state, &card, now);
-            }
             let selection = current_selection(&card, &executions, &selections);
             let executions_json: Vec<ExecutionDto> = executions
                 .iter()
                 .map(ExecutionDto::from_execution)
                 .collect();
-            json_value(
-                200,
-                serde_json::json!({
-                    "card": CardDto::from_card(&card),
-                    "executions": executions_json,
-                    "selection_id": selection.map(|item| item.id.clone()),
-                    "digest": selection.map(|item| item.digest.clone()),
-                    "revision": selection.map(|item| item.revision.clone()),
-                }),
-            )
-        }
+            Ok(serde_json::json!({
+                "card": CardDto::from_card(&card),
+                "executions": executions_json,
+                "selection_id": selection.map(|item| item.id.clone()),
+                "digest": selection.map(|item| item.digest.clone()),
+                "revision": selection.map(|item| item.revision.clone()),
+                "cursor": cursor,
+            })
+            .to_string())
+        },
+    );
+    match result {
+        Ok(body) => ApiResponse::json(200, body),
         Err(error) => map_auth_error(error),
     }
 }
@@ -2505,6 +2512,10 @@ fn handle_board(state: &AppState, request: &WireRequest, now: i64) -> ApiRespons
             Ok(value) if (1..=MAX_BOARD_LIMIT).contains(&value) => value,
             _ => return validation_error("limit must be between 1 and maximum"),
         },
+    };
+    let key = match spec_key(state) {
+        Ok(key) => key,
+        Err(response) => return response,
     };
     let csrf: Vec<String> = if auth.is_web {
         auth.csrf_values.clone()
@@ -2533,40 +2544,34 @@ fn handle_board(state: &AppState, request: &WireRequest, now: i64) -> ApiRespons
         &auth.principal,
         &operation,
         now,
-        move |txn, _audit| -> Result<Vec<Card>, StoreError> {
+        move |txn, _audit| -> Result<Value, StoreError> {
             let mut cards = txn.cards_by_repo(&repo_for_effect)?;
             cards.truncate(limit);
-            Ok(cards)
+            let scope = crate::cursor::EventScope::Repo(repo_for_effect.clone());
+            let cursor = crate::cursor::head_token(txn, key.as_ref(), &scope)
+                .map_err(|_| StoreError::Database("cursor unavailable".to_string()))?;
+            let mut rows = Vec::with_capacity(cards.len());
+            for card in &cards {
+                if spec::is_spec_card(card) {
+                    let (phase, _, _, token) =
+                        spec::version_token(txn, card, key.as_ref()).map_err(map_spec_to_store)?;
+                    rows.push(spec::board_row_json(card, &token, phase));
+                } else {
+                    rows.push(
+                        serde_json::to_value(BoardCardDto::from_card(card)).unwrap_or(Value::Null),
+                    );
+                }
+            }
+            Ok(serde_json::json!({
+                "repo": repo_for_effect,
+                "limit": limit,
+                "cards": rows,
+                "cursor": cursor,
+            }))
         },
     );
     match result {
-        Ok(cards) => {
-            let mut rows = Vec::new();
-            for card in &cards {
-                if spec::is_spec_card(card) {
-                    if let Ok(read) = state.store.read_view() {
-                        if let Some(key) = state.blind_key.as_ref() {
-                            if let Ok((phase, _, _, token)) = spec::version_token(&read, card, key)
-                            {
-                                rows.push(spec::board_row_json(card, &token, phase));
-                                continue;
-                            }
-                        }
-                    }
-                }
-                rows.push(
-                    serde_json::to_value(BoardCardDto::from_card(card)).unwrap_or(Value::Null),
-                );
-            }
-            json_value(
-                200,
-                serde_json::json!({
-                    "repo": repo,
-                    "limit": limit,
-                    "cards": rows,
-                }),
-            )
-        }
+        Ok(value) => json_value(200, value),
         Err(error) => map_auth_error(error),
     }
 }
@@ -3725,20 +3730,6 @@ fn spec_replay_check(
         Ok(Some(existing.result.unwrap_or_default()))
     } else {
         Err(StoreError::Conflict("request_mismatch".to_string()))
-    }
-}
-
-fn spec_show_response(state: &AppState, card: &Card, _now: i64) -> ApiResponse {
-    let key = match spec_key(state) {
-        Ok(key) => key,
-        Err(response) => return response,
-    };
-    let Ok(read) = state.store.read_view() else {
-        return error_response(503, "unavailable", "unavailable");
-    };
-    match spec_body(&read, card, key.as_ref(), None) {
-        Ok((_, value)) => json_value(200, value),
-        Err(error) => map_spec_error(error),
     }
 }
 

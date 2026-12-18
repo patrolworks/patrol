@@ -10,6 +10,7 @@
 pub mod admin;
 mod api;
 pub mod blind_key;
+pub mod cursor;
 mod engine_core;
 pub mod events;
 pub mod hooks;

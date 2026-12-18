@@ -1,8 +1,13 @@
-//! Minimal SSE stream for `GET /api/events`: authenticated web session cookie + canonical Host,
-//! Origin optional (absent ok, present must match exactly), live events `{card_id, version}` only
-//! (no cursor/replay/Last-Event-ID), bounded concurrent connections, bounded channel for slow
-//! clients, read-only revalidation on tick and before forwarding an event (no session touch),
-//! and prompt close on logout/revocation/disable/role change/expiry/shutdown.
+//! Durable cursor-authenticated SSE (`GET /api/events`), JSON validate/head
+//! (`GET /api/events/head`) and shared streaming auth limits.
+//!
+//! The source of truth is `card_events` (DB sequence order); the in-memory `EventHub` is only a
+//! wake signal plus a bounded safety poll. Cursors are opaque `v1.epoch.cursor_id.MAC` tokens
+//! signed with `blind.key` (never `admin.key`), bound to explicit global/repo scope, with a
+//! sentinel head=0 token. During a blind window payloads always emit `{card_id, changed:true}`
+//! without version/seq/candidate; outside blind the R1 `{card_id, version}` shape plus `id:` is
+//! kept (reprojected at send time). Auth remains cookie-only web session + Read with canonical
+//! Host + optional exact Origin, read-only revalidation every 200ms, and bounded caps.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -19,11 +24,14 @@ use hyper::body::{Body, Frame};
 use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit};
 
 use patrol_auth::{AuthError, SecretString, UserRole};
+use patrol_store::CardEventRecord;
 
-use crate::api::{map_auth_error, ApiResponse};
+use crate::api::{map_auth_error, ApiResponse, WireRequest};
+use crate::blind_key::BlindKey;
+use crate::cursor::{self, CursorError, EventScope};
 use crate::events::CardEvent;
 use crate::server::AppState;
-use crate::wire::{as_strs, extract_session_cookie, header_values};
+use crate::wire::{as_strs, extract_session_cookie, header_values, parse_query};
 
 /// Maximum simultaneous SSE streams. Excess `GET /api/events` requests are rejected with 503
 /// `unavailable` + `Retry-After: 1` before touching auth/store work; closing a stream releases
@@ -43,6 +51,10 @@ pub const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// drops the connection/socket (a client that stopped reading can never pin a connection slot
 /// or the SSE slot indefinitely).
 pub const SSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded DB replay page size per read.
+pub const SSE_PAGE_LIMIT: usize = 128;
+/// Safety poll for commits whose wake was lost; wake is only a signal.
+pub const SSE_SAFETY_POLL: Duration = Duration::from_millis(50);
 
 /// Per-user active SSE stream counts; guards release on response body drop.
 pub(crate) struct SseUserLimits {
@@ -115,9 +127,8 @@ impl SseSession {
     }
 }
 
-/// Synchronous initial SSE authentication (runs inside spawn_blocking with a job admission
-/// permit): Host canonical; Origin absent or exact; no Authorization/Admin-Key/cookie mixing;
-/// only the web session cookie; `authenticate_session` is allowed only here on connect.
+/// Synchronous initial SSE/head auth: Host canonical; Origin absent or exact; no
+/// Authorization/Admin-Key/cookie mixing; only the web session cookie; Read role.
 pub(crate) fn authenticate_initial(
     state: &AppState,
     headers: &hyper::HeaderMap,
@@ -175,37 +186,204 @@ async fn revalidate_async(state: Arc<AppState>, session: &SseSession) -> bool {
     .unwrap_or(false)
 }
 
-fn event_frame(event: &CardEvent) -> Option<Frame<Bytes>> {
-    let json = serde_json::to_string(event).ok()?;
-    Some(Frame::data(Bytes::from(format!("data: {json}\n\n"))))
+fn error_response(status: u16, code: &str, message: &str) -> ApiResponse {
+    crate::server::api_error_response(status, code, message, None)
 }
 
-fn projected_event_frame(state: &AppState, event: &CardEvent) -> Option<Frame<Bytes>> {
-    if !event.spec_vertical {
-        return event_frame(event);
-    }
-    if let Some(key) = state.blind_key.as_deref() {
-        if let Ok(projection) = crate::spec::project_event_for_store(&state.store, event, key) {
-            let json = serde_json::to_string(&projection).ok()?;
-            return Some(Frame::data(Bytes::from(format!("data: {json}\n\n"))));
+fn cursor_error_response(error: CursorError) -> ApiResponse {
+    let status = error.status_code();
+    let code = error.code();
+    error_response(status, code, code)
+}
+
+fn parse_sse_query(query: Option<&str>) -> Result<(EventScope, Option<String>), ApiResponse> {
+    let Some(pairs) = parse_query(query) else {
+        return Err(error_response(400, "validation", "invalid query string"));
+    };
+    let mut repo: Option<String> = None;
+    let mut cursor: Option<String> = None;
+    for (name, value) in pairs {
+        match name.as_str() {
+            "repo" => {
+                if repo.is_some() {
+                    return Err(error_response(
+                        400,
+                        "validation",
+                        "duplicate repo parameter",
+                    ));
+                }
+                repo = Some(value);
+            }
+            "cursor" => {
+                if cursor.is_some() {
+                    return Err(error_response(
+                        400,
+                        "validation",
+                        "duplicate cursor parameter",
+                    ));
+                }
+                cursor = Some(value);
+            }
+            _ => return Err(error_response(400, "validation", "unknown query parameter")),
         }
     }
-    event_frame(event)
+    let scope = EventScope::parse(repo.as_deref()).map_err(cursor_error_response)?;
+    Ok((scope, cursor))
 }
 
+/// Last-Event-ID has precedence over the initial query cursor (native EventSource reconnect keeps
+/// an old query URL); the query may only be used when the header is absent.
+fn effective_cursor(
+    headers: &hyper::HeaderMap,
+    query_cursor: Option<String>,
+) -> Result<Option<String>, ApiResponse> {
+    let values = header_values(headers, "last-event-id").map_err(map_auth_error)?;
+    if values.len() > 1 {
+        return Err(error_response(400, "validation", "duplicate Last-Event-ID"));
+    }
+    if let Some(value) = values.first() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(error_response(400, "invalid_cursor", "invalid_cursor"));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if let Some(cursor) = query_cursor {
+        if cursor.is_empty() {
+            return Err(error_response(400, "invalid_cursor", "invalid_cursor"));
+        }
+        return Ok(Some(cursor));
+    }
+    Ok(None)
+}
+
+fn key_for_sse(state: &AppState) -> Result<&Arc<BlindKey>, ApiResponse> {
+    state
+        .blind_key
+        .as_ref()
+        .ok_or_else(|| error_response(503, "unavailable", "unavailable"))
+}
+
+struct SseInitial {
+    session: SseSession,
+    scope: EventScope,
+    start_seq: i64,
+    epoch: [u8; 16],
+}
+
+fn prepare_initial(
+    state: &AppState,
+    headers: &hyper::HeaderMap,
+    query: Option<&str>,
+    now: i64,
+) -> Result<SseInitial, ApiResponse> {
+    let session = authenticate_initial(state, headers, now)?;
+    let (scope, query_cursor) = parse_sse_query(query)?;
+    let cursor_token = effective_cursor(headers, query_cursor)?;
+    let key = key_for_sse(state)?;
+    let read = state
+        .store
+        .read_view()
+        .map_err(|_| error_response(503, "unavailable", "unavailable"))?;
+    let epoch = read
+        .stream_epoch()
+        .map_err(|_| error_response(503, "unavailable", "unavailable"))?;
+    let start_seq = match cursor_token {
+        Some(token) => {
+            cursor::validate_cursor(&read, key.as_ref(), &scope, &token)
+                .map_err(cursor_error_response)?
+                .seq
+        }
+        None => read
+            .event_head(scope.repo())
+            .map_err(|_| error_response(503, "unavailable", "unavailable"))?
+            .map(|record| record.seq)
+            .unwrap_or(0),
+    };
+    Ok(SseInitial {
+        session,
+        scope,
+        start_seq,
+        epoch,
+    })
+}
+
+async fn load_event_page(
+    state: &Arc<AppState>,
+    scope: EventScope,
+    after_seq: i64,
+) -> Option<Vec<CardEventRecord>> {
+    let permit = tokio::time::timeout(
+        state.admission_timeout,
+        state.job_semaphore.clone().acquire_owned(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let read = store.read_view().ok()?;
+        read.events_after(after_seq, scope.repo(), SSE_PAGE_LIMIT)
+            .ok()
+    })
+    .await
+    .ok()?
+}
+
+async fn project_event(
+    state: &Arc<AppState>,
+    key: Arc<BlindKey>,
+    row: CardEventRecord,
+) -> Option<serde_json::Value> {
+    let permit = tokio::time::timeout(
+        state.admission_timeout,
+        state.job_semaphore.clone().acquire_owned(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let read = store.read_view().ok()?;
+        let card = read.card_by_id(&row.card_id).ok()??;
+        let blind = if card.workflow.as_deref() == Some(crate::spec::SPEC_WORKFLOW) {
+            match crate::spec::load_context(&read, &card, key.as_ref()) {
+                Ok(context) => context.phase.is_blind(),
+                Err(_) => true,
+            }
+        } else {
+            false
+        };
+        Some(if blind {
+            serde_json::json!({"card_id": row.card_id, "changed": true})
+        } else {
+            serde_json::json!({"card_id": row.card_id, "version": row.version})
+        })
+    })
+    .await
+    .ok()?
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_stream(
     state: Arc<AppState>,
     session: SseSession,
+    scope: EventScope,
+    start_seq: i64,
+    epoch: [u8; 16],
     mut events: broadcast::Receiver<CardEvent>,
     shutdown: watch::Receiver<bool>,
     tx: mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
     mut disconnect: tokio::sync::oneshot::Receiver<()>,
+    cancelled: Arc<AtomicBool>,
 ) {
-    // Initial comment flushes response headers immediately; it is not a data event.
     if tx
         .try_send(Ok(Frame::data(Bytes::from_static(b": connected\n\n"))))
         .is_err()
     {
+        cancelled.store(true, Ordering::SeqCst);
         return;
     }
     let mut revalidate = tokio::time::interval(SSE_REVALIDATION_INTERVAL);
@@ -214,48 +392,89 @@ async fn run_stream(
     let mut heartbeat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
-    loop {
-        if *shutdown.borrow() {
+    let mut safety = tokio::time::interval(SSE_SAFETY_POLL);
+    safety.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    safety.tick().await;
+    let key = match state.blind_key.clone() {
+        Some(key) => key,
+        None => {
+            cancelled.store(true, Ordering::SeqCst);
             return;
+        }
+    };
+    let mut last_seq = start_seq;
+    loop {
+        if *shutdown.borrow() || cancelled.load(Ordering::SeqCst) {
+            cancelled.store(true, Ordering::SeqCst);
+            return;
+        }
+        // Drain everything committed after last_seq in bounded pages, revalidating before each
+        // page/frame so a revoked session never receives another authorized frame.
+        loop {
+            if !revalidate_async(Arc::clone(&state), &session).await {
+                cancelled.store(true, Ordering::SeqCst);
+                return;
+            }
+            let Some(page) = load_event_page(&state, scope.clone(), last_seq).await else {
+                cancelled.store(true, Ordering::SeqCst);
+                return;
+            };
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                if *shutdown.borrow() || cancelled.load(Ordering::SeqCst) {
+                    cancelled.store(true, Ordering::SeqCst);
+                    return;
+                }
+                if !revalidate_async(Arc::clone(&state), &session).await {
+                    cancelled.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let Some(projection) = project_event(&state, Arc::clone(&key), row.clone()).await
+                else {
+                    cancelled.store(true, Ordering::SeqCst);
+                    return;
+                };
+                let token = match key.sse_cursor_token(&epoch, &scope.material(), &row.cursor_id) {
+                    Ok(token) => token,
+                    Err(_) => {
+                        cancelled.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                let frame = format!("id: {token}\ndata: {projection}\n\n");
+                if tx.try_send(Ok(Frame::data(Bytes::from(frame)))).is_err() {
+                    cancelled.store(true, Ordering::SeqCst);
+                    return;
+                }
+                last_seq = row.seq;
+                tokio::task::yield_now().await;
+            }
         }
         tokio::select! {
             biased;
-            // No separate `shutdown.changed()` branch: shutdown is observed by the top-of-loop
-            // check within the 200ms revalidation tick and by serve_connection closing the
-            // connection/body (disconnect signal); the select branch was redundant.
-            _ = &mut disconnect => return,
+            _ = &mut disconnect => {
+                cancelled.store(true, Ordering::SeqCst);
+                return;
+            }
             _ = revalidate.tick() => {
                 if !revalidate_async(Arc::clone(&state), &session).await {
+                    cancelled.store(true, Ordering::SeqCst);
                     return;
                 }
             }
             _ = heartbeat.tick() => {
                 if tx.try_send(Ok(Frame::data(Bytes::from_static(b": keepalive\n\n")))).is_err() {
+                    cancelled.store(true, Ordering::SeqCst);
                     return;
                 }
             }
+            _ = safety.tick() => {}
             received = events.recv() => {
-                match received {
-                    Ok(event) => {
-                        // Revalidate on event before forwarding: revoked/role-changed sessions
-                        // never receive another event; read-only check does not refresh idle.
-                        if !revalidate_async(Arc::clone(&state), &session).await {
-                            return;
-                        }
-                        let Some(frame) = projected_event_frame(&state, &event) else {
-                            return;
-                        };
-                        if tx.try_send(Ok(frame)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Slow client missed events and this stream has no replay: revalidate
-                        // and close rather than reporting stale state.
-                        return;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                }
+                // Wake/lag are only signals to reconsult the durable event log; never close or
+                // forward stale in-memory payloads on lag.
+                let _ = received;
             }
         }
     }
@@ -265,11 +484,8 @@ async fn run_stream(
 pub(crate) struct SseBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
     disconnect: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Held until the response body is actually dropped (connection closed or stream body
-    /// finished), so a slow/stopped client cannot free the SSE slot while still pinning a
-    /// connection slot through a blocked socket write.
+    cancelled: Arc<AtomicBool>,
     _sse_permit: OwnedSemaphorePermit,
-    /// Released with the body so per-user accounting matches the global SSE slot lifetime.
     _user_guard: SseUserGuard,
 }
 
@@ -279,10 +495,12 @@ impl SseBody {
         disconnect: tokio::sync::oneshot::Sender<()>,
         sse_permit: OwnedSemaphorePermit,
         user_guard: SseUserGuard,
+        cancelled: Arc<AtomicBool>,
     ) -> Self {
         Self {
             rx,
             disconnect: Some(disconnect),
+            cancelled,
             _sse_permit: sse_permit,
             _user_guard: user_guard,
         }
@@ -305,6 +523,9 @@ impl Body for SseBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Poll::Ready(None);
+        }
         self.rx.poll_recv(cx)
     }
 }
@@ -338,9 +559,6 @@ pub(crate) fn json_response(response: ApiResponse) -> hyper::Response<HttpRespon
         })
 }
 
-/// Signals the connection task when the stream task ends (including queue-full/Lagged/logout/
-/// revocation/expiry/shutdown/normal close) via Drop so the connection can flush briefly and
-/// then be forcibly dropped instead of leaving hyper blocked on a non-reading client forever.
 struct StreamEndSignal(Option<watch::Sender<bool>>);
 
 impl Drop for StreamEndSignal {
@@ -351,11 +569,12 @@ impl Drop for StreamEndSignal {
     }
 }
 
-/// Handle `GET /api/events`: acquire SSE slot first (no work on excess), then initial auth under
-/// admission, subscribe to the live hub, spawn the bounded streaming task and return SSE headers.
+/// Handle `GET /api/events`: acquire SSE slot first (no work on excess), then initial
+/// auth+query+cursor validation under admission (errors 400/401/403/410/503 before SSE headers),
+/// subscribe wake before reading head, spawn the durable replay/live stream.
 pub(crate) async fn handle_sse(
     state: Arc<AppState>,
-    wire: crate::api::WireRequest,
+    wire: WireRequest,
     shutdown: watch::Receiver<bool>,
     sse_active: Arc<AtomicBool>,
     sse_ended: watch::Sender<bool>,
@@ -406,16 +625,19 @@ pub(crate) async fn handle_sse(
             ));
         }
     };
+    // Subscribe wake BEFORE reading head/cursor from durable storage.
+    let events = state.events.subscribe();
     let now = crate::server::system_now_ms();
     let auth_state = Arc::clone(&state);
     let headers = wire.headers;
-    let auth_result = tokio::task::spawn_blocking(move || {
+    let query = wire.query;
+    let initial = tokio::task::spawn_blocking(move || {
         let _admission = admission;
-        authenticate_initial(&auth_state, &headers, now)
+        prepare_initial(&auth_state, &headers, query.as_deref(), now)
     })
     .await;
-    let session = match auth_result {
-        Ok(Ok(session)) => session,
+    let initial = match initial {
+        Ok(Ok(initial)) => initial,
         Ok(Err(response)) => return json_response(response),
         Err(_) => {
             return json_response(crate::server::api_error_response(
@@ -426,7 +648,7 @@ pub(crate) async fn handle_sse(
             ));
         }
     };
-    let user_guard = match state.sse_users.try_acquire(session.user_id()) {
+    let user_guard = match state.sse_users.try_acquire(initial.session.user_id()) {
         Some(guard) => guard,
         None => {
             drop(sse_permit);
@@ -438,23 +660,28 @@ pub(crate) async fn handle_sse(
             ));
         }
     };
-    let events = state.events.subscribe();
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_CHANNEL_CAPACITY);
     let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_task = Arc::clone(&cancelled);
     tokio::spawn(async move {
         let _ended = StreamEndSignal(Some(sse_ended));
         run_stream(
             Arc::clone(&state),
-            session,
+            initial.session,
+            initial.scope,
+            initial.start_seq,
+            initial.epoch,
             events,
             shutdown.clone(),
             tx,
             disconnect_rx,
+            cancelled_task,
         )
         .await;
     });
     sse_active.store(true, Ordering::SeqCst);
-    let body = SseBody::new(rx, disconnect_tx, sse_permit, user_guard).boxed();
+    let body = SseBody::new(rx, disconnect_tx, sse_permit, user_guard, cancelled).boxed();
     hyper::Response::builder()
         .status(hyper::StatusCode::OK)
         .header("content-type", "text/event-stream")
@@ -476,6 +703,46 @@ pub(crate) async fn handle_sse(
         })
 }
 
+/// `GET /api/events/head?cursor=...&repo=...`: cookie Read, same Host/Origin/scope validation as
+/// SSE; returns only `{requires_resnapshot: bool, cursor: <opaque head token>}` with no
+/// seq/version/head-count/repo identity numbers. Invalid/ahead/scope-conflict cursors return
+/// 400 `invalid_cursor` and epoch mismatch returns 410 `cursor_expired` (same statuses as SSE),
+/// so the client resnapshots atomically; valid cursors return 200 with requires_resnapshot=false.
+pub(crate) fn handle_head_sync(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    let _session = match authenticate_initial(state, &request.headers, now) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let (scope, cursor_token) = match parse_sse_query(request.query.as_deref()) {
+        Ok((scope, cursor)) => (scope, cursor),
+        Err(response) => return response,
+    };
+    let key = match key_for_sse(state) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let Ok(read) = state.store.read_view() else {
+        return error_response(503, "unavailable", "unavailable");
+    };
+    if let Some(token) = cursor_token {
+        if let Err(error) = cursor::validate_cursor(&read, key.as_ref(), &scope, &token) {
+            return cursor_error_response(error);
+        }
+    }
+    let head = match cursor::head_token(&read, key.as_ref(), &scope) {
+        Ok(token) => token,
+        Err(_) => return error_response(503, "unavailable", "unavailable"),
+    };
+    ApiResponse::json(
+        200,
+        serde_json::json!({
+            "requires_resnapshot": false,
+            "cursor": head,
+        })
+        .to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,7 +750,7 @@ mod tests {
     use crate::events::EventHub;
     use crate::hooks::NoopHooks;
     use crate::server::{system_now_ms, WorkerControl};
-    use patrol_auth::{hash_password, AdminKey, AuthService, UserRole};
+    use patrol_auth::{hash_password, AdminKey, AuthService};
     use patrol_store::{
         ActorContext, ActorKind as StoreActorKind, AuditRecord, NewFirstAdmin, Origin, Store,
         StoreConfig,
@@ -553,6 +820,7 @@ mod tests {
         let session_id = login.session().id.clone();
         let events = Arc::new(EventHub::new());
         let uid = std::fs::symlink_metadata(&state_dir).unwrap().uid();
+        let blind_key = Arc::new(BlindKey::ensure_in_state_dir(&state_dir, uid).unwrap());
         let engine = Arc::new(
             EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 5_000)
                 .unwrap()
@@ -569,7 +837,7 @@ mod tests {
             admission_timeout: Duration::from_millis(500),
             engine,
             worker: Arc::new(WorkerControl::new()),
-            blind_key: None,
+            blind_key: Some(blind_key),
             events,
             sse_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SSE_CONNECTIONS)),
             sse_users: Arc::new(SseUserLimits::new()),
@@ -590,8 +858,22 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (tx, mut rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_CHANNEL_CAPACITY);
         let (_disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
-        run_stream(state, session, receiver, shutdown_rx, tx, disconnect_rx).await;
-        drop(shutdown_tx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(run_stream(
+            Arc::clone(&state),
+            session,
+            EventScope::Global,
+            0,
+            [1u8; 16],
+            receiver,
+            shutdown_rx,
+            tx,
+            disconnect_rx,
+            cancelled,
+        ));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = shutdown_tx.send(true);
+        let _ = task.await;
         let mut frames = Vec::new();
         while let Ok(Ok(frame)) = rx.try_recv() {
             if let Ok(data) = frame.into_data() {
@@ -602,29 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn lagged_broadcast_closes_stream_without_forwarding_after_lag() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let now = system_now_ms();
-            let temp = TempState::new("lagged");
-            let (state, raw_session, _session_id) = test_app_state(&temp.root, now);
-            let receiver = state.events.subscribe();
-            for index in 0..(crate::events::CARD_EVENT_BUFFER + 1) {
-                state
-                    .events
-                    .publish(CardEvent::new(format!("card_lagged_{index}"), index as i64));
-            }
-            // Receiver is already lagged (>64 events queued); run_stream must close, not replay.
-            let frames = run_event_check(Arc::clone(&state), raw_session, receiver).await;
-            assert_eq!(frames, vec![b": connected\n\n".to_vec()]);
-        });
-    }
-
-    #[test]
-    fn revalidation_before_forwarding_closes_revoked_session_without_sending_event() {
+    fn revoked_session_is_revalidated_before_any_replayed_or_live_frame() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -652,15 +912,142 @@ mod tests {
                 )
                 .unwrap();
             let receiver = state.events.subscribe();
-            state
-                .events
-                .publish(CardEvent::new("card_revoked_event", 7));
             let frames = run_event_check(Arc::clone(&state), raw_session, receiver).await;
             assert_eq!(
                 frames,
                 vec![b": connected\n\n".to_vec()],
-                "revoked session must be revalidated before any event is forwarded"
+                "revoked session must be revalidated before any replay/live frame"
             );
         });
+    }
+
+    #[test]
+    fn delayed_wake_or_lag_still_uses_durable_cursor_page() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let now = system_now_ms();
+            let temp = TempState::new("durable-lag");
+            let (state, raw_session, _session_id) = test_app_state(&temp.root, now);
+            let receiver = state.events.subscribe();
+            // Flood more broadcasts than hub capacity without committing DB rows; lag is only a
+            // wake signal and the stream still polls durable events from seq=0.
+            for index in 0..(crate::events::CARD_EVENT_BUFFER + 8) {
+                state
+                    .events
+                    .publish(CardEvent::new(format!("card_lag_{index}"), index as i64));
+            }
+            let frames = run_event_check(Arc::clone(&state), raw_session, receiver).await;
+            // It waits in durable poll after the initial comment instead of closing on lag.
+            assert_eq!(frames, vec![b": connected\n\n".to_vec()]);
+        });
+    }
+
+    #[test]
+    fn commit_without_wake_is_delivered_by_bounded_safety_poll() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let now = system_now_ms();
+            let temp = TempState::new("lost-wake");
+            let (state, raw_session, _session_id) = test_app_state(&temp.root, now);
+            let epoch = state.store.read_view().unwrap().stream_epoch().unwrap();
+            let receiver = state.events.subscribe();
+            let session = SseSession {
+                raw_token: SecretString::new(raw_session),
+                user_id: "u-admin".to_string(),
+                role: UserRole::Admin,
+            };
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (tx, mut rx) =
+                mpsc::channel::<Result<Frame<Bytes>, Infallible>>(SSE_CHANNEL_CAPACITY);
+            let (_disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let task = tokio::spawn(run_stream(
+                Arc::clone(&state),
+                session,
+                EventScope::Global,
+                0,
+                epoch,
+                receiver,
+                shutdown_rx,
+                tx,
+                disconnect_rx,
+                cancelled,
+            ));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            // Commit directly in the store without publishing any in-memory wake.
+            use patrol_store::{CardKind, NewCard};
+            let store = Arc::clone(&state.store);
+            let card_id = "card_lost_wake".to_string();
+            let card_id_for_write = card_id.clone();
+            store
+                .write(
+                    ActorContext::new("system", StoreActorKind::System, Origin::System),
+                    now + 1,
+                    move |txn| {
+                        let audit = AuditRecord::new("aud-lost-wake", "card.create", "card", "ok");
+                        let mut card =
+                            NewCard::new(card_id_for_write, "repo-wake", "WAKE1", CardKind::Card);
+                        card.title = "Wake".to_string();
+                        card.version = 0;
+                        txn.create_card(&audit, card)
+                    },
+                )
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut saw_event = false;
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(frame))) =
+                    tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+                {
+                    if let Ok(data) = frame.into_data() {
+                        let text = String::from_utf8_lossy(&data);
+                        if text.contains("data:") && text.contains(&card_id) {
+                            saw_event = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_event,
+                "durable commit without wake must arrive through bounded safety poll"
+            );
+            let _ = shutdown_tx.send(true);
+            let _ = task.await;
+        });
+    }
+
+    #[test]
+    fn cancelled_stream_body_drops_pending_frames() {
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
+        tx.try_send(Ok(Frame::data(Bytes::from_static(
+            b"id: stale\ndata: {\"card_id\":\"leak\",\"version\":1}\n\n",
+        ))))
+        .unwrap();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let limits = Arc::new(SseUserLimits::new());
+        let guard = limits.try_acquire("u-admin").unwrap();
+        let (disconnect_tx, _disconnect_rx) = tokio::sync::oneshot::channel();
+        let mut body = SseBody::new(
+            rx,
+            disconnect_tx,
+            permit,
+            guard,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let polled = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(
+            matches!(polled, Poll::Ready(None)),
+            "cancelled body must terminate and drop queued frames, got {polled:?}"
+        );
     }
 }
