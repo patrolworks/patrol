@@ -92,12 +92,15 @@ fn phc_for(password: &str) -> String {
 
 /// One shared fixture per scenario/test: 1 admin + 2 operators + 1 viewer.
 pub fn seed_users(state: &Path) {
-    let now = now_ms();
-    let store = Store::open(StoreConfig::new(state), now).expect("open seed store");
-    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
+    // Hash before acquiring the instance lock: Argon2 is the slow part of seeding and holding
+    // `patrol.lock` while parallel test threads spawn child processes lets a child briefly
+    // inherit the lock fd until exec, surfacing transient `StoreError::Locked` flakes in tests.
     let admin_phc = phc_for(ADMIN_PASSWORD);
     let operator_phc = phc_for(OPERATOR_PASSWORD);
     let viewer_phc = phc_for(VIEWER_PASSWORD);
+    let now = now_ms();
+    let store = Store::open(StoreConfig::new(state), now).expect("open seed store");
+    let actor = ActorContext::new("system", StoreActorKind::System, Origin::System);
     store
         .write(actor, now, move |txn| {
             txn.create_first_admin(
