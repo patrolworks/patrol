@@ -18,24 +18,31 @@ use patrol_store::{Store, StoreConfig, StoreError};
 use support::*;
 
 /// Deterministic barrier plugged into `ServerConfig::store_job_hook`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Barrier {
     entered: Arc<Mutex<usize>>,
+    entered_cv: Arc<Condvar>,
     released: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Barrier {
     fn new() -> Self {
-        Self::default()
+        Self {
+            entered: Arc::new(Mutex::new(0)),
+            entered_cv: Arc::new(Condvar::new()),
+            released: Arc::new((Mutex::new(false), Condvar::new())),
+        }
     }
 
     fn hook(&self) -> Arc<dyn Fn() + Send + Sync> {
         let entered = Arc::clone(&self.entered);
+        let entered_cv = Arc::clone(&self.entered_cv);
         let released = Arc::clone(&self.released);
         Arc::new(move || {
             let ordinal = {
                 let mut count = entered.lock().unwrap();
                 *count += 1;
+                entered_cv.notify_all();
                 *count
             };
             // Only the first admitted store job parks; follow-up requests (keepalive probes/late
@@ -59,12 +66,18 @@ impl Barrier {
 
     fn wait_entered(&self, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while *self.entered.lock().unwrap() < count {
+        let mut entered = self.entered.lock().unwrap();
+        while *entered < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
-                Instant::now() < deadline,
+                !remaining.is_zero(),
                 "blocking job never reached the barrier"
             );
-            std::thread::sleep(Duration::from_millis(5));
+            let (next, _) = self
+                .entered_cv
+                .wait_timeout(entered, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            entered = next;
         }
     }
 
@@ -100,23 +113,6 @@ fn run_async<F: std::future::Future>(future: F) -> F::Output {
 
 fn reopen(state: &std::path::Path) -> Result<Store, StoreError> {
     Store::open(StoreConfig::new(state), 1_700_000_000_000)
-}
-
-async fn wait_for_lock(state: &std::path::Path) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let probe = state.to_path_buf();
-        let result = tokio::task::spawn_blocking(move || reopen(&probe).map(drop))
-            .await
-            .expect("probe task");
-        match result {
-            Ok(()) => return,
-            Err(_) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(10)).await
-            }
-            Err(error) => panic!("lock never released: {error:?}"),
-        }
-    }
 }
 
 #[test]
@@ -179,16 +175,16 @@ fn shutdown_waits_for_admitted_store_job_before_releasing_lock() {
         let _ = client.await;
         let outcome = shutdown.await.expect("shutdown task");
         assert_eq!(outcome, ShutdownOutcome::Graceful);
-        wait_for_lock(&state).await;
+        reopen(&state).expect("graceful shutdown must release patrol.lock immediately");
     });
 }
 
 #[test]
 fn shutdown_reports_pending_when_grace_expires_and_never_claims_graceful() {
+    let dir = TestDir::new("r26-pending");
+    let state = dir.state();
+    seed_admin(&state);
     run_async(async {
-        let dir = TestDir::new("r26-pending");
-        let state = dir.state();
-        seed_admin(&state);
         let barrier = Barrier::new();
         let _barrier_guard = barrier.guard();
         let mut config = ServerConfig::new(&state, 0);
@@ -205,8 +201,10 @@ fn shutdown_reports_pending_when_grace_expires_and_never_claims_graceful() {
         assert!(matches!(reopen(&state), Err(StoreError::Locked)));
         barrier.release();
         let _ = client.await;
-        wait_for_lock(&state).await;
     });
+    // Dropping the runtime after the future returns waits for the admitted blocking job; only
+    // then is the lock guaranteed free (no lockfile polling/sleep oracle).
+    reopen(&state).expect("lock released after the admitted job completes");
 }
 
 #[test]
@@ -247,7 +245,7 @@ fn shutdown_closes_open_sse_stream_and_releases_lock() {
         );
         let outcome = server.shutdown().await;
         assert_eq!(outcome, ShutdownOutcome::Graceful);
-        wait_for_lock(&state).await;
+        reopen(&state).expect("SSE shutdown must release patrol.lock immediately");
         let mut sink = [0u8; 64];
         let _ = std::io::Read::read(&mut stream, &mut sink);
     });
@@ -311,6 +309,7 @@ fn shutdown_refuses_new_work_while_draining() {
         barrier.release();
         assert_eq!(client.await.unwrap().status, 200);
         assert_eq!(shutdown.await.unwrap(), ShutdownOutcome::Graceful);
+        reopen(&state).expect("shutdown after refuse must release patrol.lock immediately");
     });
 }
 
@@ -335,16 +334,16 @@ fn shutdown_releases_lock_with_idle_keepalive_connection() {
         let read = std::io::Read::read(&mut stream, &mut buffer).unwrap();
         assert!(read > 0, "health response");
         assert_eq!(server.shutdown().await, ShutdownOutcome::Graceful);
-        wait_for_lock(&state).await;
+        reopen(&state).expect("keepalive shutdown must release patrol.lock immediately");
     });
 }
 
 #[test]
 fn drop_without_shutdown_does_not_hang_and_releases_lock() {
+    let dir = TestDir::new("r26-drop");
+    let state = dir.state();
+    seed_admin(&state);
     run_async(async {
-        let dir = TestDir::new("r26-drop");
-        let state = dir.state();
-        seed_admin(&state);
         let server = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr = server.local_addr();
         let response =
@@ -358,8 +357,8 @@ fn drop_without_shutdown_does_not_hang_and_releases_lock() {
             started.elapsed() < Duration::from_secs(10),
             "Drop must stay bounded"
         );
-        wait_for_lock(&state).await;
     });
+    reopen(&state).expect("dropping the server/runtime must release patrol.lock");
 }
 
 #[test]
@@ -382,7 +381,7 @@ fn sequential_shutdowns_after_requests_never_leak_the_lock() {
             assert_eq!(board.status, 200, "round {round}");
             assert_eq!(login.status, 200, "round {round}: {}", login.body_text());
             assert_eq!(server.shutdown().await, ShutdownOutcome::Graceful);
-            wait_for_lock(&state).await;
+            reopen(&state).expect("sequential shutdown must release patrol.lock immediately");
         }
     });
 }
