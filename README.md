@@ -151,7 +151,7 @@ the HTTP layer must retry/translate it.
   `patrol.db`/`patrol.lock` and never create missing state directories, databases, locks or files.
 - `patrol doctor --state-dir <DIR> [--token-file <PATH>]` — prints the local-trusted runtime text
   (`runtime: local-trusted`, `same-uid`, `sandbox`, `readable-by-local-agent: database, token files,
-  admin.key, blind.key`), warns that loopback HTTP is not TLS, cookies are visible to other local
+  admin.key, blind.key, trace_export.key`, then `trace_export_key: ok|absent|invalid`), warns that loopback HTTP is not TLS, cookies are visible to other local
   ports/services and loopback is not authentication, and validates 0700 state/backups/fake-effects
   directories and 0600 database/store/token/admin.key/blind.key/backup/fake-effect files (no
   symlinks, no hardlinks; a present `blind.key` must be a 32-byte regular single-link owner-only
@@ -568,3 +568,12 @@ the engine dependency allowlist (`patrol-kernel`, `patrol-contracts`, `hmac = "=
 `sha2 = "=0.10.9"`), forbidden directions/imports/unsafe and acyclic workspace graph offline in the
 normal test run, with synthetic mutants. No behavior/schema/dependency/frozen/`.github` changes;
 R2.7.2 remains a later incremental card decided in R3.1.
+
+### R6.3.2 trace/1 exporter (`patrol.v1` profile)
+
+See `docs/R6.3.2.md` and `docs/OPERATIONS.md`. The daemon exports only durable `public` card events
+(captured in the same `WriteTxn`, handed off after commit) as `trace/1` NDJSON to a loopback trace
+receiver configured in `<state>/trace_export.json`; ids are HMAC pseudonyms from
+`<state>/trace_export.key` (`patrol trace-key rotate --state-dir <DIR>`), stats are at
+`GET /api/trace/stats`, bundles are `patrol-bundle-v3` (v2 still restorable). Rework reveals are now
+`public`. No schema, migration or dependency change.

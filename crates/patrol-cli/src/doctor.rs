@@ -12,7 +12,7 @@ pub const LOCAL_TRUSTED_LINES: [&str; 7] = [
     "runtime: local-trusted",
     "same-uid: the daemon and the operators share one OS account",
     "sandbox: the worktree and this process are not a sandbox",
-    "readable-by-local-agent: database, token files, admin.key, blind.key",
+    "readable-by-local-agent: database, token files, admin.key, blind.key, trace_export.key",
     "http: loopback HTTP is not TLS",
     "cookie: session cookies are visible to other local ports and services on the same host",
     "loopback: loopback is not authentication",
@@ -57,6 +57,19 @@ pub fn run_doctor(
             }
         }
     }
+    // R6.3.2: export key state without secrets (fingerprint only); absence or invalidity only
+    // disables export, so it is reported rather than failing the doctor.
+    let trace_line = match patrol_server::trace::TraceKey::status(state_dir, euid) {
+        patrol_server::trace::TraceKeyStatus::Ok(kid) => format!("trace_export_key: ok {kid}"),
+        patrol_server::trace::TraceKeyStatus::Absent => {
+            "trace_export_key: absent (export disabled until trace-key rotate)".to_string()
+        }
+        patrol_server::trace::TraceKeyStatus::Invalid(reason) => {
+            format!("trace_export_key: invalid {reason} (export disabled; fail-closed)")
+        }
+    };
+    writeln!(out, "{trace_line}")
+        .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
     writeln!(out, "permissions: ok")
         .map_err(|_| CliError::Failed("cannot write doctor output".to_string()))?;
     Ok(())
@@ -306,6 +319,8 @@ fn validate_state_permissions(
             "patrol.db" => "database",
             "admin.key" => "admin.key",
             "blind.key" => "blind.key",
+            "trace_export.key" => "trace_export.key",
+            "trace_export.json" => "trace_export.json",
             "patrol.db-wal" | "patrol.db-shm" | "patrol.lock" => "store file",
             _ => "token/state file",
         };

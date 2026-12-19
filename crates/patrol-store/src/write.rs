@@ -95,7 +95,7 @@ fn validate_attempt_and_retry(
     Ok(())
 }
 
-fn fetch_card(conn: &Connection, id: &str) -> Result<Option<Card>, StoreError> {
+pub(crate) fn fetch_card(conn: &Connection, id: &str) -> Result<Option<Card>, StoreError> {
     crate::read::query_optional(
         conn,
         &format!("SELECT {CARD_COLUMNS} FROM cards WHERE id = ?1"),
@@ -412,6 +412,21 @@ impl WriteTxn<'_> {
             kind,
         });
         Ok(())
+    }
+
+    /// R6.3.2 A1: phase of a `spec-multi-v1` card in this transaction (blind round open, latest
+    /// revealed attempt, public rework count). Non-spec cards report the default (not blind).
+    pub fn spec_round_phase(
+        &self,
+        card_id: &str,
+    ) -> Result<crate::public_capture::SpecRoundPhase, StoreError> {
+        self.ensure_readable()?;
+        let card = fetch_card(self.conn, card_id)?
+            .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
+        if card.workflow.as_deref() != Some(crate::public_capture::SPEC_WORKFLOW) {
+            return Ok(crate::public_capture::SpecRoundPhase::default());
+        }
+        crate::public_capture::spec_round_phase(self.conn, card_id)
     }
 
     pub fn event_head(&self, repo: Option<&str>) -> Result<Option<CardEventRecord>, StoreError> {
@@ -1190,11 +1205,8 @@ impl WriteTxn<'_> {
             if let Some(card_id) = input.card_id.as_deref() {
                 let card = fetch_card(self.conn, card_id)?
                     .ok_or_else(|| StoreError::NotFound("card".to_string()))?;
-                let visibility = if card.workflow.as_deref() == Some("spec-multi-v1") {
-                    CardEventVisibility::BlindPublic
-                } else {
-                    CardEventVisibility::Public
-                };
+                // R6.3.2 A1: spec cards are blind only while their latest round is open.
+                let visibility = crate::public_capture::phase_visibility(self.conn, &card.id)?;
                 self.append_public_card_event(
                     &card.id,
                     visibility,
@@ -3239,6 +3251,10 @@ impl Store {
         actor.validate()?;
         let state_dir_effect = self.state_dir.clone();
         let uid_effect = self.uid;
+        // R6.3.2 A2: the tap (if any) is sampled once per transaction; public projections are
+        // materialized after the flush inside this transaction and handed off only after COMMIT.
+        let tap = self.public_tap.current();
+        let tap_counter = std::sync::Arc::clone(&self.public_tap);
         self.run_writer(move |conn| {
             if !conn.is_autocommit() {
                 return Err(StoreError::Database(
@@ -3265,12 +3281,35 @@ impl Store {
                         let _ = conn.execute_batch("ROLLBACK");
                         return Err(StoreError::TransactionFailed);
                     }
-                    if let Err(error) = flush_pending_events(conn, now, &pending_events) {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        return Err(error);
-                    }
+                    let records = match flush_pending_events(conn, now, &pending_events) {
+                        Ok(records) => records,
+                        Err(error) => {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            return Err(error);
+                        }
+                    };
+                    let captures = match &tap {
+                        Some(_) => match crate::public_capture::capture_public(conn, &records) {
+                            Ok(captures) => captures,
+                            Err(error) => {
+                                let _ = conn.execute_batch("ROLLBACK");
+                                return Err(error);
+                            }
+                        },
+                        None => Vec::new(),
+                    };
                     match conn.execute_batch("COMMIT") {
-                        Ok(()) => Ok(value),
+                        Ok(()) => {
+                            // Post-commit, non-blocking hand-off; a crash before this point loses
+                            // the capture (declared loss, never re-scanned).
+                            if let Some(sender) = &tap {
+                                let dropped = crate::public_capture::offer(sender, captures);
+                                if dropped > 0 {
+                                    tap_counter.add_dropped(dropped);
+                                }
+                            }
+                            Ok(value)
+                        }
                         Err(error) => {
                             let _ = conn.execute_batch("ROLLBACK");
                             Err(map_sqlite(error))

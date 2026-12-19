@@ -808,7 +808,7 @@ fn expected_ledger(
     Ok((bytes, ledger))
 }
 
-fn extract_json_u64(content: &[u8], field: &str) -> Option<i64> {
+pub(crate) fn extract_json_u64(content: &[u8], field: &str) -> Option<i64> {
     // Artifacts in this store are internally generated closed JSON; parse the quoted field key
     // with optional whitespace around `:` and require a complete non-negative integer token
     // followed by a JSON delimiter (comma/closing brace/whitespace).
@@ -949,11 +949,8 @@ fn update_outbox_uncertain_txn(
             if changed_card != 1 {
                 return Err(conflict("card_version_mismatch"));
             }
-            let visibility = if card.workflow.as_deref() == Some("spec-multi-v1") {
-                crate::model::CardEventVisibility::BlindPublic
-            } else {
-                crate::model::CardEventVisibility::Public
-            };
+            // R6.3.2 A1: blind only while the spec card's latest round is open.
+            let visibility = crate::public_capture::phase_visibility(txn.conn, &card.id)?;
             txn.append_public_card_event(
                 &card.id,
                 visibility,
@@ -1850,9 +1847,12 @@ impl WriteTxn<'_> {
                         if changed_card != 1 {
                             return Err(conflict("evidence_insufficient"));
                         }
+                        // R6.3.2 A1: the retry only targets an active (undecided) round, so the
+                        // phase predicate classifies it as blind; it never guesses from the action.
+                        let visibility = crate::public_capture::phase_visibility(txn.conn, &card.id)?;
                         txn.append_public_card_event(
                             &card.id,
-                            crate::model::CardEventVisibility::BlindPublic,
+                            visibility,
                             crate::model::CardEventKind::StateTransition,
                         )?;
                     }

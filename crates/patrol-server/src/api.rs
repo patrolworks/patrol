@@ -176,6 +176,7 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
             handle_spec_audit(state, &request, now)
         }
         ("GET", "/api/board") => handle_board(state, &request, now),
+        ("GET", "/api/trace/stats") => handle_trace_stats(state, &request, now),
         ("GET", path) if path.starts_with("/api/cards/") => handle_show_card(state, &request, now),
         ("POST", path) if path.starts_with("/api/auth/tokens/") => {
             handle_token_revoke_path(state, &request, now)
@@ -198,6 +199,7 @@ pub(crate) fn handle_sync(state: &AppState, request: WireRequest, now: i64) -> A
                     | "/api/auth/tokens/revoke-all"
                     | "/api/cards"
                     | "/api/board"
+                    | "/api/trace/stats"
                     | "/api/events"
                     | "/api/events/head"
             ) || request.path.starts_with("/api/cards/")
@@ -655,6 +657,29 @@ fn token_dto(token: &StoreToken) -> Value {
 }
 
 // ---------------- health ----------------
+
+fn trace_refusal(refusal: crate::trace::TraceRefusal) -> ApiResponse {
+    json_value(
+        503,
+        serde_json::json!({"error": {
+            "code": "trace_unavailable",
+            "message": "trace export is required but not ready",
+            "reason": refusal.0,
+        }}),
+    )
+}
+
+/// `GET /api/trace/stats`: authenticated, counts and fixed labels only (no ids, values, config
+/// or token).
+fn handle_trace_stats(state: &AppState, request: &WireRequest, now: i64) -> ApiResponse {
+    if let Err(response) = authenticate_any(state, &request.headers, now, false) {
+        return response;
+    }
+    json_value(
+        200,
+        state.trace.stats_json(state.store.public_tap_dropped()),
+    )
+}
 
 fn handle_health(state: &AppState, request: &WireRequest) -> ApiResponse {
     if let Err(error) = validated_host(&request.headers, state.port) {
@@ -3359,6 +3384,11 @@ fn handle_launch_card(
         Ok(auth) => auth,
         Err(response) => return response,
     };
+    // R6.3.2: `trace.required=true` gates the real admission of start/retry (capabilities +
+    // fresh authenticated preflight), before any transaction; never per post-commit event.
+    if let Err(refusal) = state.trace.admit() {
+        return trace_refusal(refusal);
+    }
     if let Err(response) = require_json_content_type(&request.headers) {
         return response;
     }
@@ -3781,6 +3811,11 @@ fn handle_spec_launch(
         Ok(auth) => auth,
         Err(response) => return response,
     };
+    // R6.3.2: `trace.required=true` gates the real admission of start/retry (capabilities +
+    // fresh authenticated preflight), before any transaction; never per post-commit event.
+    if let Err(refusal) = state.trace.admit() {
+        return trace_refusal(refusal);
+    }
     if let Err(response) = require_json_content_type(&request.headers) {
         return response;
     }

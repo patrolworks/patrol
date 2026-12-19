@@ -501,7 +501,11 @@ pub fn restore_backup(
 
 // ---------------- R2.1.3 offline bundle backup/restore ----------------
 
-const BUNDLE_FORMAT: &str = "patrol-bundle-v2";
+/// Current bundle format written by `backup_bundle` (R6.3.2: adds the optional
+/// `trace_export.key`). Restore accepts this format and the previous `patrol-bundle-v2`.
+const BUNDLE_FORMAT: &str = "patrol-bundle-v3";
+/// File name of the separate trace export key inside the state dir and the bundle.
+pub const TRACE_KEY_FILENAME: &str = "trace_export.key";
 const BUNDLE_SCHEMA_VERSION: i64 = 1;
 const MAX_BUNDLE_EVIDENCE: usize = 4096;
 const MAX_BUNDLE_EVIDENCE_BYTES: u64 = 64 * 1024;
@@ -524,6 +528,9 @@ pub struct BundleRestoreInput {
     pub key_fingerprint: String,
     pub key_id: String,
     pub evidence_files: Vec<(PathBuf, String)>,
+    /// R6.3.2: `trace_export.key` from a v3 bundle (`None` for v2 or a v3 bundle without it:
+    /// export stays disabled until an explicit rotation; no key is ever generated here).
+    pub trace_key_file: Option<PathBuf>,
 }
 
 /// Crash-phase hooks for deterministic bundle restore tests.
@@ -747,9 +754,17 @@ impl crate::Store {
         key_bytes: &[u8],
         key_fingerprint: &str,
         key_id: &str,
+        trace_key: Option<&[u8]>,
     ) -> Result<BundleBackupReport, StoreError> {
         if key_bytes.len() != 32 || key_bytes.iter().all(|b| *b == 0) {
             return Err(StoreError::BackupFailed("blind key invalid".to_string()));
+        }
+        if let Some(trace) = trace_key {
+            if trace.len() != 32 || trace.iter().all(|b| *b == 0) || trace == key_bytes {
+                return Err(StoreError::BackupFailed(
+                    "trace export key invalid".to_string(),
+                ));
+            }
         }
         if key_fingerprint.len() != 16
             || !key_fingerprint
@@ -847,6 +862,9 @@ impl crate::Store {
             })?;
             let (schema_version, rows) = snapshot;
             write_new_0600(&staging.join("blind.key"), key_bytes)?;
+            if let Some(trace) = trace_key {
+                write_new_0600(&staging.join(TRACE_KEY_FILENAME), trace)?;
+            }
             let evidence_dir = staging.join("evidence");
             let mut eb = DirBuilder::new();
             eb.mode(0o700);
@@ -963,8 +981,16 @@ impl crate::Store {
             for (name, present) in &refs_present {
                 refs_entries.push(format!("{{\"ref\":\"{name}\",\"present\":{present}}}"));
             }
+            let trace_entry = match trace_key {
+                Some(trace) => format!(
+                    "{{\"file\":\"{TRACE_KEY_FILENAME}\",\"sha256\":\"{}\",\"size\":{}}}",
+                    crate::write::sha256_hex(trace),
+                    trace.len()
+                ),
+                None => "null".to_string(),
+            };
             let manifest = format!(
-                "{{\"format\":\"{BUNDLE_FORMAT}\",\"schema_version\":{BUNDLE_SCHEMA_VERSION},\"database\":{{\"file\":\"patrol.db\",\"sha256\":\"{db_sha}\",\"size\":{},\"schema_version\":{schema_version}}},\"key\":{{\"file\":\"blind.key\",\"sha256\":\"{key_sha}\",\"size\":{},\"kid\":\"{key_id}\",\"fingerprint\":\"{key_fingerprint}\"}},\"evidence\":[{}],\"refs\":[{}]}}",
+                "{{\"format\":\"{BUNDLE_FORMAT}\",\"schema_version\":{BUNDLE_SCHEMA_VERSION},\"database\":{{\"file\":\"patrol.db\",\"sha256\":\"{db_sha}\",\"size\":{},\"schema_version\":{schema_version}}},\"key\":{{\"file\":\"blind.key\",\"sha256\":\"{key_sha}\",\"size\":{},\"kid\":\"{key_id}\",\"fingerprint\":\"{key_fingerprint}\"}},\"trace_key\":{trace_entry},\"evidence\":[{}],\"refs\":[{}]}}",
                 db_bytes.len(),
                 key_bytes.len(),
                 evidence_entries.join(","),
@@ -978,7 +1004,7 @@ impl crate::Store {
             fs::rename(&staging, &destination_abs).map_err(StoreError::Io)?;
             sync_dir(parent)?;
             let evidence_count = evidence_entries.len();
-            let files = 3 + evidence_count;
+            let files = 3 + usize::from(trace_key.is_some()) + evidence_count;
             let report = BundleBackupReport {
                 schema_version,
                 files,
@@ -1307,6 +1333,7 @@ where
         || fs::symlink_metadata(target_dir.join(security::RESTORE_PENDING_FILENAME)).is_ok()
         || fs::symlink_metadata(target_dir.join(crate::effect::EFFECTS_DIRNAME)).is_ok()
         || fs::symlink_metadata(target_dir.join("blind.key")).is_ok()
+        || fs::symlink_metadata(target_dir.join(TRACE_KEY_FILENAME)).is_ok()
     {
         return Err(StoreError::RestoreDestinationNotEmpty);
     }
@@ -1391,8 +1418,37 @@ where
             ));
         }
         let key_write = write_new_0600(&target_dir.join("blind.key"), &key_bytes);
+        if let Err(error) = key_write {
+            key_bytes.fill(0);
+            return Err(error);
+        }
+        if let Some(trace_path) = &input.trace_key_file {
+            // R6.3.2: install the separate export key inside the same pending-marker window.
+            let trace_result = read_bounded_regular(trace_path, uid, 32);
+            let mut trace_bytes = match trace_result {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    key_bytes.fill(0);
+                    return Err(error);
+                }
+            };
+            let invalid = trace_bytes.len() != 32
+                || trace_bytes.iter().all(|b| *b == 0)
+                || trace_bytes == key_bytes;
+            let trace_write = if invalid {
+                Err(StoreError::RestoreInvalidBackup(
+                    "trace export key invalid".to_string(),
+                ))
+            } else {
+                write_new_0600(&target_dir.join(TRACE_KEY_FILENAME), &trace_bytes)
+            };
+            trace_bytes.fill(0);
+            if let Err(error) = trace_write {
+                key_bytes.fill(0);
+                return Err(error);
+            }
+        }
         key_bytes.fill(0);
-        key_write?;
         sync_dir(&target_dir)?;
         hook(BundleRestorePhase::AfterKeyInstall, &target_dir, &staging)?;
         let effects_dir = target_dir.join(crate::effect::EFFECTS_DIRNAME);

@@ -19,6 +19,7 @@ pub mod projection;
 mod server;
 pub mod spec;
 mod sse;
+pub mod trace;
 mod wire;
 pub mod witness;
 

@@ -29,7 +29,17 @@ pub struct SpecEventDecision {
 /// Pure classification of spec card actions. Internal blind mutations (`spec.score`,
 /// `admin.quota`) return `None`: `cards.version` may advance without an event, and clients never
 /// infer state from version gaps.
-pub fn classify_card_update_event(action: &str) -> Option<SpecEventDecision> {
+///
+/// R6.3.2 A1 (classification by phase): `blind_round_open` is the shell's answer to "does the
+/// card's latest spec round still lack its decision artifact?" evaluated inside the same
+/// `WriteTxn`. `card.unblock` is `blind_public` only while that blind round is open and `public`
+/// after the reveal; `spec.decision.rework` is always emitted right after the round-N decision was
+/// revealed in the same transaction, so it is a public reveal (the next blind round has no public
+/// event of its own until its barrier/decision).
+pub fn classify_card_update_event(
+    action: &str,
+    blind_round_open: bool,
+) -> Option<SpecEventDecision> {
     use SpecEventKind::{Barrier, Collective, Reveal, StateTransition};
     use SpecEventVisibility::{BlindPublic, Public};
     match action {
@@ -43,11 +53,15 @@ pub fn classify_card_update_event(action: &str) -> Option<SpecEventDecision> {
             kind: Reveal,
         }),
         "spec.decision.rework" => Some(SpecEventDecision {
-            visibility: BlindPublic,
+            visibility: Public,
             kind: Reveal,
         }),
         "card.unblock" => Some(SpecEventDecision {
-            visibility: BlindPublic,
+            visibility: if blind_round_open {
+                BlindPublic
+            } else {
+                Public
+            },
             kind: StateTransition,
         }),
         "card.stop" => Some(SpecEventDecision {
@@ -177,30 +191,37 @@ mod tests {
 
     #[test]
     fn card_update_event_classification_preserves_blind_and_public_policy() {
-        for action in ["spec.score", "admin.quota"] {
-            assert_eq!(classify_card_update_event(action), None);
+        for open in [true, false] {
+            for action in ["spec.score", "admin.quota"] {
+                assert_eq!(classify_card_update_event(action, open), None);
+            }
+            let barrier = classify_card_update_event("spec.barrier", open).unwrap();
+            assert_eq!(barrier.visibility, SpecEventVisibility::BlindPublic);
+            assert_eq!(barrier.kind, SpecEventKind::Barrier);
+            let reveal = classify_card_update_event("spec.decision", open).unwrap();
+            assert_eq!(reveal.visibility, SpecEventVisibility::Public);
+            assert_eq!(reveal.kind, SpecEventKind::Reveal);
+            // A1: rework is the public reveal of round N (never blind).
+            let rework = classify_card_update_event("spec.decision.rework", open).unwrap();
+            assert_eq!(rework.visibility, SpecEventVisibility::Public);
+            assert_eq!(rework.kind, SpecEventKind::Reveal);
+            let stop = classify_card_update_event("card.stop", open).unwrap();
+            assert_eq!(stop.visibility, SpecEventVisibility::Public);
+            assert_eq!(stop.kind, SpecEventKind::StateTransition);
+            let approve = classify_card_update_event("card.approve", open).unwrap();
+            assert_eq!(approve.visibility, SpecEventVisibility::Public);
+            assert_eq!(approve.kind, SpecEventKind::Collective);
+            let other = classify_card_update_event("card.start", open).unwrap();
+            assert_eq!(other.visibility, SpecEventVisibility::Public);
+            assert_eq!(other.kind, SpecEventKind::StateTransition);
         }
-        let barrier = classify_card_update_event("spec.barrier").unwrap();
-        assert_eq!(barrier.visibility, SpecEventVisibility::BlindPublic);
-        assert_eq!(barrier.kind, SpecEventKind::Barrier);
-        let reveal = classify_card_update_event("spec.decision").unwrap();
-        assert_eq!(reveal.visibility, SpecEventVisibility::Public);
-        assert_eq!(reveal.kind, SpecEventKind::Reveal);
-        let rework = classify_card_update_event("spec.decision.rework").unwrap();
-        assert_eq!(rework.visibility, SpecEventVisibility::BlindPublic);
-        assert_eq!(rework.kind, SpecEventKind::Reveal);
-        let unblock = classify_card_update_event("card.unblock").unwrap();
-        assert_eq!(unblock.visibility, SpecEventVisibility::BlindPublic);
-        assert_eq!(unblock.kind, SpecEventKind::StateTransition);
-        let stop = classify_card_update_event("card.stop").unwrap();
-        assert_eq!(stop.visibility, SpecEventVisibility::Public);
-        assert_eq!(stop.kind, SpecEventKind::StateTransition);
-        let approve = classify_card_update_event("card.approve").unwrap();
-        assert_eq!(approve.visibility, SpecEventVisibility::Public);
-        assert_eq!(approve.kind, SpecEventKind::Collective);
-        let other = classify_card_update_event("card.start").unwrap();
-        assert_eq!(other.visibility, SpecEventVisibility::Public);
-        assert_eq!(other.kind, SpecEventKind::StateTransition);
+        // A1: unblock follows the phase of the card's latest round.
+        let blind = classify_card_update_event("card.unblock", true).unwrap();
+        assert_eq!(blind.visibility, SpecEventVisibility::BlindPublic);
+        assert_eq!(blind.kind, SpecEventKind::StateTransition);
+        let public = classify_card_update_event("card.unblock", false).unwrap();
+        assert_eq!(public.visibility, SpecEventVisibility::Public);
+        assert_eq!(public.kind, SpecEventKind::StateTransition);
     }
 
     #[test]

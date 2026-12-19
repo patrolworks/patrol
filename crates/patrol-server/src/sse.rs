@@ -885,6 +885,7 @@ mod tests {
             max_readers: 4,
             store_job_hook: None,
             sse_stream_hook: None,
+            trace: Arc::new(crate::trace::TraceRuntime::unconfigured()),
         });
         (state, raw_session, session_id)
     }
