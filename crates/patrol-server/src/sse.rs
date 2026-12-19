@@ -163,6 +163,9 @@ pub(crate) fn authenticate_initial(
 }
 
 async fn revalidate_async(state: Arc<AppState>, session: &SseSession) -> bool {
+    if state.shutdown.is_closed() {
+        return false;
+    }
     let Ok(Ok(permit)) = tokio::time::timeout(
         state.admission_timeout,
         state.job_semaphore.clone().acquire_owned(),
@@ -179,8 +182,13 @@ async fn revalidate_async(state: Arc<AppState>, session: &SseSession) -> bool {
     let now = crate::server::system_now_ms();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        auth.revalidate_sse_session(&store, raw.expose(), &user_id, role, now)
-            .is_ok()
+        let valid = auth
+            .revalidate_sse_session(&store, raw.expose(), &user_id, role, now)
+            .is_ok();
+        // Release the store handle while the permit is still held: a free permit proves the
+        // store clone is gone.
+        drop(store);
+        valid
     })
     .await
     .unwrap_or(false)
@@ -313,6 +321,9 @@ async fn load_event_page(
     scope: EventScope,
     after_seq: i64,
 ) -> Option<Vec<CardEventRecord>> {
+    if state.shutdown.is_closed() {
+        return None;
+    }
     let permit = tokio::time::timeout(
         state.admission_timeout,
         state.job_semaphore.clone().acquire_owned(),
@@ -323,9 +334,12 @@ async fn load_event_page(
     let store = Arc::clone(&state.store);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let read = store.read_view().ok()?;
-        read.events_after(after_seq, scope.repo(), SSE_PAGE_LIMIT)
-            .ok()
+        let page = store.read_view().ok().and_then(|read| {
+            read.events_after(after_seq, scope.repo(), SSE_PAGE_LIMIT)
+                .ok()
+        });
+        drop(store);
+        page
     })
     .await
     .ok()?
@@ -336,6 +350,9 @@ async fn project_event(
     key: Arc<BlindKey>,
     row: CardEventRecord,
 ) -> Option<serde_json::Value> {
+    if state.shutdown.is_closed() {
+        return None;
+    }
     let permit = tokio::time::timeout(
         state.admission_timeout,
         state.job_semaphore.clone().acquire_owned(),
@@ -590,12 +607,12 @@ pub(crate) async fn handle_sse(
             ));
         }
     };
-    if *shutdown.borrow() {
+    if *shutdown.borrow() || state.shutdown.is_closed() {
         drop(sse_permit);
         return json_response(crate::server::api_error_response(
             503,
-            "unavailable",
-            "server shutting down",
+            "shutting_down",
+            "server is shutting down",
             Some(("retry-after", "1".to_string())),
         ));
     }
@@ -633,7 +650,9 @@ pub(crate) async fn handle_sse(
     let query = wire.query;
     let initial = tokio::task::spawn_blocking(move || {
         let _admission = admission;
-        prepare_initial(&auth_state, &headers, query.as_deref(), now)
+        let prepared = prepare_initial(&auth_state, &headers, query.as_deref(), now);
+        drop(auth_state);
+        prepared
     })
     .await;
     let initial = match initial {
@@ -664,7 +683,19 @@ pub(crate) async fn handle_sse(
     let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancelled_task = Arc::clone(&cancelled);
+    // The stream outlives this handler; admit it through the shutdown gate so a shutdown waits
+    // for it (and its store handles) instead of aborting it unobserved.
+    let Some(tracked) = state.shutdown.enter() else {
+        drop(sse_permit);
+        return json_response(crate::server::api_error_response(
+            503,
+            "shutting_down",
+            "server is shutting down",
+            Some(("retry-after", "1".to_string())),
+        ));
+    };
     tokio::spawn(async move {
+        let _tracked = tracked;
         let _ended = StreamEndSignal(Some(sse_ended));
         run_stream(
             Arc::clone(&state),
@@ -841,6 +872,9 @@ mod tests {
             events,
             sse_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SSE_CONNECTIONS)),
             sse_users: Arc::new(SseUserLimits::new()),
+            shutdown: crate::server::ShutdownGate::test_gate(),
+            max_readers: 4,
+            store_job_hook: None,
         });
         (state, raw_session, session_id)
     }

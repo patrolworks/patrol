@@ -120,12 +120,22 @@ async fn main() -> ExitCode {
     if writeln!(io::stdout(), "patrol-server listening on {url}").is_err()
         || io::stdout().flush().is_err()
     {
-        server.shutdown().await;
+        let _ = server.shutdown().await;
         return ExitCode::from(1);
     }
     wait_for_signal().await;
-    server.shutdown().await;
-    ExitCode::SUCCESS
+    let outcome = server.shutdown().await;
+    if outcome.is_graceful() {
+        ExitCode::SUCCESS
+    } else {
+        // Honest failure: admitted work (a blocking job, SSE stream or engine step) is still
+        // alive, so `patrol.lock` may still be held. Never report a graceful shutdown here.
+        let _ = writeln!(
+            io::stderr(),
+            "warning: shutdown {outcome:?}: admitted work did not finish; the store lock may still be held"
+        );
+        ExitCode::from(3)
+    }
 }
 
 async fn wait_for_signal() {

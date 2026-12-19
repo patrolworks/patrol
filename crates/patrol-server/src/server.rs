@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -49,6 +49,11 @@ pub const MAX_BOARD_LIMIT: usize = 100;
 /// Maximum simultaneous HTTP connections accepted. Connections above the limit are accepted and
 /// closed immediately without spawning request work; permits are released when connections end.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Default grace period a graceful shutdown may take before it reports `Pending`. The store
+/// lock is only claimed released when every admitted job finished inside this bound.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// Bounded window for hyper to flush an already closed connection during shutdown.
+const CONNECTION_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default bounded wait for an admission slot before returning 503 with `Retry-After`.
 /// Must stay below both `DEFAULT_CONNECTION_TIMEOUT` (after header/body reads) and the CLI's
 /// 10-second request budget so the 503 + Retry-After response reaches the client.
@@ -78,6 +83,100 @@ impl BindAddr {
     }
 }
 
+/// Result of a shutdown attempt. Only `Graceful` means every admitted job finished and the
+/// `patrol.lock`/store handle was released before the call returned; `Pending`/`Failed` are
+/// honest "the lock may still be held" outcomes and the caller must not claim otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// All admitted work finished inside the grace period and the store handle was dropped.
+    Graceful,
+    /// Admitted work (a blocking job, SSE stream or worker step) is still alive.
+    Pending,
+    /// The accept task had to be aborted; its state drop could not be awaited.
+    Failed,
+}
+
+impl ShutdownOutcome {
+    pub fn is_graceful(self) -> bool {
+        matches!(self, ShutdownOutcome::Graceful)
+    }
+}
+
+/// Atomic admission gate plus an in-flight counter. `close` refuses new work; `enter` admits
+/// work and returns a guard whose drop decrements the counter; `wait_idle` waits for zero.
+pub(crate) struct ShutdownGate {
+    closed: AtomicBool,
+    active: AtomicUsize,
+    idle: watch::Sender<usize>,
+}
+
+impl ShutdownGate {
+    #[cfg(test)]
+    pub(crate) fn test_gate() -> Arc<Self> {
+        Self::new()
+    }
+
+    fn new() -> Arc<Self> {
+        let (idle, _receiver) = watch::channel(0usize);
+        Arc::new(Self {
+            closed: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            idle,
+        })
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Admit one unit of work, or `None` when admission is already closed. The increment happens
+    /// before the check so a concurrent `close`/`wait_idle` either sees the work or refuses it.
+    pub(crate) fn enter(self: &Arc<Self>) -> Option<ActiveGuard> {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        if self.is_closed() {
+            self.leave();
+            return None;
+        }
+        Some(ActiveGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    fn leave(&self) {
+        let previous = self.active.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(previous > 0, "shutdown gate counter underflow");
+        if previous == 1 {
+            let _ = self.idle.send(0);
+        }
+    }
+
+    pub(crate) async fn wait_idle(&self) {
+        let mut receiver = self.idle.subscribe();
+        loop {
+            if *receiver.borrow() == 0 {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+pub(crate) struct ActiveGuard {
+    gate: Arc<ShutdownGate>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.gate.leave();
+    }
+}
+
 /// Server configuration. `euid` is supplied by the caller (the binary uses `geteuid`) so tests
 /// can exercise root refusal without privileges or side effects.
 #[derive(Clone)]
@@ -101,6 +200,12 @@ pub struct ServerConfig {
     pub hooks: Arc<dyn EngineHooks>,
     /// Short claim lease for the fake engine outbox.
     pub engine_lease_ms: i64,
+    /// Grace period `shutdown` waits for admitted work before reporting `Pending`.
+    pub shutdown_grace: Duration,
+    /// Deterministic test hook invoked inside each blocking store job after admission, before the
+    /// request is dispatched. `None` in production; never derived from the environment.
+    #[doc(hidden)]
+    pub store_job_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ServerConfig {
@@ -118,6 +223,8 @@ impl ServerConfig {
             admission_timeout: DEFAULT_ADMISSION_TIMEOUT,
             hooks: Arc::new(NoopHooks),
             engine_lease_ms: crate::engine_core::ENGINE_LEASE_MS,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            store_job_hook: None,
         }
     }
 }
@@ -136,6 +243,8 @@ impl fmt::Debug for ServerConfig {
             .field("max_connections", &self.max_connections)
             .field("admission_timeout", &self.admission_timeout)
             .field("engine_lease_ms", &self.engine_lease_ms)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .field("store_job_hook", &self.store_job_hook.is_some())
             .field("hooks", &"<hooks>")
             .finish()
     }
@@ -216,6 +325,12 @@ pub(crate) struct AppState {
     pub events: Arc<EventHub>,
     pub sse_semaphore: Arc<Semaphore>,
     pub sse_users: Arc<sse::SseUserLimits>,
+    /// Admission gate closed at shutdown; every unit of work holding a store handle is counted.
+    pub shutdown: Arc<ShutdownGate>,
+    /// Number of HTTP admission permits (the semaphore above) used as a release oracle.
+    pub max_readers: usize,
+    /// Deterministic test hook (see `ServerConfig::store_job_hook`).
+    pub store_job_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -286,9 +401,19 @@ pub struct RunningServer {
     local_addr: SocketAddr,
     port: u16,
     shutdown_tx: watch::Sender<bool>,
-    join: Option<JoinHandle<()>>,
+    join: Option<JoinHandle<ShutdownReport>>,
     worker: Option<ThreadJoinHandle<()>>,
     worker_control: Option<Arc<WorkerControl>>,
+    gate: Option<Arc<ShutdownGate>>,
+    shutdown_done: bool,
+}
+
+/// What the accept task observed while draining; only all-true may produce `Graceful`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ShutdownReport {
+    pub connections_closed: bool,
+    pub jobs_idle: bool,
+    pub permits_released: bool,
 }
 
 impl RunningServer {
@@ -308,33 +433,81 @@ impl RunningServer {
         }
     }
 
-    /// Stop accepting, let in-flight requests finish, close connections and release the store
-    /// lock. Consumes the handle so callers can await lock release deterministically.
-    pub async fn shutdown(mut self) {
+    /// Stop accepting, close connections, wait for every admitted job and the engine worker,
+    /// and only then release the store handle. Consumes the handle so a caller can rely on the
+    /// returned outcome: `Graceful` means `patrol.lock` is free when this future resolves;
+    /// `Pending`/`Failed` say honestly that admitted work is still alive.
+    pub async fn shutdown(self) -> ShutdownOutcome {
+        self.shutdown_with_grace(DEFAULT_SHUTDOWN_GRACE).await
+    }
+
+    /// Same contract as [`RunningServer::shutdown`] with an explicit grace period.
+    pub async fn shutdown_with_grace(mut self, grace: Duration) -> ShutdownOutcome {
+        let deadline = tokio::time::Instant::now() + grace;
+        self.shutdown_done = true;
+        // Close admission before anything else so no new work can enter while draining.
+        if let Some(gate) = self.gate.take() {
+            gate.close();
+        }
         let _ = self.shutdown_tx.send(true);
         if let Some(control) = self.worker_control.take() {
             control.stop();
         }
+        // The worker holds an `Arc<Store>` through the engine; join it without blocking the
+        // runtime and without an unbounded wait.
+        let worker = self.worker.take();
+        let worker_join = tokio::task::spawn_blocking(move || match worker {
+            Some(worker) => worker.join().is_ok(),
+            None => true,
+        });
+        let mut outcome = ShutdownOutcome::Graceful;
+        let mut report = ShutdownReport::default();
         if let Some(mut join) = self.join.take() {
-            if tokio::time::timeout(Duration::from_secs(30), &mut join)
-                .await
-                .is_err()
-            {
-                join.abort();
-                let _ = join.await;
+            match tokio::time::timeout_at(deadline, &mut join).await {
+                Ok(Ok(seen)) => report = seen,
+                Ok(Err(_)) => outcome = ShutdownOutcome::Failed,
+                Err(_) => {
+                    // The accept task is still draining after the grace: abort it and stop
+                    // claiming a graceful shutdown.
+                    join.abort();
+                    let _ = join.await;
+                    outcome = ShutdownOutcome::Pending;
+                }
+            }
+        } else {
+            outcome = ShutdownOutcome::Failed;
+        }
+        match tokio::time::timeout_at(deadline, worker_join).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => outcome = ShutdownOutcome::Failed,
+            Ok(Err(_)) | Err(_) => {
+                if outcome == ShutdownOutcome::Graceful {
+                    outcome = ShutdownOutcome::Pending;
+                }
             }
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = worker.join();
-            })
-            .await;
+        if !(report.connections_closed && report.jobs_idle && report.permits_released)
+            && outcome == ShutdownOutcome::Graceful
+        {
+            outcome = ShutdownOutcome::Pending;
         }
+        outcome
     }
 }
 
 impl Drop for RunningServer {
+    /// Best-effort cleanup when a caller drops the handle without awaiting `shutdown`. It never
+    /// claims a graceful shutdown: the accept task is aborted, the worker is joined through a
+    /// watchdog thread for at most `DEFAULT_SHUTDOWN_GRACE`, and a worker that outlives that
+    /// bound is left to process exit (its `patrol.lock` is released by the OS). Code that needs
+    /// the lock released deterministically must await `shutdown`/`shutdown_with_grace`.
     fn drop(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        if let Some(gate) = self.gate.take() {
+            gate.close();
+        }
         let _ = self.shutdown_tx.send(true);
         if let Some(control) = self.worker_control.take() {
             control.stop();
@@ -343,7 +516,16 @@ impl Drop for RunningServer {
             join.abort();
         }
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let watchdog = std::thread::Builder::new()
+                .name("patrol-worker-join".to_string())
+                .spawn(move || {
+                    let _ = worker.join();
+                    let _ = done_tx.send(());
+                });
+            if watchdog.is_ok() {
+                let _ = done_rx.recv_timeout(DEFAULT_SHUTDOWN_GRACE);
+            }
         }
     }
 }
@@ -456,14 +638,19 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         events,
         sse_semaphore: Arc::new(Semaphore::new(sse::MAX_CONCURRENT_SSE_CONNECTIONS)),
         sse_users: Arc::new(sse::SseUserLimits::new()),
+        shutdown: ShutdownGate::new(),
+        max_readers: config.max_readers,
+        store_job_hook: config.store_job_hook.clone(),
     });
     let connection_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let gate = Arc::clone(&state.shutdown);
     let join = tokio::spawn(accept_loop(
         listener,
         state,
         shutdown_rx,
         connection_semaphore,
+        config.shutdown_grace,
     ));
     Ok(RunningServer {
         local_addr,
@@ -472,6 +659,8 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         join: Some(join),
         worker: Some(worker),
         worker_control: Some(worker_control),
+        gate: Some(gate),
+        shutdown_done: false,
     })
 }
 
@@ -506,7 +695,8 @@ async fn accept_loop(
     state: Arc<AppState>,
     mut shutdown_rx: watch::Receiver<bool>,
     connection_semaphore: Arc<Semaphore>,
-) {
+    grace: Duration,
+) -> ShutdownReport {
     let mut connections: JoinSet<()> = JoinSet::new();
     loop {
         tokio::select! {
@@ -545,11 +735,50 @@ async fn accept_loop(
             }
         }
     }
+    // 1) Close admission atomically before the listener goes away: every path that can still
+    //    reach the store checks this gate.
+    state.shutdown.close();
     drop(listener);
+    let deadline = tokio::time::Instant::now() + grace;
+    // 2) Let active connections finish their graceful flush; then abort the stragglers and
+    //    await them so no connection task survives this block (abort alone does not join).
+    let mut report = ShutdownReport::default();
     let drain = async { while connections.join_next().await.is_some() {} };
-    let _ = tokio::time::timeout(Duration::from_secs(4), drain).await;
-    connections.abort_all();
+    report.connections_closed = tokio::time::timeout_at(
+        deadline.min(tokio::time::Instant::now() + CONNECTION_FLUSH_TIMEOUT),
+        drain,
+    )
+    .await
+    .is_ok();
+    if !report.connections_closed {
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+        report.connections_closed = true;
+    }
+    // 3) Wait for every admitted blocking job and tracked background task to finish. The gate
+    //    counter only reaches zero after each job dropped its `Arc<AppState>`.
+    report.jobs_idle = tokio::time::timeout_at(deadline, state.shutdown.wait_idle())
+        .await
+        .is_ok();
+    // 4) Secondary oracle: all admission permits free means no blocking job holds the store.
+    //    `acquire_many` never blocks new admissions here because admission is closed.
+    let permits = state.max_readers.max(1) as u32;
+    report.permits_released = match tokio::time::timeout_at(
+        deadline,
+        state.job_semaphore.clone().acquire_many_owned(permits),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => {
+            drop(permit);
+            true
+        }
+        _ => false,
+    };
+    // 5) Drop the accept task's own state handle last: with no jobs, connections or workers
+    //    left, this is the drop that releases the store/patrol.lock.
     drop(state);
+    report
 }
 
 async fn serve_connection(
@@ -690,6 +919,14 @@ pub(crate) async fn handle_http(
         headers: parts.headers,
         body: body_bytes.to_vec(),
     };
+    if state.shutdown.is_closed() {
+        return to_hyper_response(api_error_response(
+            503,
+            "shutting_down",
+            "server is shutting down",
+            Some(("retry-after", "1".to_string())),
+        ));
+    }
     if wire.method == "GET" && wire.path == "/api/events" {
         return sse::handle_sse(state, wire, shutdown, sse_active, sse_ended).await;
     }
@@ -724,9 +961,28 @@ pub(crate) async fn handle_http(
     };
     let now = system_now_ms();
     let blocking_state = state.clone();
+    let gate = Arc::clone(&state.shutdown);
+    let hook = state.store_job_hook.clone();
     let result = tokio::task::spawn_blocking(move || {
+        // Admit inside the blocking job so the shutdown gate counts the exact interval in
+        // which this closure can hold a store handle; a closed gate refuses the work.
+        let Some(_tracked) = gate.enter() else {
+            return api_error_response(
+                503,
+                "shutting_down",
+                "server is shutting down",
+                Some(("retry-after", "1".to_string())),
+            );
+        };
         let _admission_permit = admission_permit;
-        handle_sync(&blocking_state, wire, now)
+        if let Some(hook) = hook {
+            hook();
+        }
+        let response = handle_sync(&blocking_state, wire, now);
+        // Release the store handle before the admission permit/gate guard so a free permit is
+        // a sound proof that no request job holds the store.
+        drop(blocking_state);
+        response
     })
     .await;
     match result {

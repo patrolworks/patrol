@@ -26,9 +26,10 @@ pub use engine_core::{EngineCore, EngineError, ProcessOutcome, RecoveryReport, E
 pub use events::CardEvent;
 pub use hooks::{EngineCheckpoint, EngineHooks, HookAction, NoopHooks};
 pub use server::{
-    start, BindAddr, RunningServer, ServerConfig, ServerError, DEFAULT_ADMISSION_TIMEOUT,
-    DEFAULT_BODY_TIMEOUT, DEFAULT_CONNECTION_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, MAX_BOARD_LIMIT,
-    MAX_BODY_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_HEADERS, MAX_HEADER_BYTES,
+    start, BindAddr, RunningServer, ServerConfig, ServerError, ShutdownOutcome,
+    DEFAULT_ADMISSION_TIMEOUT, DEFAULT_BODY_TIMEOUT, DEFAULT_CONNECTION_TIMEOUT,
+    DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_SHUTDOWN_GRACE, MAX_BOARD_LIMIT, MAX_BODY_BYTES,
+    MAX_CONCURRENT_CONNECTIONS, MAX_HEADERS, MAX_HEADER_BYTES,
 };
 pub use sse::{
     MAX_CONCURRENT_SSE_CONNECTIONS, MAX_CONCURRENT_SSE_PER_USER, SSE_CHANNEL_CAPACITY,
