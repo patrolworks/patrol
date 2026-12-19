@@ -1720,12 +1720,35 @@ fn collect_include_uses(source: &str) -> Vec<IncludeUse> {
             let Some(kind) = kind else {
                 continue;
             };
+            if kind == IncludeKind::Code {
+                // Forbid the identifier `include` in any position (direct call, `use … as`
+                // alias, attribute, macro wrapper, or unusual delimiter).
+                uses.push(IncludeUse {
+                    kind,
+                    literal: None,
+                    non_literal: false,
+                });
+                continue;
+            }
             let bang = skip_ws_and_comments(&chars, index);
             if chars.get(bang) != Some(&'!') {
+                // `include_str`/`include_bytes` used as an identifier/import/alias outside a
+                // direct macro invocation is forbidden too.
+                uses.push(IncludeUse {
+                    kind,
+                    literal: None,
+                    non_literal: true,
+                });
                 continue;
             }
             let open = skip_ws_and_comments(&chars, bang + 1);
-            if chars.get(open) != Some(&'(') {
+            let delimiter = chars.get(open).copied();
+            if !matches!(delimiter, Some('(') | Some('[') | Some('{')) {
+                uses.push(IncludeUse {
+                    kind,
+                    literal: None,
+                    non_literal: true,
+                });
                 continue;
             }
             let arg_start = skip_ws_and_comments(&chars, open + 1);
@@ -1762,11 +1785,17 @@ fn include_macro_violations(source_file: &str, source: &str) -> Vec<String> {
             continue;
         }
         if used.non_literal {
-            violations.push("engine include macro requires a literal path".to_string());
+            violations.push(
+                "engine include_str/include_bytes identifier must be a direct literal macro call"
+                    .to_string(),
+            );
             continue;
         }
         let Some(literal) = used.literal else {
-            violations.push("engine include macro requires a literal path".to_string());
+            violations.push(
+                "engine include_str/include_bytes identifier must be a direct literal macro call"
+                    .to_string(),
+            );
             continue;
         };
         let Some(resolved) = normalize_include_path(source_file, &literal) else {
@@ -2302,6 +2331,38 @@ fn engine_source_imports_forbid_io_clock_crates_store_and_unsafe_mutants() {
             "include_str non-literal",
             "pub const P: &str = include_str!(concat!(\"../catalog/\", \"x\"));\n",
         ),
+        (
+            "include alias use",
+            "use std::include as inc;\ninc!(\"../../patrol-store/src/zz_probe.rs\");\n",
+        ),
+        (
+            "include brace delimiter",
+            "mod zz { include!{\"../../patrol-store/src/zz_probe.rs\"} }\n",
+        ),
+        (
+            "include bracket delimiter",
+            "mod zz { include![\"../../patrol-store/src/zz_probe.rs\"]; }\n",
+        ),
+        (
+            "include_str alias use",
+            "use std::include_str as inc;\npub const P: &str = inc!(\"../../patrol-store/src/zz_probe.rs\");\n",
+        ),
+        (
+            "include_bytes alias use",
+            "use std::include_bytes as inc;\npub const P: &[u8] = inc!(\"../../patrol-store/src/zz_probe.rs\");\n",
+        ),
+        (
+            "include_str identifier outside macro",
+            "fn f() { let _ = include_str; }\n",
+        ),
+        (
+            "include in attribute",
+            "#[allow(include)]\nfn f() {}\n",
+        ),
+        (
+            "include wrapper macro",
+            "macro_rules! wrap { () => { include!(\"../../patrol-store/src/zz_probe.rs\") } }\nwrap!();\n",
+        ),
     ] {
         assert!(
             !engine_import_violations(source).is_empty(),
@@ -2318,9 +2379,18 @@ fn engine_source_imports_forbid_io_clock_crates_store_and_unsafe_mutants() {
         "// #[path = \"../../x.rs\"] include!(\"../../x.rs\")\npub const S: &str = \"include!(x) #[path]\";\n"
     )
     .is_empty());
-    // Approved R2.1.1 data includes stay allowed only inside engine crate/approved fixtures.
+    // Approved R2.1.1 data includes stay allowed only inside engine crate/approved fixtures,
+    // including the three call delimiters.
     assert!(engine_import_violations(
         "pub const C: &str = include_str!(\"../catalog/plugins/p/plugin.json\");\n"
+    )
+    .is_empty());
+    assert!(engine_import_violations(
+        "pub const C: &str = include_str! { \"../catalog/plugins/p/plugin.json\" };\n"
+    )
+    .is_empty());
+    assert!(engine_import_violations(
+        "pub const C: &[u8] = include_bytes![\"../catalog/plugins/p/plugin.json\"];\n"
     )
     .is_empty());
     let catalog = "crates/patrol-engine/src/catalog_data.rs";

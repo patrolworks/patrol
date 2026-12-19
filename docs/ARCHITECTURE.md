@@ -25,11 +25,14 @@ macOS); no workflow change is required.
   structures (`std::collections`, `std::fmt`, `std::error`, `std::str`, `std::sync::Mutex` for
   in-memory test/event fixtures) are allowed. Comments and string literals do not count as imports.
 - **No external code inclusion:** `#[path = ...]` attributes (including `cfg_attr(..., path = ...)`)
-  and the `include!` macro are forbidden anywhere in `patrol-engine`. `include_str!`/`include_bytes!`
-  are data-only and allowed only when their literal path resolves under `crates/patrol-engine/src/`,
-  `crates/patrol-engine/catalog/` or the frozen `conformance/kernel/fixtures/` (existing R2.1.1
-  catalog data); paths escaping those roots, non-literal arguments and non-data `include!` fail the
-  policy. The source scan covers every `.rs` file under `crates/patrol-engine/src` recursively.
+  are forbidden anywhere in `patrol-engine`. The identifiers `include`, `include_str` and
+  `include_bytes` are forbidden in **any** position outside comments/strings (including `use ... as`
+  aliases, attributes, macro wrappers and non-macro uses). The only exception is a direct
+  `include_str!`/`include_bytes!` invocation with any Rust call delimiter (`()`, `[]`, `{}`) and a
+  literal path resolving under `crates/patrol-engine/src/`, `crates/patrol-engine/catalog/` or the
+  frozen `conformance/kernel/fixtures/` (existing R2.1.1 catalog data); paths escaping those roots,
+  non-literal arguments, aliases and any `include!`/`#[path]` fail the policy. The source scan covers
+  every `.rs` file under `crates/patrol-engine/src` recursively.
 
 ## 2. Functional core / imperative shell (MUST)
 
