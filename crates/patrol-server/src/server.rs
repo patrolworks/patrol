@@ -207,6 +207,9 @@ pub struct ServerConfig {
     /// request is dispatched. `None` in production; never derived from the environment.
     #[doc(hidden)]
     pub store_job_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Deterministic test hook invoked at the start of a live SSE stream task (None in production).
+    #[doc(hidden)]
+    pub sse_stream_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ServerConfig {
@@ -226,6 +229,7 @@ impl ServerConfig {
             engine_lease_ms: crate::engine_core::ENGINE_LEASE_MS,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             store_job_hook: None,
+            sse_stream_hook: None,
         }
     }
 }
@@ -246,6 +250,7 @@ impl fmt::Debug for ServerConfig {
             .field("engine_lease_ms", &self.engine_lease_ms)
             .field("shutdown_grace", &self.shutdown_grace)
             .field("store_job_hook", &self.store_job_hook.is_some())
+            .field("sse_stream_hook", &self.sse_stream_hook.is_some())
             .field("hooks", &"<hooks>")
             .finish()
     }
@@ -332,6 +337,7 @@ pub(crate) struct AppState {
     pub max_readers: usize,
     /// Deterministic test hook (see `ServerConfig::store_job_hook`).
     pub store_job_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub sse_stream_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -406,6 +412,7 @@ pub struct RunningServer {
     worker: Option<ThreadJoinHandle<()>>,
     worker_control: Option<Arc<WorkerControl>>,
     gate: Option<Arc<ShutdownGate>>,
+    shutdown_grace: Duration,
     shutdown_done: bool,
 }
 
@@ -415,6 +422,7 @@ pub(crate) struct ShutdownReport {
     pub connections_closed: bool,
     pub jobs_idle: bool,
     pub permits_released: bool,
+    pub state_unique: bool,
 }
 
 impl RunningServer {
@@ -439,7 +447,8 @@ impl RunningServer {
     /// returned outcome: `Graceful` means `patrol.lock` is free when this future resolves;
     /// `Pending`/`Failed` say honestly that admitted work is still alive.
     pub async fn shutdown(self) -> ShutdownOutcome {
-        self.shutdown_with_grace(DEFAULT_SHUTDOWN_GRACE).await
+        let grace = self.shutdown_grace;
+        self.shutdown_with_grace(grace).await
     }
 
     /// Same contract as [`RunningServer::shutdown`] with an explicit grace period.
@@ -487,7 +496,10 @@ impl RunningServer {
                 }
             }
         }
-        if !(report.connections_closed && report.jobs_idle && report.permits_released)
+        if !(report.connections_closed
+            && report.jobs_idle
+            && report.permits_released
+            && report.state_unique)
             && outcome == ShutdownOutcome::Graceful
         {
             outcome = ShutdownOutcome::Pending;
@@ -579,6 +591,11 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
     if config.euid == 0 {
         return Err(ServerError::RootRefused);
     }
+    if config.max_readers == 0 {
+        return Err(ServerError::Store(StoreError::InvalidConfig(
+            "max_readers must be at least 1".to_string(),
+        )));
+    }
     let now = SystemClock.now_ms();
     let mut store_config = StoreConfig::new(&config.state_dir);
     // One extra reader slot is reserved for the engine worker's periodic recovery reads so the
@@ -642,6 +659,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         shutdown: ShutdownGate::new(),
         max_readers: config.max_readers,
         store_job_hook: config.store_job_hook.clone(),
+        sse_stream_hook: config.sse_stream_hook.clone(),
     });
     let connection_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -661,6 +679,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         worker: Some(worker),
         worker_control: Some(worker_control),
         gate: Some(gate),
+        shutdown_grace: config.shutdown_grace,
         shutdown_done: false,
     })
 }
@@ -737,9 +756,8 @@ async fn accept_loop(
             }
         }
     }
-    // 1) Close admission atomically before the listener goes away: every path that can still
-    //    reach the store checks this gate.
-    state.shutdown.close();
+    // 1) Admission was already closed atomically by `RunningServer::shutdown*`/`Drop` before
+    //    the shutdown watch signal was sent; drop the listener before draining connections.
     drop(listener);
     let deadline = tokio::time::Instant::now() + grace;
     // 2) Let active connections finish their graceful flush; then abort the stragglers and
@@ -764,7 +782,7 @@ async fn accept_loop(
         .is_ok();
     // 4) Secondary oracle: all admission permits free means no blocking job holds the store.
     //    `acquire_many` never blocks new admissions here because admission is closed.
-    let permits = state.max_readers.max(1) as u32;
+    let permits = state.max_readers as u32;
     report.permits_released = match tokio::time::timeout_at(
         deadline,
         state.job_semaphore.clone().acquire_many_owned(permits),
@@ -777,7 +795,11 @@ async fn accept_loop(
         }
         _ => false,
     };
-    // 5) Drop the accept task's own state handle last: with no jobs, connections or workers
+    // 5) The gate/permits can only be zero/free once every admitted job and SSE guard finished
+    //    dropping its Arc<AppState>. Assert that with the non-polling strong-count oracle; any
+    //    other strong reference (for example a drop-order bug) keeps the outcome honest/Pending.
+    report.state_unique = Arc::strong_count(&state) == 1;
+    // 6) Drop the accept task's own state handle last: with no jobs, connections or workers
     //    left, this is the drop that releases the store/patrol.lock.
     drop(state);
     report
@@ -921,14 +943,6 @@ pub(crate) async fn handle_http(
         headers: parts.headers,
         body: body_bytes.to_vec(),
     };
-    if state.shutdown.is_closed() {
-        return to_hyper_response(api_error_response(
-            503,
-            "shutting_down",
-            "server is shutting down",
-            Some(("retry-after", "1".to_string())),
-        ));
-    }
     if wire.method == "GET" && wire.path == "/api/events" {
         return sse::handle_sse(state, wire, shutdown, sse_active, sse_ended).await;
     }
@@ -962,28 +976,29 @@ pub(crate) async fn handle_http(
         }
     };
     let now = system_now_ms();
+    // Admission belongs before the closure is even queued: count the job (every route including
+    // stateless health) before cloning AppState into spawn_blocking, so a queued-but-not-started
+    // or refused job can never leave an uncounted Arc<AppState>/Store clone.
+    let Some(tracked) = state.shutdown.enter() else {
+        return to_hyper_response(api_error_response(
+            503,
+            "shutting_down",
+            "server is shutting down",
+            Some(("retry-after", "1".to_string())),
+        ));
+    };
     let blocking_state = state.clone();
-    let gate = Arc::clone(&state.shutdown);
     let hook = state.store_job_hook.clone();
     let result = tokio::task::spawn_blocking(move || {
-        // Admit inside the blocking job so the shutdown gate counts the exact interval in
-        // which this closure can hold a store handle; a closed gate refuses the work.
-        let Some(_tracked) = gate.enter() else {
-            return api_error_response(
-                503,
-                "shutting_down",
-                "server is shutting down",
-                Some(("retry-after", "1".to_string())),
-            );
-        };
-        let _admission_permit = admission_permit;
         if let Some(hook) = hook {
             hook();
         }
         let response = handle_sync(&blocking_state, wire, now);
-        // Release the store handle before the admission permit/gate guard so a free permit is
-        // a sound proof that no request job holds the store.
+        // Explicit guard/Store drop order: Store clone first, then admission permit, then the
+        // shutdown gate guard (the gate reaches zero only after the Store handle is gone).
         drop(blocking_state);
+        drop(admission_permit);
+        drop(tracked);
         response
     })
     .await;

@@ -373,11 +373,14 @@ async fn project_event(
         } else {
             false
         };
-        Some(if blind {
+        let projection = if blind {
             serde_json::json!({"card_id": row.card_id, "changed": true})
         } else {
             serde_json::json!({"card_id": row.card_id, "version": row.version})
-        })
+        };
+        drop(read);
+        drop(store);
+        Some(projection)
     })
     .await
     .ok()?
@@ -402,6 +405,9 @@ async fn run_stream(
     {
         cancelled.store(true, Ordering::SeqCst);
         return;
+    }
+    if let Some(hook) = &state.sse_stream_hook {
+        hook();
     }
     let mut revalidate = tokio::time::interval(SSE_REVALIDATION_INTERVAL);
     revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -697,8 +703,11 @@ pub(crate) async fn handle_sse(
     tokio::spawn(async move {
         let _tracked = tracked;
         let _ended = StreamEndSignal(Some(sse_ended));
+        // Move the AppState handle into run_stream; it is dropped when run_stream finishes,
+        // strictly before the local `_tracked` guard drops. Locals drop before captured values,
+        // so capturing state here would release the gate while the Arc was still alive.
         run_stream(
-            Arc::clone(&state),
+            state,
             initial.session,
             initial.scope,
             initial.start_seq,
@@ -875,6 +884,7 @@ mod tests {
             shutdown: crate::server::ShutdownGate::test_gate(),
             max_readers: 4,
             store_job_hook: None,
+            sse_stream_hook: None,
         });
         (state, raw_session, session_id)
     }

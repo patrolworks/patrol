@@ -657,7 +657,10 @@ fn sse_auth_origin_host_cookie_matrix_and_no_replay() {
         assert_eq!(event["version"], 0);
         assert!(!event.to_string().contains(&operator_pat));
         assert!(!event.to_string().contains(&session_id));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -778,7 +781,10 @@ fn sse_emits_card_events_for_add_start_settle_and_approve_exactly() {
             .expect("stop event");
         assert_eq!(stop_event["card_id"], card2.as_str());
         assert_eq!(stop_event["version"], 3);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -933,7 +939,10 @@ fn sse_closes_on_logout_revoke_role_disable_and_expiry_without_affecting_others(
             disable_sse.wait_eof(Duration::from_secs(2)),
             "disable must close SSE"
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         for session in [&op1_session, &op2_session] {
@@ -1045,7 +1054,10 @@ fn sse_concurrent_limit_rejects_excess_and_recovers_after_close() {
         }
         assert!(recovered, "SSE slot must be released after a stream closes");
         drop(clients);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1079,7 +1091,10 @@ fn sse_per_user_limit_keeps_slots_available_for_other_users() {
         assert_sse_headers(&other);
         held.push(other);
         drop(held);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1135,7 +1150,10 @@ fn sse_slow_client_is_bounded_and_does_not_block_api_or_writer() {
         assert_eq!(event["card_id"], live.as_str());
         drop(slow);
         drop(healthy);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1185,7 +1203,10 @@ fn sse_blocked_stream_end_frees_connection_slot_with_max_connections_one() {
         );
         drop(anchor_a);
         drop(anchor_b);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1241,7 +1262,10 @@ fn sse_repeated_stopped_batches_do_not_exhaust_connection_permits_or_api() {
         let board = get_json(addr, &operator_pat, "/api/board?repo=repo&limit=1");
         assert_eq!(board.status, 200, "{}", board.body_text());
         drop(held);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1286,7 +1310,10 @@ fn sse_failed_settlement_publishes_blocked_card_event() {
         assert_eq!(settle_event["card_id"], card.as_str());
         assert_eq!(settle_event["version"], 2);
         assert_eq!(settle_event.as_object().unwrap().len(), 2);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1321,7 +1348,10 @@ fn sse_initial_auth_rejects_idle_expired_session_with_future_expiry() {
         );
         assert_eq!(response.status, 401, "{}", response.body_text());
         assert_ne!(response.header("content-type"), Some("text/event-stream"));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1347,7 +1377,10 @@ fn sse_is_exempt_from_ordinary_connection_deadline() {
             .next_event(Duration::from_secs(2))
             .expect("SSE after connection_timeout must still get live events");
         assert_eq!(event["card_id"], card.as_str());
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1418,7 +1451,10 @@ fn sse_eight_stopped_streams_do_not_block_health_other_connections_or_legit_stre
         let health = request(addr, "GET", "/api/health", &[], None);
         assert_eq!(health.status, 200, "{}", health.body_text());
         drop(legit);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1435,7 +1471,10 @@ fn sse_shutdown_closes_streams_and_releases_store_lock() {
         let mut client = SseClient::open(addr, "/api/events", &[("Cookie", cookie.as_str())]);
         assert_sse_headers(&client);
         let reader = std::thread::spawn(move || client.wait_eof(Duration::from_secs(5)));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         assert!(
             reader.join().unwrap(),
             "shutdown must close open SSE streams"

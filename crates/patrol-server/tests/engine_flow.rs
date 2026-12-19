@@ -515,7 +515,10 @@ fn accepted_flow_replay_approve_self_other_and_viewer_denied() {
             "u-operator"
         );
         assert_eq!(self_approve.json()["approval"]["approver_id"], "u-operator");
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
@@ -703,7 +706,10 @@ fn failed_terminal_retry_attempts_and_state_rules() {
         );
         assert_eq!(retry_done.status, 409);
         assert_eq!(retry_done.json()["error"]["code"], "invalid_transition");
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -804,7 +810,10 @@ fn stop_awaiting_approval_start_new_attempt_and_obsolete_selection() {
         let show = get_json(addr, &admin, &format!("/api/cards/{card_id}"));
         assert_eq!(show.json()["executions"].as_array().unwrap().len(), 2);
         assert_eq!(show.json()["selection_id"], new_selection.as_str());
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -842,7 +851,10 @@ fn stop_before_gate_zero_effect_and_publication_first_single_effect() {
         assert_eq!(stopped.json()["card"]["state"], "stopped");
         assert_eq!(stopped.json()["execution"]["state"], "cancelled");
         hooks.release();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let card = view.card_by_id(&card_id).unwrap().unwrap();
@@ -917,7 +929,10 @@ fn stop_before_gate_zero_effect_and_publication_first_single_effect() {
         assert_eq!(stop_retry.status, 200, "{}", stop_retry.body_text());
         assert_eq!(stop_retry.json()["card"]["state"], "stopped");
         assert_eq!(stop_retry.json()["card"]["version"], 3);
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store2 = Store::open(StoreConfig::new(&state2), 1_700_000_000_000).unwrap();
         let view2 = store2.read_view().unwrap();
         let execs2 = view2.executions_by_card(&card2).unwrap();
@@ -1002,7 +1017,10 @@ async fn crash_scenario(
         start_resp.body_text()
     );
     hooks.wait_entered();
-    server.shutdown().await;
+    assert_eq!(
+        server.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
 
     let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
     let addr2 = server2.local_addr();
@@ -1040,7 +1058,10 @@ async fn crash_scenario(
             "{label}"
         );
     }
-    server2.shutdown().await;
+    assert_eq!(
+        server2.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
 
     let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
     let view = store.read_view().unwrap();
@@ -1309,7 +1330,10 @@ fn hard_link_then_abort_leaves_nlink_two_and_boot_cleans_temp_for_accepted_effec
         );
         let (finals, temps) = final_witness_entries(&state);
         assert_eq!((finals, temps), (1, 1));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr2 = server2.local_addr();
@@ -1318,7 +1342,10 @@ fn hard_link_then_abort_leaves_nlink_two_and_boot_cleans_temp_for_accepted_effec
         assert_eq!(show_json["executions"].as_array().unwrap().len(), 1);
         assert_eq!(show_json["executions"][0]["state"], "accepted");
         assert!(show_json["selection_id"].is_string());
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let (finals, temps) = final_witness_entries(&state);
         assert_eq!(
             (finals, temps),
@@ -1369,7 +1396,10 @@ fn indeterminate_witness_recovery_keeps_uncertain_and_stop_preserves_it_blocking
             200
         );
         hooks.wait_entered();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr2 = server2.local_addr();
@@ -1424,7 +1454,10 @@ fn indeterminate_witness_recovery_keeps_uncertain_and_stop_preserves_it_blocking
         let after = get_json(addr2, &admin, &format!("/api/cards/{card_id}"));
         assert_eq!(after.json()["executions"].as_array().unwrap().len(), 1);
         assert_eq!(after.json()["executions"][0]["state"], "uncertain");
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         // Restart again: existing uncertain execution/outbox is never auto-claimed or retried.
         let server3 = start(ServerConfig::new(&state, 0)).await.unwrap();
@@ -1441,7 +1474,10 @@ fn indeterminate_witness_recovery_keeps_uncertain_and_stop_preserves_it_blocking
         assert!(after_restart.json()["selection_id"].is_null());
         let (finals_restart, temps_restart) = final_witness_entries(&state);
         assert_eq!((finals_restart, temps_restart), (1, 0));
-        server3.shutdown().await;
+        assert_eq!(
+            server3.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
@@ -1488,7 +1524,10 @@ fn collecting_recovery_without_or_with_indeterminate_witness_becomes_uncertain()
             );
             assert_eq!(start_resp.status, 200, "{}", start_resp.body_text());
             hooks.wait_entered();
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
             let dispatch_key = format!("{card_id}:spec:a0:fake");
             let final_path = state
                 .join("fake-effects")
@@ -1516,7 +1555,10 @@ fn collecting_recovery_without_or_with_indeterminate_witness_becomes_uncertain()
                 }
                 std::thread::yield_now();
             }
-            server2.shutdown().await;
+            assert_eq!(
+                server2.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
             let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
             let view = store.read_view().unwrap();
             let execs = view.executions_by_card(&card_id).unwrap();
@@ -1555,7 +1597,10 @@ fn settlement_with_stopped_card_closes_only_execution_and_outbox() {
             200
         );
         hooks.wait_entered();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         // Simulate card already stopped while a claimed running execution + valid witness remain.
         {
@@ -1607,7 +1652,10 @@ fn settlement_with_stopped_card_closes_only_execution_and_outbox() {
             }
             std::thread::yield_now();
         }
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let card = view.card_by_id(&card_id).unwrap().unwrap();
@@ -1800,7 +1848,10 @@ fn start_commit_crash_persists_result_and_concurrent_identical_starts_replay_onc
             "abort hook after commit returns 500"
         );
         hooks.wait_entered();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr2 = server2.local_addr();
@@ -1839,7 +1890,10 @@ fn start_commit_crash_persists_result_and_concurrent_identical_starts_replay_onc
         assert_eq!(responses[1].status, 200, "{}", responses[1].body_text());
         assert_eq!(responses[0].body_text(), responses[1].body_text());
         let _wait2 = wait_card_state(addr2, &admin, &card2, "awaiting-approval");
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let starts = view
@@ -1937,7 +1991,10 @@ fn restart_replays_stop_and_approve_without_duplicate_audit_or_approval() {
             &approve_body,
         );
         assert_eq!(approve.status, 200, "{}", approve.body_text());
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr2 = server2.local_addr();
@@ -1957,7 +2014,10 @@ fn restart_replays_stop_and_approve_without_duplicate_audit_or_approval() {
         );
         assert_eq!(approve_replay.status, 200);
         assert_eq!(approve_replay.body_text(), approve.body_text());
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let audits = view.audit_entries().unwrap();
@@ -2167,7 +2227,10 @@ fn retry_stop_and_approve_commit_crash_replay_after_restart() {
         );
         assert_eq!(retry.status, 500, "abort after retry commit");
         hooks.wait_entered();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr2 = server2.local_addr();
@@ -2194,7 +2257,10 @@ fn retry_stop_and_approve_commit_crash_replay_after_restart() {
         );
         assert_eq!(replay_again.status, 200);
         assert_eq!(replay_again.body_text(), replay.body_text());
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         assert_eq!(view.executions_by_card(&card).unwrap().len(), 2);
@@ -2245,7 +2311,10 @@ fn retry_stop_and_approve_commit_crash_replay_after_restart() {
         let stop = post_json(addr, &admin, &format!("/api/cards/{card}/stop"), stop_body);
         assert_eq!(stop.status, 500, "abort after stop commit");
         hooks.wait_entered();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr2 = server2.local_addr();
         let replay = post_json(addr2, &admin, &format!("/api/cards/{card}/stop"), stop_body);
@@ -2255,7 +2324,10 @@ fn retry_stop_and_approve_commit_crash_replay_after_restart() {
         let replay_again = post_json(addr2, &admin, &format!("/api/cards/{card}/stop"), stop_body);
         assert_eq!(replay_again.status, 200);
         assert_eq!(replay_again.body_text(), replay.body_text());
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let stopped = view.card_by_id(&card).unwrap().unwrap();
@@ -2319,7 +2391,10 @@ fn retry_stop_and_approve_commit_crash_replay_after_restart() {
         );
         assert_eq!(approve.status, 500, "abort after approve commit");
         hooks.wait_entered();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let server2 = start(ServerConfig::new(&state, 0)).await.unwrap();
         let addr2 = server2.local_addr();
         let replay = post_json(
@@ -2340,7 +2415,10 @@ fn retry_stop_and_approve_commit_crash_replay_after_restart() {
         );
         assert_eq!(replay_again.status, 200);
         assert_eq!(replay_again.body_text(), replay.body_text());
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         assert_eq!(view.approvals_for_card(&card).unwrap().len(), 1);
@@ -2597,7 +2675,10 @@ fn execution_active_codes_and_retry_stopped_new_attempt() {
         assert_eq!(active_retry.status, 409, "{}", active_retry.body_text());
         assert_eq!(active_retry.json()["error"]["code"], "execution_active");
         hooks.release();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         // retry is allowed on a stopped card and allocates the next attempt/dispatch key.
         let dir = TestDir::new("engine-retry-stopped");
@@ -2652,7 +2733,10 @@ fn execution_active_codes_and_retry_stopped_new_attempt() {
         assert_eq!(execs[0]["state"], "accepted");
         assert_eq!(execs[1]["state"], "accepted");
         assert_eq!(execs[1]["attempt"], 1);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -2719,7 +2803,10 @@ fn retry_initiator_comes_from_retry_request_and_worker_audits_are_system() {
         assert_eq!(approved.json()["self_approved"], false);
         assert_eq!(approved.json()["approval"]["initiator_id"], "u-operator");
         assert_eq!(approved.json()["approval"]["approver_id"], "u-admin");
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let selections = view.selections_for_card(&card).unwrap();
@@ -2884,7 +2971,10 @@ fn stop_with_terminal_execution_id_rejected_while_active_and_active_stop_cancels
         assert_eq!(stopped_terminal.json()["card"]["version"], 5);
         assert_eq!(stopped_terminal.json()["execution"]["id"], a1.as_str());
         assert_eq!(stopped_terminal.json()["execution"]["state"], "accepted");
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         assert_eq!(
@@ -2995,7 +3085,10 @@ fn stop_with_terminal_execution_id_rejected_while_active_and_active_stop_cancels
                 format!("{card}:spec:a1:fake").as_bytes()
             ))
             .exists());
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let execs = view.executions_by_card(&card).unwrap();
@@ -3547,7 +3640,10 @@ fn same_request_id_with_other_execution_id_or_digest_is_request_mismatch() {
             assert_eq!(mismatch.json()["error"]["code"], "request_mismatch");
             assert!(mismatch.json().get("card").is_none());
         }
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         assert_eq!(view.approvals_for_card(&card2).unwrap().len(), 1);
@@ -3630,7 +3726,10 @@ fn worker_loop_periodic_reconcile_requeues_foreign_claim_while_running() {
         assert!(awaiting_json["selection_id"].is_string());
         assert_eq!(awaiting_json["revision"], key.as_str());
         assert_eq!(final_witness_entries(&state), (1, 0));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let exec = view.execution_by_dispatch_key(&key).unwrap().unwrap();
@@ -3712,7 +3811,10 @@ fn publication_failure_without_effect_marks_uncertain_and_blocks_commands() {
         assert_eq!(retry_again.status, 409);
         assert_eq!(retry_again.json()["error"]["code"], "execution_uncertain");
         std::fs::set_permissions(&effects, std::fs::Permissions::from_mode(0o700)).unwrap();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let key = format!("{card}:spec:a0:fake");
@@ -3746,7 +3848,10 @@ fn boot_recovery_reports_invalid_tmp_entry_cause_and_recovers_after_fix() {
             }
             let error = match start(ServerConfig::new(&state, 0)).await {
                 Ok(server) => {
-                    server.shutdown().await;
+                    assert_eq!(
+                        server.shutdown().await,
+                        patrol_server::ShutdownOutcome::Graceful
+                    );
                     panic!("{mode}: boot must fail-closed on invalid .tmp entry");
                 }
                 Err(error) => error,
@@ -3765,7 +3870,10 @@ fn boot_recovery_reports_invalid_tmp_entry_cause_and_recovers_after_fix() {
                 std::fs::remove_dir(&bad_temp).unwrap();
             }
             let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
         }
     });
 }

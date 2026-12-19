@@ -115,6 +115,30 @@ fn reopen(state: &std::path::Path) -> Result<Store, StoreError> {
     Store::open(StoreConfig::new(state), 1_700_000_000_000)
 }
 
+fn read_response_with_timeout(stream: &mut TcpStream, timeout: Duration) -> String {
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match std::io::Read::read(stream, &mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                data.extend_from_slice(&chunk[..read]);
+                if data.windows(4).any(|window| window == b"\r\n\r\n") {
+                    // Give the body a brief bounded chance to arrive as well.
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    if let Ok(read) = std::io::Read::read(stream, &mut chunk) {
+                        data.extend_from_slice(&chunk[..read]);
+                    }
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&data).to_string()
+}
+
 #[test]
 fn shutdown_releases_lock_and_reopens_immediately_50_loops() {
     run_async(async {
@@ -266,49 +290,52 @@ fn shutdown_refuses_new_work_while_draining() {
         let client =
             tokio::task::spawn_blocking(move || request(addr, "GET", "/api/health", &[], None));
         barrier.wait_entered(1);
-        // Open a keep-alive connection *before* shutdown so the late request reaches the handler
-        // even after the listener is gone: the closed admission gate must answer it with 503.
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+        let host = format!("127.0.0.1:{}", addr.port());
+        // Two connections already accepted with an incomplete body: the handler will run only
+        // after we finish the body (after the shutdown gate closed), so the refusal is served
+        // by the gate/route closed check with an exact 503 instead of a socket-close race.
+        let mut late_http = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        late_http
+            .write_all(
+                format!(
+                    "POST /api/cards HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+                )
+                .as_bytes(),
+            )
             .unwrap();
-        let probe_head = format!(
-            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n",
-            addr.port()
-        );
-        stream.write_all(probe_head.as_bytes()).unwrap();
-        let mut buffer = [0u8; 1024];
-        assert!(std::io::Read::read(&mut stream, &mut buffer).unwrap() > 0);
-        let shutdown = tokio::spawn(async move { server.shutdown().await });
+        let mut late_sse = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        late_sse
+            .write_all(
+                format!(
+                    "GET /api/events HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        // Let the server accept both connections and enter the body-collection await before the
+        // gate closes; this is connection setup, not a lock oracle.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let late_head = format!(
-            "GET /api/board HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-            addr.port()
-        );
-        let late_response = std::thread::spawn(move || {
-            stream.write_all(late_head.as_bytes()).ok();
-            let mut data = Vec::new();
-            let mut chunk = [0u8; 1024];
-            while let Ok(read) = std::io::Read::read(&mut stream, &mut chunk) {
-                if read == 0 {
-                    break;
-                }
-                data.extend_from_slice(&chunk[..read]);
-                if data.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            String::from_utf8_lossy(&data).to_string()
-        })
-        .join()
-        .unwrap_or_default();
+        let mut shutdown = Box::pin(async move { server.shutdown().await });
+        tokio::select! {
+            biased;
+            result = &mut shutdown => panic!("shutdown finished with parked health job: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        late_http.write_all(b"{}").unwrap();
+        late_sse.write_all(b"{}").unwrap();
+        let http_response = read_response_with_timeout(&mut late_http, Duration::from_secs(3));
         assert!(
-            late_response.contains("503") || late_response.is_empty(),
-            "late request must be refused (503) or the socket closed: {late_response:?}"
+            http_response.starts_with("HTTP/1.1 503") && http_response.contains("shutting_down"),
+            "late HTTP request must be refused with exact 503 shutting_down: {http_response:?}"
+        );
+        let sse_response = read_response_with_timeout(&mut late_sse, Duration::from_secs(3));
+        assert!(
+            sse_response.starts_with("HTTP/1.1 503") && sse_response.contains("shutting_down"),
+            "late SSE request must be refused with exact 503 shutting_down: {sse_response:?}"
         );
         barrier.release();
         assert_eq!(client.await.unwrap().status, 200);
-        assert_eq!(shutdown.await.unwrap(), ShutdownOutcome::Graceful);
+        assert_eq!(shutdown.await, ShutdownOutcome::Graceful);
         reopen(&state).expect("shutdown after refuse must release patrol.lock immediately");
     });
 }
@@ -464,4 +491,130 @@ fn real_sigint_shutdown_releases_lock() {
     assert_eq!(request(addr, "GET", "/api/health", &[], None).status, 200);
     signal_and_wait(&mut child, rustix::process::Signal::INT);
     reopen(&state).expect("SIGINT shutdown must release patrol.lock");
+}
+
+#[test]
+fn invalid_max_readers_is_rejected_and_config_grace_bounds_shutdown() {
+    let dir = TestDir::new("r26-config");
+    let state = dir.state();
+    seed_admin(&state);
+    run_async(async {
+        let mut invalid = ServerConfig::new(&state, 0);
+        invalid.max_readers = 0;
+        assert!(matches!(
+            start(invalid).await,
+            Err(patrol_server::ServerError::Store(
+                patrol_store::StoreError::InvalidConfig(_)
+            ))
+        ));
+        let barrier = Barrier::new();
+        let _guard = barrier.guard();
+        let mut config = ServerConfig::new(&state, 0);
+        config.shutdown_grace = Duration::from_millis(150);
+        config.store_job_hook = Some(barrier.hook());
+        let server = start(config).await.expect("start");
+        let addr = server.local_addr();
+        let client =
+            tokio::task::spawn_blocking(move || request(addr, "GET", "/api/health", &[], None));
+        barrier.wait_entered(1);
+        let started = Instant::now();
+        let outcome = server.shutdown().await;
+        assert_eq!(outcome, ShutdownOutcome::Pending);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shutdown() must use config.shutdown_grace, not the 10 s default"
+        );
+        barrier.release();
+        let _ = client.await;
+    });
+    reopen(&state).expect("after pending job completes the lock must be free");
+}
+
+#[test]
+fn shutdown_waits_for_non_health_admitted_job_with_permit_and_gate() {
+    run_async(async {
+        let dir = TestDir::new("r26-nonhealth");
+        let state = dir.state();
+        seed_admin(&state);
+        let barrier = Barrier::new();
+        let _guard = barrier.guard();
+        let mut config = ServerConfig::new(&state, 0);
+        config.store_job_hook = Some(barrier.hook());
+        let server = start(config).await.expect("start");
+        let addr = server.local_addr();
+        let client = tokio::task::spawn_blocking(move || {
+            request(addr, "POST", "/api/cards", &[], Some("{}"))
+        });
+        barrier.wait_entered(1);
+        assert!(matches!(reopen(&state), Err(StoreError::Locked)));
+        let mut shutdown = tokio::spawn(async move { server.shutdown().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut shutdown)
+                .await
+                .is_err(),
+            "shutdown returned while a non-health admitted job still held the store"
+        );
+        barrier.release();
+        let response = client.await.unwrap();
+        assert!(
+            response.status == 401 || response.status == 403,
+            "unauthenticated POST must be rejected after the job resumes: {}",
+            response.status
+        );
+        assert_eq!(shutdown.await.unwrap(), ShutdownOutcome::Graceful);
+        reopen(&state).expect("non-health graceful shutdown must release patrol.lock immediately");
+    });
+}
+
+#[test]
+fn shutdown_waits_for_parked_sse_stream_guard_and_releases_lock() {
+    run_async(async {
+        let dir = TestDir::new("r26-sse-parked");
+        let state = dir.state();
+        seed_default_users(&state);
+        let barrier = Barrier::new();
+        let _guard = barrier.guard();
+        let mut config = ServerConfig::new(&state, 0);
+        config.sse_stream_hook = Some(barrier.hook());
+        let server = start(config).await.expect("start");
+        let addr = server.local_addr();
+        let (cookie, _csrf, login) =
+            tokio::task::spawn_blocking(move || web_login(addr, "admin", "admin-password-123"))
+                .await
+                .unwrap();
+        assert_eq!(login.status, 200, "{}", login.body_text());
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        let raw = format!(
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut byte = [0u8; 1];
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            match std::io::Read::read(&mut stream, &mut byte) {
+                Ok(0) => panic!("stream closed before headers"),
+                Ok(_) => header.push(byte[0]),
+                Err(error) => panic!("read header: {error}"),
+            }
+        }
+        assert!(
+            header.starts_with(b"HTTP/1.1 200"),
+            "{:?}",
+            String::from_utf8_lossy(&header)
+        );
+        barrier.wait_entered(1);
+        let mut shutdown = tokio::spawn(async move { server.shutdown().await });
+        // Hold past the 2 s connection flush: the connection task is aborted, so only the
+        // tracked stream guard can keep shutdown pending until the stream task exits.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2_200), &mut shutdown)
+                .await
+                .is_err(),
+            "shutdown returned while a parked SSE stream guard still held AppState"
+        );
+        barrier.release();
+        assert_eq!(shutdown.await.unwrap(), ShutdownOutcome::Graceful);
+        reopen(&state).expect("parked SSE graceful shutdown must release patrol.lock immediately");
+    });
 }

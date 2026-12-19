@@ -1415,7 +1415,10 @@ fn deterministic_stop_active_execution_cancels_and_rejects_old_or_divergent_exec
     assert_eq!(stop.json()["card"]["version"], 4);
     assert_eq!(stop.json()["execution"]["state"], "cancelled");
     hook.release();
-    rt.block_on(server.shutdown());
+    assert_eq!(
+        rt.block_on(server.shutdown()),
+        patrol_server::ShutdownOutcome::Graceful
+    );
 
     let store =
         patrol_store::Store::open(patrol_store::StoreConfig::new(&state), now_ms()).unwrap();
@@ -2089,7 +2092,10 @@ fn sse_session_expiry_closes_stream_and_does_not_touch_in_process_loopback() {
         client.wait_eof(Duration::from_secs(6)),
         "expired session SSE stream must close"
     );
-    rt.block_on(server.shutdown());
+    assert_eq!(
+        rt.block_on(server.shutdown()),
+        patrol_server::ShutdownOutcome::Graceful
+    );
     let store =
         patrol_store::Store::open(patrol_store::StoreConfig::new(&state), now_ms()).unwrap();
     let view = store.read_view().unwrap();
@@ -2178,11 +2184,16 @@ fn sigterm_inflight_command_stage_proven_by_hook() {
     }
     let shutdown_thread = std::thread::spawn(move || {
         // Move the server into a scoped runtime block; release hook shortly after spawn.
-        rt.block_on(async move { server.shutdown().await });
+        rt.block_on(async move { server.shutdown().await })
     });
     hook.release();
     let request_result = request_thread.join().unwrap();
-    shutdown_thread.join().unwrap();
+    let shutdown_outcome = shutdown_thread.join().unwrap();
+    assert_eq!(
+        shutdown_outcome,
+        patrol_server::ShutdownOutcome::Graceful,
+        "in-flight command hook shutdown must be graceful before reopening the store"
+    );
     match request_result {
         Ok(response) => {
             assert!(

@@ -269,7 +269,10 @@ fn admin_wire_requires_key_admin_pat_and_audits_rejections_without_secrets() {
         assert_eq!(health.status, 200, "{}", health.body_text());
         let valid_again = admin_get(addr, "/api/admin/users", &admin_pat, &key);
         assert_eq!(valid_again.status, 200);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let audits = view.audit_entries().unwrap();
@@ -546,7 +549,10 @@ fn admin_user_create_lifecycle_role_disable_replay_and_last_admin_guard() {
         // Operator PAT cannot access admin list.
         let op_list = admin_get(addr, "/api/admin/users", &operator_pat, &key);
         assert_eq!(op_list.status, 403);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
@@ -871,7 +877,10 @@ fn admin_sessions_tokens_pat_replay_revoke_and_no_secret_persistence() {
             );
             assert_eq!(response.status, 401);
         }
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
@@ -962,7 +971,10 @@ fn admin_key_rotation_on_restart_keeps_pats_and_invalidates_old_key() {
             admin_get(addr, "/api/admin/users", &admin_pat, &key1).status,
             200
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         // Simulate restart (new process key generation invalidates old admin proofs).
         let port = addr.port();
@@ -1014,7 +1026,10 @@ fn admin_key_rotation_on_restart_keeps_pats_and_invalidates_old_key() {
             .status,
             403
         );
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1210,7 +1225,10 @@ fn admin_create_user_never_persists_password_or_fast_derivative_and_replay_uses_
         let new_replay = admin_post(addr, "/api/admin/users", &admin_pat, &key, &new_body);
         assert_eq!(new_replay.status, 200, "{}", new_replay.body_text());
         assert_eq!(new_replay.body_text(), created_text);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
