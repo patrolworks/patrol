@@ -14,7 +14,7 @@ Cargo workspace (resolver 2, Rust toolchain pinned to 1.95.0 in `rust-toolchain.
 | `patrol-kernel` | `crates/patrol-kernel` | Pure `#![no_std]` + `extern crate alloc` kernel: ordered `Value`, rubric/scoring, gates, selection and problems with no I/O dependencies |
 | `patrol-store` | `crates/patrol-store` | SQLite single-writer/WAL store, migrations, cards/requests/executions/outbox/approvals/audit and typed auth APIs |
 | `patrol-auth` | `crates/patrol-auth` | Authentication core: authorization policy, Argon2id passwords, sessions/CSRF, PAT, throttle and admin key proof |
-| `patrol-engine` | `crates/patrol-engine` | Pure deterministic fake engine, HMAC blind ids (`blind`) and embedded data-only plugin/rubric catalog (`catalog`) with no SQLite/tokio/filesystem/clock runtime loading |
+| `patrol-engine` | `crates/patrol-engine` | Pure deterministic fake engine, HMAC blind ids (`blind`) and embedded data-only plugin/rubric catalog (`catalog`) with no SQLite/tokio/filesystem/clock runtime loading plus R2.7.1 pure decisions/Clock/EventSink/RuntimePort |
 | `patrol-server` | `crates/patrol-server` | Loopback HTTP/1.1 daemon lib/bin: auth wire, cards add/show/board/start/stop/retry/approve, admin online API, minimal SSE events, fake engine worker/outbox/witness/recovery, limits/timeouts, graceful shutdown |
 | `patrol-cli` | `crates/patrol-cli` | `patrol` binary: offline bootstrap/init/recover/PAT/doctor and online login/add/show/board/start/stop/retry/approve/admin user/session/token over loopback HTTP |
 
@@ -553,3 +553,18 @@ revalidation/caps preserved, restore epoch rotation (old cursor 410), doctor sch
 EventSource+validate/head web client with Node tests. 600/500-event persistence and sustained
 10 ev/s x 60 s tests prove no loss/duplication; SPA and Playwright/Chromium remain R2.2.2.x.
 
+### R2.7.1 Engine pure decisions, Clock/RuntimePort minimum and repo policy
+
+See `docs/ARCHITECTURE.md` and `docs/R2.7.1.md`. `patrol-engine` now owns pure synchronous
+decisions for spec/effect/recovery (event/visibility classification, CAS input rules, stop reveal,
+fake plan/result settlement, witness field validation and Absent/Valid/Forged/I/O classification,
+strict and legacy recovery decisions), an injected `Clock`, a post-commit `EventSink` port and a
+synchronous unstable `RuntimePort` (typed tickets/receipts, explicit deadlines, stop/reconcile; fake
+adapter in `patrol-server`). The shell retains exclusive ownership of `Store::write`/`WriteTxn`,
+`patrol.lock`, `effect_gate -> Store::write`, witness/evidence I/O and HTTP/SSE; pure decisions are
+called inside the same `WriteTxn` after auth/actor revalidation and replay-before-CAS, and
+`EventSink` receives committed events only after `Store::write` returns. `repo_policy.rs` enforces
+the engine dependency allowlist (`patrol-kernel`, `patrol-contracts`, `hmac = "=0.12.1"`,
+`sha2 = "=0.10.9"`), forbidden directions/imports/unsafe and acyclic workspace graph offline in the
+normal test run, with synthetic mutants. No behavior/schema/dependency/frozen/`.github` changes;
+R2.7.2 remains a later incremental card decided in R3.1.

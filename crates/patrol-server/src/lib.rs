@@ -14,6 +14,7 @@ pub mod cursor;
 mod engine_core;
 pub mod events;
 pub mod hooks;
+pub mod ports;
 pub mod projection;
 mod server;
 pub mod spec;

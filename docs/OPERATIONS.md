@@ -96,3 +96,25 @@ patrol restore --bundle /safe/place/patrol-bundle-YYYYMMDD --state-dir /path/to/
 - **Limitações:** cliente web desta fatia é módulo ESM testado via Node/EventSource fake (sem SPA,
   Playwright/Chromium ou assets embutidos — R2.2.2.x); sem backfill histórico; sem prune; sem
   R6.3/rede/harness real.
+
+## Engine boundaries and architecture policy (R2.7.1)
+
+- **Build/test:** `cargo test --workspace --locked` runs `patrol-engine` pure decision/port tests and
+  `crates/patrol-engine/tests/repo_policy.rs` (offline manifest/lock graph and production import
+  scan). Focused command: `cargo test -p patrol-engine --test repo_policy --locked`.
+- **Rules:** `patrol-engine` may depend only on `patrol-kernel`, `patrol-contracts`,
+  `hmac = "=0.12.1"` and `sha2 = "=0.10.9"`; it must not import store/server/cli/auth, tokio,
+  rusqlite, hyper/serde, std fs/net/process/time/thread/env/os/io or `unsafe`. `patrol-store` and
+  `patrol-auth` must not depend on `patrol-engine`; `patrol-server` must depend on it and remains the
+  composition shell. Do not add `StorePort`/`EvidencePort` or hidden engine I/O.
+- **Transaction/lock order:** only the shell calls `Store::write`/`WriteTxn`; lock order is
+  `effect_gate -> Store::write`; transactions stay short and contain no filesystem/witness/network
+  I/O or system-clock reads. Pure engine decisions run inside the same `WriteTxn` after
+  credential/actor revalidation and replay-before-CAS; audit/card mutation/`card_events` commit
+  atomically. Witness/evidence adapters stay outside the transaction; `EventSink` notifications are
+  emitted only after commit.
+- **Ports:** `SystemClock` (`patrol-server::ports`) supplies `Clock::now_ms()`; `EventHub` implements
+  `EventSink`; `FakeRuntimePort` is an in-memory deterministic adapter for the unstable synchronous
+  `RuntimePort` (`unstable until R3.1 runtime/1`) with explicit deadlines, typed tickets/receipts,
+  stop and reconcile. Real harness/runtime adapters/network are R3.1 only; R2.7.2 migration is not
+  required for R3.1.
