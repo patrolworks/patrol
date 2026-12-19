@@ -1460,12 +1460,368 @@ fn tokenize_rust(sanitized: &str) -> Vec<String> {
             index += 2;
             continue;
         }
+        if matches!(
+            ch,
+            '#' | '[' | ']' | '(' | ')' | '{' | '}' | '!' | '=' | ',' | ';'
+        ) {
+            tokens.push(ch.to_string());
+            index += 1;
+            continue;
+        }
         index += 1;
     }
     tokens
 }
 
-fn engine_import_violations(source: &str) -> Vec<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IncludeKind {
+    Code,
+    Data,
+}
+
+#[derive(Clone, Debug)]
+struct IncludeUse {
+    kind: IncludeKind,
+    literal: Option<String>,
+    non_literal: bool,
+}
+
+fn skip_ws_and_comments(chars: &[char], mut index: usize) -> usize {
+    loop {
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        if chars.get(index) == Some(&'/') && chars.get(index + 1) == Some(&'/') {
+            index += 2;
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if chars.get(index) == Some(&'/') && chars.get(index + 1) == Some(&'*') {
+            index += 2;
+            let mut depth = 1usize;
+            while index < chars.len() && depth > 0 {
+                if chars[index] == '/' && chars.get(index + 1) == Some(&'*') {
+                    depth += 1;
+                    index += 2;
+                } else if chars[index] == '*' && chars.get(index + 1) == Some(&'/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    index
+}
+
+fn parse_rust_string_literal(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut index = skip_ws_and_comments(chars, start);
+    let mut byte_prefix = false;
+    if chars.get(index) == Some(&'b') {
+        byte_prefix = true;
+        index += 1;
+    }
+    // Raw string r"..." / r#"..."# (and br#"..."#).
+    if chars.get(index) == Some(&'r') {
+        let mut cursor = index + 1;
+        let mut hashes = 0usize;
+        while chars.get(cursor) == Some(&'#') {
+            hashes += 1;
+            cursor += 1;
+        }
+        if chars.get(cursor) == Some(&'"') {
+            cursor += 1;
+            let content_start = cursor;
+            while cursor < chars.len() {
+                if chars[cursor] == '"' {
+                    let mut end_hashes = 0usize;
+                    while chars.get(cursor + 1 + end_hashes) == Some(&'#') {
+                        end_hashes += 1;
+                    }
+                    if end_hashes >= hashes {
+                        let text: String = chars[content_start..cursor].iter().collect();
+                        return Some((text, cursor + 1 + hashes));
+                    }
+                }
+                cursor += 1;
+            }
+            return None;
+        }
+        if byte_prefix {
+            return None;
+        }
+    }
+    if chars.get(index) == Some(&'"') {
+        index += 1;
+        let mut text = String::new();
+        let mut escaped = false;
+        while index < chars.len() {
+            let ch = chars[index];
+            index += 1;
+            if escaped {
+                text.push(match ch {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '\\' => '\\',
+                    '"' => '"',
+                    other => other,
+                });
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some((text, index));
+            } else {
+                text.push(ch);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_include_path(source_file: &str, include: &str) -> Option<String> {
+    if include.is_empty() || include.starts_with('/') || include.contains('\\') {
+        return None;
+    }
+    let mut parts: Vec<&str> = source_file.split('/').collect();
+    parts.pop();
+    for segment in include.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn include_path_allowed(resolved: &str) -> bool {
+    resolved.starts_with("crates/patrol-engine/src/")
+        || resolved.starts_with("crates/patrol-engine/catalog/")
+        || resolved.starts_with("conformance/kernel/fixtures/")
+}
+
+/// Scan source for `include!`/`include_str!`/`include_bytes!` invocations outside comments and
+/// string literals, preserving the literal argument so paths can be resolved against `source_file`.
+fn collect_include_uses(source: &str) -> Vec<IncludeUse> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut uses = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let current = chars[index];
+        let next = chars.get(index + 1).copied();
+        if current == '/' && next == Some('/') {
+            index += 2;
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if current == '/' && next == Some('*') {
+            index += 2;
+            let mut depth = 1usize;
+            while index < chars.len() && depth > 0 {
+                if chars[index] == '/' && chars.get(index + 1) == Some(&'*') {
+                    depth += 1;
+                    index += 2;
+                } else if chars[index] == '*' && chars.get(index + 1) == Some(&'/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        let raw_prefix = if current == 'r' {
+            Some(index + 1)
+        } else if current == 'b' && next == Some('r') {
+            Some(index + 2)
+        } else {
+            None
+        };
+        if let Some(mut cursor) = raw_prefix {
+            let mut hashes = 0usize;
+            while chars.get(cursor) == Some(&'#') {
+                hashes += 1;
+                cursor += 1;
+            }
+            if chars.get(cursor) == Some(&'"') {
+                cursor += 1;
+                while cursor < chars.len() {
+                    if chars[cursor] == '"' {
+                        let mut end_hashes = 0usize;
+                        while chars.get(cursor + 1 + end_hashes) == Some(&'#') {
+                            end_hashes += 1;
+                        }
+                        if end_hashes >= hashes {
+                            cursor += 1 + hashes;
+                            break;
+                        }
+                    }
+                    cursor += 1;
+                }
+                index = cursor;
+                continue;
+            }
+        }
+        if current == '"' {
+            index += 1;
+            let mut escaped = false;
+            while index < chars.len() {
+                let ch = chars[index];
+                index += 1;
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if current == '\'' {
+            if next == Some('\\') {
+                let mut cursor = index + 2;
+                while cursor < chars.len() && chars[cursor] != '\'' {
+                    cursor += 1;
+                }
+                if cursor < chars.len() {
+                    index = cursor + 1;
+                    continue;
+                }
+            } else if next.is_some() && chars.get(index + 2) == Some(&'\'') {
+                index += 3;
+                continue;
+            }
+        }
+        if current.is_ascii_alphabetic() || current == '_' {
+            let start = index;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric() || chars[index] == '_')
+            {
+                index += 1;
+            }
+            let ident: String = chars[start..index].iter().collect();
+            let kind = match ident.as_str() {
+                "include" => Some(IncludeKind::Code),
+                "include_str" | "include_bytes" => Some(IncludeKind::Data),
+                _ => None,
+            };
+            let Some(kind) = kind else {
+                continue;
+            };
+            let bang = skip_ws_and_comments(&chars, index);
+            if chars.get(bang) != Some(&'!') {
+                continue;
+            }
+            let open = skip_ws_and_comments(&chars, bang + 1);
+            if chars.get(open) != Some(&'(') {
+                continue;
+            }
+            let arg_start = skip_ws_and_comments(&chars, open + 1);
+            match parse_rust_string_literal(&chars, arg_start) {
+                Some((literal, after)) => {
+                    uses.push(IncludeUse {
+                        kind,
+                        literal: Some(literal),
+                        non_literal: false,
+                    });
+                    index = after;
+                }
+                None => {
+                    uses.push(IncludeUse {
+                        kind,
+                        literal: None,
+                        non_literal: true,
+                    });
+                    index = arg_start;
+                }
+            }
+            continue;
+        }
+        index += 1;
+    }
+    uses
+}
+
+fn include_macro_violations(source_file: &str, source: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for used in collect_include_uses(source) {
+        if used.kind == IncludeKind::Code {
+            violations.push("forbidden engine include! macro".to_string());
+            continue;
+        }
+        if used.non_literal {
+            violations.push("engine include macro requires a literal path".to_string());
+            continue;
+        }
+        let Some(literal) = used.literal else {
+            violations.push("engine include macro requires a literal path".to_string());
+            continue;
+        };
+        let Some(resolved) = normalize_include_path(source_file, &literal) else {
+            violations.push("engine include path escapes allowed roots".to_string());
+            continue;
+        };
+        if !include_path_allowed(&resolved) {
+            violations.push(format!(
+                "engine include path outside allowed roots: {resolved}"
+            ));
+        }
+    }
+    violations
+}
+
+fn attribute_path_violations(tokens: &[String]) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if tokens[index] == "#" {
+            let mut cursor = index + 1;
+            if tokens.get(cursor).map(String::as_str) == Some("!") {
+                cursor += 1;
+            }
+            if tokens.get(cursor).map(String::as_str) == Some("[") {
+                let mut depth = 0usize;
+                cursor += 1;
+                while cursor < tokens.len() {
+                    match tokens[cursor].as_str() {
+                        "[" => depth += 1,
+                        "]" => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        "path" => {
+                            violations.push(
+                                "forbidden engine #[path]/cfg_attr(path) attribute".to_string(),
+                            );
+                        }
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+                index = cursor;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    violations
+}
+
+fn engine_import_violations_for(source_file: &str, source: &str) -> Vec<String> {
     const FORBIDDEN_CRATES: [&str; 19] = [
         "tokio",
         "rusqlite",
@@ -1503,7 +1859,9 @@ fn engine_import_violations(source: &str) -> Vec<String> {
     let mut sanitized = strip_rust_comments_and_strings(source);
     sanitized = sanitized.replace("#![forbid(unsafe_code)]", " ");
     let tokens = tokenize_rust(&sanitized);
-    let mut violations = Vec::new();
+    let mut violations = vec![];
+    violations.extend(attribute_path_violations(&tokens));
+    violations.extend(include_macro_violations(source_file, source));
     for token in &tokens {
         if FORBIDDEN_CRATES.contains(&token.as_str()) {
             violations.push(format!("forbidden engine crate/import: {token}"));
@@ -1550,6 +1908,10 @@ fn engine_import_violations(source: &str) -> Vec<String> {
     violations.sort();
     violations.dedup();
     violations
+}
+
+fn engine_import_violations(source: &str) -> Vec<String> {
+    engine_import_violations_for("crates/patrol-engine/src/lib.rs", source)
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1831,9 +2193,15 @@ fn engine_source_imports_forbid_io_clock_crates_store_and_unsafe_mutants() {
     collect_rs_files(&repo_root().join("crates/patrol-engine/src"), &mut files);
     files.sort();
     assert!(files.len() >= 8, "expected engine source files: {files:?}");
+    let root = repo_root();
     for file in &files {
         let text = fs::read_to_string(file).unwrap();
-        let violations = engine_import_violations(&text);
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let violations = engine_import_violations_for(&relative, &text);
         assert!(
             violations.is_empty(),
             "{} violates engine purity: {violations:?}",
@@ -1902,6 +2270,38 @@ fn engine_source_imports_forbid_io_clock_crates_store_and_unsafe_mutants() {
         ("unsafe fn", "pub unsafe fn f() {}\n"),
         ("unsafe block", "pub fn f() { unsafe { } }\n"),
         ("extern forbidden", "extern crate tokio;\n"),
+        (
+            "path attribute",
+            "#[path = \"../../patrol-store/src/zz_probe.rs\"]\nmod zz_probe;\n",
+        ),
+        (
+            "path attribute raw string",
+            "#[path = r#\"../../patrol-store/src/zz_probe.rs\"#]\nmod zz_probe;\n",
+        ),
+        (
+            "cfg_attr path attribute",
+            "#[cfg_attr(any(), path = \"../../patrol-store/src/zz_probe.rs\")]\nmod zz_probe;\n",
+        ),
+        (
+            "include macro",
+            "include!(\"../../patrol-store/src/zz_probe.rs\");\n",
+        ),
+        (
+            "include_str outside engine",
+            "pub const P: &str = include_str!(\"../../patrol-store/src/zz_probe.rs\");\n",
+        ),
+        (
+            "include_bytes outside engine",
+            "pub const P: &[u8] = include_bytes!(\"../../patrol-store/src/zz_probe.rs\");\n",
+        ),
+        (
+            "include non-literal",
+            "include!(concat!(\"../../patrol-store/src/\", \"zz_probe.rs\"));\n",
+        ),
+        (
+            "include_str non-literal",
+            "pub const P: &str = include_str!(concat!(\"../catalog/\", \"x\"));\n",
+        ),
     ] {
         assert!(
             !engine_import_violations(source).is_empty(),
@@ -1914,4 +2314,29 @@ fn engine_source_imports_forbid_io_clock_crates_store_and_unsafe_mutants() {
         "comments/strings must not false-positive"
     );
     assert!(engine_import_violations("#![forbid(unsafe_code)]\npub fn f() {}\n").is_empty());
+    assert!(engine_import_violations(
+        "// #[path = \"../../x.rs\"] include!(\"../../x.rs\")\npub const S: &str = \"include!(x) #[path]\";\n"
+    )
+    .is_empty());
+    // Approved R2.1.1 data includes stay allowed only inside engine crate/approved fixtures.
+    assert!(engine_import_violations(
+        "pub const C: &str = include_str!(\"../catalog/plugins/p/plugin.json\");\n"
+    )
+    .is_empty());
+    let catalog = "crates/patrol-engine/src/catalog_data.rs";
+    assert!(engine_import_violations_for(
+        catalog,
+        "pub const C: &str = include_str!(\"../../../conformance/kernel/fixtures/x.yaml\");\n"
+    )
+    .is_empty());
+    for escaped in [
+        "include_str!(\"../../../crates/patrol-store/src/zz_probe.rs\");\n",
+        "include_bytes!(\"/etc/passwd\");\n",
+        "include_str!(\"../../../../outside\");\n",
+    ] {
+        assert!(
+            !engine_import_violations_for(catalog, escaped).is_empty(),
+            "escaped include must fail: {escaped}"
+        );
+    }
 }

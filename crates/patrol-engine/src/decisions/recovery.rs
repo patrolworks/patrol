@@ -234,6 +234,39 @@ mod tests {
     }
 
     #[test]
+    fn pending_strict_decision_exhaustive_table_covers_every_variant() {
+        use StrictRecoveryDecision::*;
+        let all = [
+            NotStrict,
+            OriginInvalid,
+            WindowInvalid,
+            NeverOpenedAbsent,
+            NeverOpenedLedgerPresent,
+            NeverOpenedIo,
+            WindowLedgerValid,
+            WindowLedgerInvalid,
+            WindowAbsent,
+        ];
+        for decision in all {
+            assert_eq!(
+                decide_pending_strict_recovery(true, decision),
+                StrictPendingDecision::Uncertain(StrictUncertainReason::RestoreQuarantined),
+                "restore quarantined must dominate {decision:?}"
+            );
+            let expected = if decision == NeverOpenedAbsent {
+                StrictPendingDecision::Skip
+            } else {
+                StrictPendingDecision::Uncertain(StrictUncertainReason::EffectStateInvalid)
+            };
+            assert_eq!(
+                decide_pending_strict_recovery(false, decision),
+                expected,
+                "pending decision mismatch for {decision:?}"
+            );
+        }
+    }
+
+    #[test]
     fn strict_classification_feeds_claimed_decision_end_to_end() {
         let decision = crate::decisions::effect::classify_strict_recovery(
             StrictEffectObservation::NeverOpened(NeverOpenedLedgerObservation::IoError),

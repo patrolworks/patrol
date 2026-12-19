@@ -24,6 +24,12 @@ macOS); no workflow change is required.
   `patrol_cli`, `patrol_auth` or any network/async runtime; `unsafe` is forbidden. Pure data
   structures (`std::collections`, `std::fmt`, `std::error`, `std::str`, `std::sync::Mutex` for
   in-memory test/event fixtures) are allowed. Comments and string literals do not count as imports.
+- **No external code inclusion:** `#[path = ...]` attributes (including `cfg_attr(..., path = ...)`)
+  and the `include!` macro are forbidden anywhere in `patrol-engine`. `include_str!`/`include_bytes!`
+  are data-only and allowed only when their literal path resolves under `crates/patrol-engine/src/`,
+  `crates/patrol-engine/catalog/` or the frozen `conformance/kernel/fixtures/` (existing R2.1.1
+  catalog data); paths escaping those roots, non-literal arguments and non-data `include!` fail the
+  policy. The source scan covers every `.rs` file under `crates/patrol-engine/src` recursively.
 
 ## 2. Functional core / imperative shell (MUST)
 
