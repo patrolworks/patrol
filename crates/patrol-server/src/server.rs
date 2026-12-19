@@ -29,8 +29,10 @@ use crate::blind_key::{
 use crate::engine_core::{EngineCore, EngineError};
 use crate::events::EventHub;
 use crate::hooks::{EngineHooks, NoopHooks};
+use crate::ports::SystemClock;
 use crate::sse;
 use crate::witness::WitnessError;
+use patrol_engine::clock::Clock;
 
 /// Maximum request body accepted on any route (64 KiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -577,7 +579,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
     if config.euid == 0 {
         return Err(ServerError::RootRefused);
     }
-    let now = system_now_ms();
+    let now = SystemClock.now_ms();
     let mut store_config = StoreConfig::new(&config.state_dir);
     // One extra reader slot is reserved for the engine worker's periodic recovery reads so the
     // HTTP admission permits (`config.max_readers`) cannot be starved into `ReaderLimit`.
@@ -664,6 +666,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
 }
 
 fn worker_loop(engine: Arc<EngineCore>, control: Arc<WorkerControl>) {
+    let clock = SystemClock;
     loop {
         if control.stop_requested() {
             break;
@@ -672,7 +675,7 @@ fn worker_loop(engine: Arc<EngineCore>, control: Arc<WorkerControl>) {
             if control.stop_requested() {
                 return;
             }
-            let now = system_now_ms();
+            let now = clock.now_ms();
             match engine.process_next(now) {
                 Ok(crate::engine_core::ProcessOutcome::Idle)
                 | Ok(crate::engine_core::ProcessOutcome::Stopped)
@@ -684,7 +687,7 @@ fn worker_loop(engine: Arc<EngineCore>, control: Arc<WorkerControl>) {
         if control.stop_requested() {
             break;
         }
-        let _ = engine.reconcile_periodic(system_now_ms());
+        let _ = engine.reconcile_periodic(clock.now_ms());
         let _ = control.wait(Duration::from_millis(50));
     }
 }

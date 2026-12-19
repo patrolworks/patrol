@@ -705,3 +705,70 @@ fn real_sse_stream_emits_blind_changed_true_without_version() {
         server.shutdown().await;
     });
 }
+
+#[test]
+fn stop_in_blind_inserts_stopped_decision_and_reveals_via_engine_decision() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = TestDir::new("spec-stop-reveal");
+        let state = dir.state();
+        seed_default_users(&state);
+        let server = start(ServerConfig::new(&state, 0)).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let operator = pat_for(addr, "operator", "operator-password-123");
+        let fixture = json!({
+            "outcome": {"A": "succeeded", "B": "succeeded", "C": "succeeded"},
+            "review_outcome": {"A": "scored", "B": "scored", "C": "scored"},
+            "scores": {"A": 3, "B": 4, "C": 3},
+            "review_mode": "operator-submit",
+            "reviewer_actor_id": "u-operator"
+        });
+        let (card_id, token) = add_spec_card(addr, &admin, "stop-reveal-1", fixture);
+        let start = post(
+            addr,
+            &admin,
+            &format!("/api/cards/{card_id}/start"),
+            &json!({"request_id": "stop-reveal-start", "expected_version_token": token}),
+        );
+        assert_eq!(start.status, 200, "{}", start.body_text());
+        let mut blind_token = None;
+        for _ in 0..200 {
+            let show = get(addr, &operator, &format!("/api/cards/{card_id}"));
+            assert_eq!(show.status, 200, "{}", show.body_text());
+            let body = show.json();
+            if body["blind"] == true
+                && body["round"]["reviews"]
+                    .as_array()
+                    .is_some_and(|reviews| reviews.len() == 3)
+            {
+                blind_token = body["version_token"].as_str().map(str::to_string);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let blind_token = blind_token.expect("blind round with reviews");
+        let stop = post(
+            addr,
+            &operator,
+            &format!("/api/cards/{card_id}/stop"),
+            &json!({"request_id": "stop-reveal-stop", "expected_version_token": blind_token}),
+        );
+        assert_eq!(stop.status, 200, "{}", stop.body_text());
+        let shown = get(addr, &admin, &format!("/api/cards/{card_id}")).json();
+        assert_eq!(shown["blind"], false, "{shown}");
+        assert_eq!(shown["card"]["state"], "stopped", "{shown}");
+        assert_eq!(shown["decision"]["decision"], "stopped", "{shown}");
+        let audit = get(addr, &admin, &format!("/api/cards/{card_id}/audit"));
+        assert!(
+            audit.body_text().contains("blind.reveal"),
+            "stop reveal must be audited: {}",
+            audit.body_text()
+        );
+        server.shutdown().await;
+    });
+}

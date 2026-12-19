@@ -16,12 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::hooks::{EngineHooks, HookAction};
 
 pub const EFFECTS_DIRNAME: &str = "fake-effects";
-pub const RECORD_MAGIC: &str = "patrol-fake-effect-v1";
-pub const RECORD_VERSION: u32 = 1;
+pub const RECORD_MAGIC: &str = patrol_engine::decisions::effect::FAKE_WITNESS_MAGIC;
+pub const RECORD_VERSION: u32 = patrol_engine::decisions::effect::FAKE_WITNESS_VERSION;
 pub const MAX_RECORD_BYTES: u64 = 64 * 1024;
-const MAX_DISPATCH_KEY_BYTES: usize = 512;
-const MAX_EXECUTION_ID_BYTES: usize = 256;
-const MAX_RESULT_BYTES: usize = 8192;
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
@@ -91,6 +88,13 @@ pub enum WitnessState {
     Indeterminate,
 }
 
+/// Pure engine classification plus the parsed valid record (if Valid).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessDecision {
+    pub classification: patrol_engine::decisions::effect::WitnessClassification,
+    pub record: Option<WitnessRecord>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
     Published(WitnessRecord),
@@ -114,15 +118,17 @@ fn record_checksum(
     result: &str,
     result_sha256: &str,
 ) -> String {
-    let material = format!(
-        "{RECORD_MAGIC}\0{RECORD_VERSION}\0{dispatch_key}\0{execution_id}\0{result}\0{result_sha256}"
-    );
-    patrol_store::sha256_hex(material.as_bytes())
+    patrol_engine::decisions::effect::fake_witness_checksum(
+        dispatch_key,
+        execution_id,
+        result,
+        result_sha256,
+    )
 }
 
 impl WitnessRecord {
     pub fn new(dispatch_key: &str, execution_id: &str, result: &str) -> Self {
-        let result_sha256 = patrol_store::sha256_hex(result.as_bytes());
+        let result_sha256 = patrol_engine::decisions::effect::fake_witness_result_sha256(result);
         let checksum = record_checksum(dispatch_key, execution_id, result, &result_sha256);
         Self {
             version: RECORD_VERSION,
@@ -136,40 +142,17 @@ impl WitnessRecord {
     }
 
     pub fn is_valid_for(&self, expected_dispatch_key: &str) -> bool {
-        if self.version != RECORD_VERSION || self.magic != RECORD_MAGIC {
-            return false;
-        }
-        if self.dispatch_key.is_empty()
-            || self.dispatch_key.len() > MAX_DISPATCH_KEY_BYTES
-            || self.dispatch_key != expected_dispatch_key
-            || self.execution_id.is_empty()
-            || self.execution_id.len() > MAX_EXECUTION_ID_BYTES
-            || self.result.is_empty()
-            || self.result.len() > MAX_RESULT_BYTES
-        {
-            return false;
-        }
-        if self.result_sha256.len() != 64
-            || !self
-                .result_sha256
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            || self.result_sha256 != patrol_store::sha256_hex(self.result.as_bytes())
-        {
-            return false;
-        }
-        let expected = record_checksum(
-            &self.dispatch_key,
-            &self.execution_id,
-            &self.result,
-            &self.result_sha256,
-        );
-        self.checksum.len() == 64
-            && self
-                .checksum
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            && self.checksum == expected
+        let fields = patrol_engine::decisions::effect::FakeWitnessFields {
+            version: self.version,
+            magic: &self.magic,
+            dispatch_key: &self.dispatch_key,
+            execution_id: &self.execution_id,
+            result: &self.result,
+            result_sha256: &self.result_sha256,
+            checksum: &self.checksum,
+            expected_dispatch_key,
+        };
+        patrol_engine::decisions::effect::validate_fake_witness(&fields).is_ok()
     }
 }
 
@@ -282,30 +265,38 @@ impl EffectWitness {
         Ok(removed)
     }
 
-    /// Classify the final witness path for `dispatch_key`.
-    pub fn classify(&self, dispatch_key: &str) -> WitnessState {
+    /// Classify the final witness path using the pure engine classification (Absent vs forged
+    /// vs I/O error) and return the parsed valid record when applicable.
+    pub fn classify_decision(&self, dispatch_key: &str) -> WitnessDecision {
+        use patrol_engine::decisions::effect::{
+            classify_witness, WitnessClassification, WitnessObservation,
+        };
+        let observation = |classification: WitnessClassification| WitnessDecision {
+            classification,
+            record: None,
+        };
         if self.validate_state_dir().is_err() {
-            return WitnessState::Indeterminate;
+            return observation(classify_witness(WitnessObservation::IoError));
         }
         let dir = self.dir();
         match fs::symlink_metadata(&dir) {
             Ok(_) => {
                 if self.validate_dir_meta(&dir).is_err() {
-                    return WitnessState::Indeterminate;
+                    return observation(classify_witness(WitnessObservation::IoError));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return WitnessState::Absent;
+                return observation(classify_witness(WitnessObservation::Absent));
             }
-            Err(_) => return WitnessState::Indeterminate,
+            Err(_) => return observation(classify_witness(WitnessObservation::IoError)),
         }
         let path = self.final_path(dispatch_key);
         let before = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return WitnessState::Absent;
+                return observation(classify_witness(WitnessObservation::Absent));
             }
-            Err(_) => return WitnessState::Indeterminate,
+            Err(_) => return observation(classify_witness(WitnessObservation::IoError)),
         };
         if before.file_type().is_symlink()
             || !before.is_file()
@@ -314,7 +305,7 @@ impl EffectWitness {
             || before.nlink() != 1
             || before.len() > MAX_RECORD_BYTES
         {
-            return WitnessState::Indeterminate;
+            return observation(classify_witness(WitnessObservation::PresentInvalid));
         }
         let mut file = match OpenOptions::new()
             .read(true)
@@ -322,11 +313,11 @@ impl EffectWitness {
             .open(&path)
         {
             Ok(file) => file,
-            Err(_) => return WitnessState::Indeterminate,
+            Err(_) => return observation(classify_witness(WitnessObservation::IoError)),
         };
         let after = match file.metadata() {
             Ok(meta) => meta,
-            Err(_) => return WitnessState::Indeterminate,
+            Err(_) => return observation(classify_witness(WitnessObservation::IoError)),
         };
         if before.dev() != after.dev()
             || before.ino() != after.ino()
@@ -335,19 +326,40 @@ impl EffectWitness {
             || after.uid() != self.uid
             || after.len() > MAX_RECORD_BYTES
         {
-            return WitnessState::Indeterminate;
+            return observation(classify_witness(WitnessObservation::PresentInvalid));
         }
         let mut bytes = Vec::new();
         if Read::take(&mut file, MAX_RECORD_BYTES + 1)
             .read_to_end(&mut bytes)
             .is_err()
-            || bytes.len() as u64 > MAX_RECORD_BYTES
         {
-            return WitnessState::Indeterminate;
+            return observation(classify_witness(WitnessObservation::IoError));
+        }
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return observation(classify_witness(WitnessObservation::PresentInvalid));
         }
         match serde_json::from_slice::<WitnessRecord>(&bytes) {
-            Ok(record) if record.is_valid_for(dispatch_key) => WitnessState::Valid(record),
-            _ => WitnessState::Indeterminate,
+            Ok(record) if record.is_valid_for(dispatch_key) => WitnessDecision {
+                classification: classify_witness(WitnessObservation::PresentValid),
+                record: Some(record),
+            },
+            _ => observation(classify_witness(WitnessObservation::PresentInvalid)),
+        }
+    }
+
+    /// Classify the final witness path for `dispatch_key`.
+    pub fn classify(&self, dispatch_key: &str) -> WitnessState {
+        use patrol_engine::decisions::effect::WitnessClassification;
+        let decision = self.classify_decision(dispatch_key);
+        match decision.classification {
+            WitnessClassification::Absent => WitnessState::Absent,
+            WitnessClassification::Valid => decision
+                .record
+                .map(WitnessState::Valid)
+                .unwrap_or(WitnessState::Indeterminate),
+            WitnessClassification::Forged | WitnessClassification::IoError => {
+                WitnessState::Indeterminate
+            }
         }
     }
 

@@ -5547,9 +5547,12 @@ fn card_event_writer_enumeration_choke_point_and_no_trigger() {
     let helper_site = spec.find("fn card_update_spec(").unwrap();
     let helper = &spec[helper_site..(helper_site + 4000).min(spec.len())];
     assert!(
-        helper.contains("append_public_card_event("),
-        "card_update_spec choke point must publish classified events"
+        helper.contains("append_public_card_event(")
+            && helper.contains("classify_card_update_event(")
+            && helper.contains("map_spec_event("),
+        "card_update_spec choke point must publish decisions from the pure engine classifier"
     );
+    let engine_spec_policy = read("crates/patrol-engine/src/decisions/spec.rs");
     for required in [
         "\"spec.score\" | \"admin.quota\" => None",
         "\"spec.barrier\"",
@@ -5560,8 +5563,8 @@ fn card_event_writer_enumeration_choke_point_and_no_trigger() {
         "\"card.approve\"",
     ] {
         assert!(
-            helper.contains(required),
-            "card_update_spec classification missing {required}"
+            engine_spec_policy.contains(required),
+            "pure spec event classification missing {required}"
         );
     }
     // Legacy handlers only auto-publish through update_card_inner; they never have direct SQL.

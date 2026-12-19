@@ -2,7 +2,7 @@ mod support;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1558,6 +1558,122 @@ fn strict_admin_done_blocked_multiple_uncertain_with_ref_denies_without_effect()
                 .filter(|e| e.action == "effect.resolve.denied")
                 .count(),
             1
+        );
+    });
+}
+
+#[test]
+fn pending_strict_unreadable_ledger_marks_uncertain_with_effect_state_invalid() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = TestDir::new("effect-pending-unreadable");
+        let state = dir.state();
+        seed_default_users(&state);
+        let mut config = scoped_server(&state);
+        let gate_aborted = Arc::new(AtomicBool::new(false));
+        config.hooks = Arc::new(AlwaysAbortAtGateSignal {
+            signal: Arc::clone(&gate_aborted),
+        });
+        config.engine_lease_ms = 5_000;
+        let server = start(config).await.unwrap();
+        let addr = server.local_addr();
+        let admin = pat_for(addr, "admin", "admin-password-123");
+        let (card_id, token) = add_spec_card(addr, &admin, "pending-unreadable-1");
+        let start_resp = post(
+            addr,
+            &admin,
+            &format!("/api/cards/{card_id}/start"),
+            &json!({"request_id": "start-1", "expected_version_token": token}),
+        );
+        assert_eq!(start_resp.status, 200, "{}", start_resp.body_text());
+        wait_for(
+            || gate_aborted.load(Ordering::SeqCst),
+            "gate abort before window",
+        );
+        server.shutdown().await;
+
+        let store = Arc::new(Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap());
+        let target_key = {
+            let view = store.read_view().unwrap();
+            let executions = view.executions_by_card(&card_id).unwrap();
+            let mut target = None;
+            for execution in &executions {
+                if let Some(outbox) = view
+                    .outbox_by_dispatch_key(&execution.dispatch_key)
+                    .unwrap()
+                {
+                    if outbox.effect_type == EFFECT_STRICT_V2
+                        && outbox.status == OutboxStatus::Claimed
+                    {
+                        assert!(
+                            view.artifacts_for_execution(&execution.id)
+                                .unwrap()
+                                .iter()
+                                .all(|meta| meta.kind != "effect-window-v2"),
+                            "gate abort must happen before window open"
+                        );
+                        target = Some(execution.dispatch_key.clone());
+                    }
+                }
+            }
+            target.expect("one strict claimed pre-window execution")
+        };
+        let uid = fs::symlink_metadata(&state).unwrap().uid();
+        let engine = patrol_server::EngineCore::new_with_instance(
+            Arc::clone(&store),
+            uid,
+            Arc::new(patrol_server::NoopHooks),
+            5_000,
+        )
+        .unwrap();
+        // First boot: claimed pre-window row is requeued to pending (NeverOpenedAbsent).
+        let first = engine.recover_on_boot(1_700_000_000_010).unwrap();
+        assert!(first.requeued >= 1, "{first:?}");
+        {
+            let view = store.read_view().unwrap();
+            let outbox = view.outbox_by_dispatch_key(&target_key).unwrap().unwrap();
+            assert_eq!(outbox.status, OutboxStatus::Pending, "{outbox:?}");
+        }
+        // Make the ledger final unreadable (zero-length 0600 final -> ledger_indeterminate).
+        let effects_dir = state.join("fake-effects");
+        if !effects_dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&effects_dir).unwrap();
+        }
+        let ledger_path = effects_dir.join(patrol_store::sha256_hex(target_key.as_bytes()));
+        drop(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&ledger_path)
+                .unwrap(),
+        );
+        let second = engine.recover_on_boot(1_700_000_000_020).unwrap();
+        assert!(second.uncertain >= 1, "{second:?}");
+        let view = store.read_view().unwrap();
+        let outbox = view.outbox_by_dispatch_key(&target_key).unwrap().unwrap();
+        assert_eq!(outbox.effect_type, EFFECT_STRICT_V2);
+        assert_eq!(outbox.status, OutboxStatus::Uncertain);
+        assert_eq!(outbox.result.as_deref(), Some("effect_state_invalid"));
+        let execution = view
+            .execution_by_dispatch_key(&target_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(execution.state, ExecState::Uncertain);
+        let card = view.card_by_id(&card_id).unwrap().unwrap();
+        assert_eq!(card.state, patrol_store::CardState::Blocked);
+        let audit = view.audit_entries().unwrap();
+        assert!(
+            audit.iter().any(|entry| {
+                entry.action == "effect.uncertain" && entry.result == "effect_state_invalid"
+            }),
+            "pending-unreadable uncertainty must be audited"
         );
     });
 }

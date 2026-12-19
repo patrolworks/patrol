@@ -26,9 +26,10 @@ use patrol_store::{
 use crate::blind_key::BlindKey;
 use crate::events::{CardEvent, EventHub};
 use crate::hooks::{EngineCheckpoint, EngineHooks, HookAction};
+use crate::ports;
 use crate::spec;
 use crate::witness::{
-    EffectWitness, PublishOutcome, PublishOutcomeV2, WitnessError, WitnessRecord, WitnessState,
+    EffectWitness, PublishOutcome, PublishOutcomeV2, WitnessError, WitnessRecord,
 };
 
 pub const ENGINE_LEASE_MS: i64 = 2_000;
@@ -676,22 +677,22 @@ fn settle_record_txn(
             }
         }
     }
-    match patrol_engine::outcome_from_result(&record.dispatch_key, &record.result) {
-        Some(patrol_engine::FakeOutcome::Accepted) => settle_done_txn(
+    match patrol_engine::decisions::spec::decide_fake_result(&record.dispatch_key, &record.result) {
+        patrol_engine::decisions::spec::FakeResultDecision::Accepted => settle_done_txn(
             txn,
             execution_id,
             expected_exec_state,
             expected_claim_id,
             record,
         ),
-        Some(patrol_engine::FakeOutcome::Failed) => settle_failed_txn(
+        patrol_engine::decisions::spec::FakeResultDecision::Failed => settle_failed_txn(
             txn,
             execution_id,
             expected_exec_state,
             expected_claim_id,
             record,
         ),
-        None => mark_uncertain_txn(
+        patrol_engine::decisions::spec::FakeResultDecision::Forged => mark_uncertain_txn(
             txn,
             execution_id,
             expected_exec_state,
@@ -710,7 +711,7 @@ pub struct EngineCore {
     lease_ms: i64,
     effect_gate: Arc<Mutex<()>>,
     claim_seq: AtomicU64,
-    events: Option<Arc<EventHub>>,
+    events: Option<Arc<dyn patrol_engine::events::EventSink>>,
     blind_key: Option<Arc<BlindKey>>,
 }
 
@@ -742,6 +743,12 @@ impl EngineCore {
         self
     }
 
+    /// Attach any post-commit `EventSink` adapter (tests/shell composition).
+    pub fn with_event_sink(mut self, sink: Arc<dyn patrol_engine::events::EventSink>) -> Self {
+        self.events = Some(sink);
+        self
+    }
+
     /// Attach the daemon blind key for Spec vertical fake jobs.
     pub fn with_blind_key(mut self, key: Arc<BlindKey>) -> Self {
         self.blind_key = Some(key);
@@ -750,7 +757,10 @@ impl EngineCore {
 
     fn publish_event(&self, event: CardEvent) {
         if let Some(events) = &self.events {
-            events.publish(event);
+            events.emit(patrol_engine::events::EngineCardEvent::new(
+                event.card_id,
+                event.version,
+            ));
         }
     }
 
@@ -916,29 +926,25 @@ impl EngineCore {
                     {
                         return Ok(RecoveryAction::Skipped);
                     }
-                    if txn.is_restore_quarantined()? {
-                        let audit = new_audit(
-                            "effect.uncertain",
-                            "outbox",
-                            Some(&ob.id),
-                            "uncertain",
-                            None,
-                        )?;
-                        let _ = txn.mark_strict_uncertain(
-                            &audit,
-                            &dk,
-                            "restore_quarantined",
-                            None,
-                            Some(ob.attempts),
-                        );
-                        return Ok(RecoveryAction::Uncertain);
-                    }
-                    let state = txn.strict_recovery_state(&dk)?;
-                    match state {
-                        patrol_store::effect::StrictRecoveryState::NeverOpenedAbsent => {
+                    let pending_decision = if txn.is_restore_quarantined()? {
+                        patrol_engine::decisions::recovery::decide_pending_strict_recovery(
+                            true,
+                            patrol_engine::decisions::effect::StrictRecoveryDecision::NotStrict,
+                        )
+                    } else {
+                        let observation = txn.strict_recovery_observation(&dk)?;
+                        let state = ports::classify_strict_observation(observation);
+                        patrol_engine::decisions::recovery::decide_pending_strict_recovery(
+                            false, state,
+                        )
+                    };
+                    match pending_decision {
+                        patrol_engine::decisions::recovery::StrictPendingDecision::Skip => {
                             Ok(RecoveryAction::Skipped)
                         }
-                        _ => {
+                        patrol_engine::decisions::recovery::StrictPendingDecision::Uncertain(
+                            reason,
+                        ) => {
                             let audit = new_audit(
                                 "effect.uncertain",
                                 "outbox",
@@ -949,7 +955,7 @@ impl EngineCore {
                             let _ = txn.mark_strict_uncertain(
                                 &audit,
                                 &dk,
-                                "effect_state_invalid",
+                                reason.as_str(),
                                 None,
                                 Some(ob.attempts),
                             );
@@ -989,46 +995,41 @@ impl EngineCore {
             {
                 return Ok(RecoveryAction::Skipped);
             }
-            if txn.is_restore_quarantined()? {
-                let audit = new_audit(
-                    "effect.uncertain",
-                    "outbox",
-                    Some(&ob.id),
-                    "uncertain",
-                    None,
-                )?;
-                let _ = txn.mark_strict_uncertain(
-                    &audit,
-                    &dk_effect,
-                    "restore_quarantined",
-                    Some(&claim_effect),
-                    Some(fence),
-                )?;
-                return Ok(RecoveryAction::Uncertain);
-            }
-            let state = txn.strict_recovery_state(&dk_effect)?;
-            match state {
-                patrol_store::effect::StrictRecoveryState::NeverOpenedAbsent => {
+            let lease_expired = ob.lease_until.is_none_or(|deadline| deadline <= now);
+            let decision = if txn.is_restore_quarantined()? {
+                patrol_engine::decisions::recovery::decide_claimed_strict_recovery(
+                    true,
+                    patrol_engine::decisions::effect::StrictRecoveryDecision::NotStrict,
+                    boot,
+                    lease_expired,
+                )
+            } else {
+                let observation = txn.strict_recovery_observation(&dk_effect)?;
+                let state = ports::classify_strict_observation(observation);
+                patrol_engine::decisions::recovery::decide_claimed_strict_recovery(
+                    false,
+                    state,
+                    boot,
+                    lease_expired,
+                )
+            };
+            match decision {
+                patrol_engine::decisions::recovery::StrictClaimedDecision::Requeue => {
+                    let audit =
+                        new_audit("effect.requeue", "outbox", Some(&ob.id), "requeued", None)?;
                     if boot {
-                        let audit =
-                            new_audit("effect.requeue", "outbox", Some(&ob.id), "requeued", None)?;
                         txn.requeue_strict_pre_window_boot(
                             &audit,
                             &dk_effect,
                             &claim_effect,
                             fence,
                         )?;
-                        Ok(RecoveryAction::Requeued)
-                    } else if ob.lease_until.is_none_or(|deadline| deadline <= now) {
-                        let audit =
-                            new_audit("effect.requeue", "outbox", Some(&ob.id), "requeued", None)?;
-                        txn.requeue_strict_pre_window(&audit, &dk_effect, &claim_effect, fence)?;
-                        Ok(RecoveryAction::Requeued)
                     } else {
-                        Ok(RecoveryAction::Skipped)
+                        txn.requeue_strict_pre_window(&audit, &dk_effect, &claim_effect, fence)?;
                     }
+                    Ok(RecoveryAction::Requeued)
                 }
-                patrol_store::effect::StrictRecoveryState::WindowLedgerValid => {
+                patrol_engine::decisions::recovery::StrictClaimedDecision::ConfirmAndSettle => {
                     let audit = new_audit(
                         "effect.confirmed",
                         "outbox",
@@ -1059,29 +1060,10 @@ impl EngineCore {
                     .map_err(|_| StoreError::Conflict("spec_settle_failed".to_string()))?;
                     Ok(RecoveryAction::Settled(event))
                 }
-                patrol_store::effect::StrictRecoveryState::NotStrict => Ok(RecoveryAction::Skipped),
-                other => {
-                    let reason = match other {
-                        patrol_store::effect::StrictRecoveryState::OriginInvalid => {
-                            "origin_invalid"
-                        }
-                        patrol_store::effect::StrictRecoveryState::WindowInvalid => {
-                            "window_invalid"
-                        }
-                        patrol_store::effect::StrictRecoveryState::NeverOpenedLedgerPresent => {
-                            "unexpected_ledger"
-                        }
-                        patrol_store::effect::StrictRecoveryState::NeverOpenedIo => {
-                            "ledger_indeterminate"
-                        }
-                        patrol_store::effect::StrictRecoveryState::WindowAbsent => {
-                            "witness_missing"
-                        }
-                        patrol_store::effect::StrictRecoveryState::WindowLedgerInvalid => {
-                            "witness_indeterminate"
-                        }
-                        _ => "effect_state_invalid",
-                    };
+                patrol_engine::decisions::recovery::StrictClaimedDecision::Skip => {
+                    Ok(RecoveryAction::Skipped)
+                }
+                patrol_engine::decisions::recovery::StrictClaimedDecision::Uncertain(reason) => {
                     let audit = new_audit(
                         "effect.uncertain",
                         "outbox",
@@ -1092,7 +1074,7 @@ impl EngineCore {
                     let _ = txn.mark_strict_uncertain(
                         &audit,
                         &dk_effect,
-                        reason,
+                        reason.as_str(),
                         Some(&claim_effect),
                         Some(fence),
                     )?;
@@ -1200,10 +1182,17 @@ impl EngineCore {
                 return Ok(action);
             }
         };
-        let witness_state = match execution.state {
-            ExecState::Running | ExecState::Collecting => self.witness.classify(&dispatch_key),
-            _ => WitnessState::Absent,
+        let witness_decision = match execution.state {
+            ExecState::Running | ExecState::Collecting => {
+                self.witness.classify_decision(&dispatch_key)
+            }
+            _ => crate::witness::WitnessDecision {
+                classification: patrol_engine::decisions::effect::WitnessClassification::Absent,
+                record: None,
+            },
         };
+        let witness_classification = witness_decision.classification;
+        let witness_record = witness_decision.record;
         let execution_id = execution.id.clone();
         let expected_state = execution.state;
         let actor = system_actor();
@@ -1234,8 +1223,12 @@ impl EngineCore {
                 if current_exec.id != execution_id || current_exec.state != expected_state {
                     return Ok(RecoveryAction::Skipped);
                 }
-                match current_exec.state {
-                    ExecState::Intent | ExecState::Creating | ExecState::Provisioning => {
+                let phase = ports::map_legacy_recovery_phase(current_exec.state);
+                match patrol_engine::decisions::recovery::decide_legacy_recovery(
+                    phase,
+                    witness_classification,
+                ) {
+                    patrol_engine::decisions::recovery::LegacyRecoveryDecision::RequeueStaleClaim => {
                         let audit = new_audit(
                             "engine.recover.requeue",
                             "outbox",
@@ -1246,93 +1239,73 @@ impl EngineCore {
                         txn.requeue_claimed_outbox(&audit, &dk, Some(&claim_id))?;
                         Ok(RecoveryAction::Requeued)
                     }
-                    ExecState::Running => match witness_state {
-                        WitnessState::Absent => {
-                            let audit = new_audit(
-                                "engine.recover.requeue",
-                                "outbox",
-                                Some(&dk),
-                                "pending",
-                                Some("witness_absent_retry"),
-                            )?;
-                            txn.requeue_claimed_outbox(&audit, &dk, Some(&claim_id))?;
-                            Ok(RecoveryAction::Requeued)
-                        }
-                        WitnessState::Valid(record) => {
-                            match settle_record_txn(
+                    patrol_engine::decisions::recovery::LegacyRecoveryDecision::RequeueWitnessAbsent => {
+                        let audit = new_audit(
+                            "engine.recover.requeue",
+                            "outbox",
+                            Some(&dk),
+                            "pending",
+                            Some("witness_absent_retry"),
+                        )?;
+                        txn.requeue_claimed_outbox(&audit, &dk, Some(&claim_id))?;
+                        Ok(RecoveryAction::Requeued)
+                    }
+                    patrol_engine::decisions::recovery::LegacyRecoveryDecision::SettleValidWitness => {
+                        let Some(record) = witness_record.as_ref() else {
+                            return match mark_uncertain_txn(
                                 txn,
                                 &execution_id,
-                                ExecState::Running,
-                                &claim_id,
-                                &record,
-                                key.as_deref(),
-                            )? {
-                                SettlementResult::Settled { card, .. } => {
-                                    Ok(RecoveryAction::Settled(card))
-                                }
-                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
-                                SettlementResult::Stale => Ok(RecoveryAction::Skipped),
-                            }
-                        }
-                        WitnessState::Indeterminate => {
-                            match mark_uncertain_txn(
-                                txn,
-                                &execution_id,
-                                ExecState::Running,
+                                current_exec.state,
                                 &dk,
                                 Some(&claim_id),
                                 "witness_indeterminate",
                             )? {
-                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
-                                _ => Ok(RecoveryAction::Skipped),
-                            }
-                        }
-                    },
-                    ExecState::Collecting => match witness_state {
-                        WitnessState::Valid(record) => {
-                            match settle_record_txn(
-                                txn,
-                                &execution_id,
-                                ExecState::Collecting,
-                                &claim_id,
-                                &record,
-                                key.as_deref(),
-                            )? {
-                                SettlementResult::Settled { card, .. } => {
-                                    Ok(RecoveryAction::Settled(card))
+                                SettlementResult::Uncertain { .. } => {
+                                    Ok(RecoveryAction::Uncertain)
                                 }
-                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
-                                SettlementResult::Stale => Ok(RecoveryAction::Skipped),
-                            }
-                        }
-                        WitnessState::Absent => {
-                            match mark_uncertain_txn(
-                                txn,
-                                &execution_id,
-                                ExecState::Collecting,
-                                &dk,
-                                Some(&claim_id),
-                                "witness_missing",
-                            )? {
-                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
                                 _ => Ok(RecoveryAction::Skipped),
+                            };
+                        };
+                        match settle_record_txn(
+                            txn,
+                            &execution_id,
+                            current_exec.state,
+                            &claim_id,
+                            record,
+                            key.as_deref(),
+                        )? {
+                            SettlementResult::Settled { card, .. } => {
+                                Ok(RecoveryAction::Settled(card))
                             }
+                            SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
+                            SettlementResult::Stale => Ok(RecoveryAction::Skipped),
                         }
-                        WitnessState::Indeterminate => {
-                            match mark_uncertain_txn(
-                                txn,
-                                &execution_id,
-                                ExecState::Collecting,
-                                &dk,
-                                Some(&claim_id),
-                                "witness_indeterminate",
-                            )? {
-                                SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
-                                _ => Ok(RecoveryAction::Skipped),
-                            }
+                    }
+                    patrol_engine::decisions::recovery::LegacyRecoveryDecision::MarkUncertain(reason) => {
+                        match mark_uncertain_txn(
+                            txn,
+                            &execution_id,
+                            current_exec.state,
+                            &dk,
+                            Some(&claim_id),
+                            reason.as_str(),
+                        )? {
+                            SettlementResult::Uncertain { .. } => Ok(RecoveryAction::Uncertain),
+                            _ => Ok(RecoveryAction::Skipped),
                         }
-                    },
-                    ExecState::Accepted | ExecState::Failed | ExecState::Cancelled => {
+                    }
+                    patrol_engine::decisions::recovery::LegacyRecoveryDecision::MarkOutboxUncertain => {
+                        let audit = new_audit(
+                            "engine.recover.uncertain",
+                            "outbox",
+                            Some(&dk),
+                            "uncertain",
+                            Some("execution_uncertain"),
+                        )?;
+                        txn.mark_outbox_uncertain(&audit, &dk, "execution_uncertain")?;
+                        Ok(RecoveryAction::Uncertain)
+                    }
+                    patrol_engine::decisions::recovery::LegacyRecoveryDecision::CloseOutbox => {
                         let result = current_exec.state.as_str();
                         let audit = new_audit(
                             "engine.recover.outbox_close",
@@ -1343,17 +1316,6 @@ impl EngineCore {
                         )?;
                         txn.settle_outbox(&audit, &dk, Some(&claim_id), result)?;
                         Ok(RecoveryAction::Closed)
-                    }
-                    ExecState::Uncertain => {
-                        let audit = new_audit(
-                            "engine.recover.uncertain",
-                            "outbox",
-                            Some(&dk),
-                            "uncertain",
-                            Some("execution_uncertain"),
-                        )?;
-                        txn.mark_outbox_uncertain(&audit, &dk, "execution_uncertain")?;
-                        Ok(RecoveryAction::Uncertain)
                     }
                 }
             })
