@@ -113,19 +113,32 @@ pub enum StrictResolution {
     Retry,
 }
 
-/// Read-only evidence classification used by recovery to choose the strict operation; every
-/// mutation still revalidates the proof inside its own strict method.
+/// Ledger observation before any effect window artifact exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StrictRecoveryState {
+pub enum NeverOpenedLedgerObservation {
+    Absent,
+    Present,
+    IoError,
+}
+
+/// Ledger observation after a valid window artifact (binding checked by the store adapter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenWindowLedgerObservation {
+    Absent,
+    Valid,
+    Forged,
+    IoError,
+}
+
+/// Read-only evidence facts supplied to the pure engine classifier. Policy decisions live in
+/// `patrol-engine`; the store only observes durable artifacts/ledger bytes without mutating them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrictRecoveryObservation {
     NotStrict,
     OriginInvalid,
     WindowInvalid,
-    NeverOpenedAbsent,
-    NeverOpenedLedgerPresent,
-    NeverOpenedIo,
-    WindowLedgerValid,
-    WindowLedgerInvalid,
-    WindowAbsent,
+    NeverOpened(NeverOpenedLedgerObservation),
+    WindowOpen(OpenWindowLedgerObservation),
 }
 
 fn fail(message: &str) -> StoreError {
@@ -1311,34 +1324,36 @@ impl WriteTxn<'_> {
         })
     }
 
-    pub fn strict_recovery_state(
+    pub fn strict_recovery_observation(
         &mut self,
         dispatch_key: &str,
-    ) -> Result<StrictRecoveryState, StoreError> {
+    ) -> Result<StrictRecoveryObservation, StoreError> {
         self.run_op(|txn| {
             let Some(entry) = fetch_outbox_by_key(txn.conn, dispatch_key)? else {
-                return Ok(StrictRecoveryState::NotStrict);
+                return Ok(StrictRecoveryObservation::NotStrict);
             };
             if entry.effect_type != EFFECT_STRICT_V2 {
-                return Ok(StrictRecoveryState::NotStrict);
+                return Ok(StrictRecoveryObservation::NotStrict);
             }
             let Some(execution) = txn.execution_by_dispatch_key(dispatch_key)? else {
-                return Ok(StrictRecoveryState::OriginInvalid);
+                return Ok(StrictRecoveryObservation::OriginInvalid);
             };
             let origin = match origin_for_execution(txn, &entry, &execution) {
                 Ok(value) => value,
-                Err(_) => return Ok(StrictRecoveryState::OriginInvalid),
+                Err(_) => return Ok(StrictRecoveryObservation::OriginInvalid),
             };
             let window = match window_for_execution(txn, &execution) {
                 Ok(value) => value,
-                Err(_) => return Ok(StrictRecoveryState::WindowInvalid),
+                Err(_) => return Ok(StrictRecoveryObservation::WindowInvalid),
             };
             match window {
-                None => match read_ledger_file(txn.state_dir(), txn.uid(), dispatch_key) {
-                    Ok(None) => Ok(StrictRecoveryState::NeverOpenedAbsent),
-                    Ok(Some(_)) => Ok(StrictRecoveryState::NeverOpenedLedgerPresent),
-                    Err(_) => Ok(StrictRecoveryState::NeverOpenedIo),
-                },
+                None => Ok(StrictRecoveryObservation::NeverOpened(
+                    match read_ledger_file(txn.state_dir(), txn.uid(), dispatch_key) {
+                        Ok(None) => NeverOpenedLedgerObservation::Absent,
+                        Ok(Some(_)) => NeverOpenedLedgerObservation::Present,
+                        Err(_) => NeverOpenedLedgerObservation::IoError,
+                    },
+                )),
                 Some((window_meta, window)) => {
                     if validate_window_binding(
                         &entry,
@@ -1350,7 +1365,7 @@ impl WriteTxn<'_> {
                     )
                     .is_err()
                     {
-                        return Ok(StrictRecoveryState::WindowInvalid);
+                        return Ok(StrictRecoveryObservation::WindowInvalid);
                     }
                     let expected = expected_ledger(
                         &entry,
@@ -1361,21 +1376,23 @@ impl WriteTxn<'_> {
                         &window,
                     );
                     let Ok((expected_bytes, ledger)) = expected else {
-                        return Ok(StrictRecoveryState::WindowInvalid);
+                        return Ok(StrictRecoveryObservation::WindowInvalid);
                     };
-                    match read_ledger_file(txn.state_dir(), txn.uid(), dispatch_key) {
-                        Ok(Some(actual)) => {
-                            if actual == expected_bytes
-                                && decode_ledger(&actual).ok().as_ref() == Some(&ledger)
-                            {
-                                Ok(StrictRecoveryState::WindowLedgerValid)
-                            } else {
-                                Ok(StrictRecoveryState::WindowLedgerInvalid)
+                    Ok(StrictRecoveryObservation::WindowOpen(
+                        match read_ledger_file(txn.state_dir(), txn.uid(), dispatch_key) {
+                            Ok(Some(actual)) => {
+                                if actual == expected_bytes
+                                    && decode_ledger(&actual).ok().as_ref() == Some(&ledger)
+                                {
+                                    OpenWindowLedgerObservation::Valid
+                                } else {
+                                    OpenWindowLedgerObservation::Forged
+                                }
                             }
-                        }
-                        Ok(None) => Ok(StrictRecoveryState::WindowAbsent),
-                        Err(_) => Ok(StrictRecoveryState::WindowLedgerInvalid),
-                    }
+                            Ok(None) => OpenWindowLedgerObservation::Absent,
+                            Err(_) => OpenWindowLedgerObservation::IoError,
+                        },
+                    ))
                 }
             }
         })

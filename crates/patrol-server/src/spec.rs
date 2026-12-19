@@ -966,18 +966,33 @@ pub fn verify_cas<R: SpecRead>(
 ) -> Result<(SpecContext, String), SpecError> {
     let ctx = load_context(read, card, key)?;
     let phase = ctx.phase;
-    let token_result = match (token, numeric) {
-        (Some(_), Some(_)) | (None, None) => {
-            return Err(SpecError::Validation(
+    let decision = patrol_engine::decisions::spec::decide_spec_cas(
+        phase.is_blind(),
+        token,
+        numeric,
+        card.version,
+    )
+    .map_err(|error| {
+        use patrol_engine::decisions::spec::SpecCasError;
+        match error {
+            SpecCasError::ExactlyOneRequired => SpecError::Validation(
                 "exactly one of expected_version or expected_version_token is required".to_string(),
-            ));
-        }
-        (Some(token), None) => {
-            if token.is_empty() || patrol_engine::blind::validate_cas_token_shape(token).is_err() {
-                return Err(SpecError::Validation(
-                    "invalid expected_version_token".to_string(),
-                ));
+            ),
+            SpecCasError::InvalidTokenShape => {
+                SpecError::Validation("invalid expected_version_token".to_string())
             }
+            SpecCasError::BlindRequiresToken => {
+                SpecError::Validation("blind phase requires expected_version_token".to_string())
+            }
+            SpecCasError::NegativeVersion => {
+                SpecError::Validation("expected_version must be non-negative".to_string())
+            }
+            SpecCasError::VersionMismatch => SpecError::Conflict("version_mismatch".to_string()),
+        }
+    })?;
+    let token_result = match decision {
+        patrol_engine::decisions::spec::SpecCasDecision::VerifyToken => {
+            let token = token.unwrap_or_default();
             let ok = key
                 .verify_card_version_token(
                     &card.id,
@@ -993,29 +1008,15 @@ pub fn verify_cas<R: SpecRead>(
             }
             token.to_string()
         }
-        (None, Some(version)) => {
-            if phase.is_blind() {
-                return Err(SpecError::Validation(
-                    "blind phase requires expected_version_token".to_string(),
-                ));
-            }
-            if version < 0 {
-                return Err(SpecError::Validation(
-                    "expected_version must be non-negative".to_string(),
-                ));
-            }
-            if version != card.version {
-                return Err(SpecError::Conflict("version_mismatch".to_string()));
-            }
-            key.card_version_token(
+        patrol_engine::decisions::spec::SpecCasDecision::VerifyNumeric => key
+            .card_version_token(
                 &card.id,
                 card.version,
                 ctx.generation,
                 ctx.round_number,
                 phase_str(phase),
             )
-            .map_err(|_| SpecError::BlindKey)?
-        }
+            .map_err(|_| SpecError::BlindKey)?,
     };
     Ok((ctx, token_result))
 }
@@ -2195,21 +2196,15 @@ pub fn spec_plan_for_execution<R: SpecRead>(
     let bind = ctx
         .bind_for_execution(execution_id)
         .ok_or(SpecError::BlindKey)?;
-    let outcome = if execution.stage == Stage::Spec {
-        snapshot
-            .fixture
-            .outcome
-            .get(&bind.slot)
-            .cloned()
-            .unwrap_or_else(|| "succeeded".to_string())
-    } else {
+    let outcome = patrol_engine::decisions::spec::decide_spec_execution_outcome(
+        crate::ports::map_spec_execution_stage(execution.stage),
+        snapshot.fixture.outcome.get(&bind.slot).map(String::as_str),
         snapshot
             .fixture
             .review_outcome
             .get(&bind.slot)
-            .cloned()
-            .unwrap_or_else(|| "scored".to_string())
-    };
+            .map(String::as_str),
+    );
     let bind_digest = ctx
         .binds
         .iter()
@@ -2531,7 +2526,6 @@ fn card_update_spec(
     attempt: Option<i64>,
     action: &str,
 ) -> Result<Card, SpecError> {
-    use patrol_store::{CardEventKind, CardEventVisibility};
     let audit = new_audit_record(action, "card", Some(&card.id))?;
     let updated = txn.update_card(
         &audit,
@@ -2546,23 +2540,8 @@ fn card_update_spec(
             payload: card.payload.clone(),
         },
     )?;
-    let classified = match action {
-        // Internal blind mutations that only bump cards.version without changing the public
-        // projection never create an event/seq (clients never infer from version gaps).
-        "spec.score" | "admin.quota" => None,
-        "spec.barrier" => Some((CardEventVisibility::BlindPublic, CardEventKind::Barrier)),
-        "spec.decision" => Some((CardEventVisibility::Public, CardEventKind::Reveal)),
-        "spec.decision.rework" => Some((CardEventVisibility::BlindPublic, CardEventKind::Reveal)),
-        "card.unblock" => Some((
-            CardEventVisibility::BlindPublic,
-            CardEventKind::StateTransition,
-        )),
-        "card.stop" => Some((CardEventVisibility::Public, CardEventKind::StateTransition)),
-        // Approval finalizes the collective selection action (public action event).
-        "card.approve" => Some((CardEventVisibility::Public, CardEventKind::Collective)),
-        _ => Some((CardEventVisibility::Public, CardEventKind::StateTransition)),
-    };
-    if let Some((visibility, kind)) = classified {
+    if let Some(decision) = patrol_engine::decisions::spec::classify_card_update_event(action) {
+        let (visibility, kind) = crate::ports::map_spec_event(decision);
         txn.append_public_card_event(&updated.id, visibility, kind)?;
     }
     Ok(updated)
@@ -3228,12 +3207,13 @@ pub fn stop_spec_txn(
                     continue;
                 }
                 if matches!(outbox.status, OutboxStatus::Pending | OutboxStatus::Claimed) {
-                    let state = txn.strict_recovery_state(&execution.dispatch_key)?;
+                    let observation = txn.strict_recovery_observation(&execution.dispatch_key)?;
+                    let state = crate::ports::classify_strict_observation(observation);
                     match state {
-                        patrol_store::effect::StrictRecoveryState::NeverOpenedAbsent => {
+                        patrol_engine::decisions::effect::StrictRecoveryDecision::NeverOpenedAbsent => {
                             txn.cancel_strict_before_publish(&audit, &execution.dispatch_key)?;
                         }
-                        patrol_store::effect::StrictRecoveryState::WindowLedgerValid
+                        patrol_engine::decisions::effect::StrictRecoveryDecision::WindowLedgerValid
                             if outbox.status == OutboxStatus::Claimed =>
                         {
                             let claim = outbox.claim_id.as_deref().ok_or_else(|| {
@@ -3305,8 +3285,15 @@ pub fn stop_spec_txn(
             txn.release_quota_hold(&audit, &hold.id)?;
         }
     }
-    if let (Some(snapshot), Some(round)) = (ctx.snapshot(), ctx.round()) {
-        if ctx.decision.is_none() {
+    match patrol_engine::decisions::spec::decide_stop_reveal(
+        ctx.snapshot().is_some(),
+        ctx.round().is_some(),
+        ctx.decision().is_some(),
+    ) {
+        patrol_engine::decisions::spec::StopRevealDecision::InsertStoppedDecision => {
+            let (Some(snapshot), Some(round)) = (ctx.snapshot(), ctx.round()) else {
+                return Err(SpecError::BlindKey);
+            };
             let decision = SpecDecision {
                 schema: SCHEMA_DECISION.to_string(),
                 card_id: card.id.clone(),
@@ -3326,6 +3313,8 @@ pub fn stop_spec_txn(
             parse_decision_insert(txn, &card.id, &decision)?;
             record_reveal(txn, &card.id)?;
         }
+        patrol_engine::decisions::spec::StopRevealDecision::AlreadyDecided
+        | patrol_engine::decisions::spec::StopRevealDecision::NoRound => {}
     }
     let authoritative = txn
         .card_by_id_spec(&card.id)?

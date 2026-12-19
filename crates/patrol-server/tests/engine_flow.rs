@@ -3881,3 +3881,89 @@ fn recovery_settlement_publishes_card_event_to_event_hub() {
     assert_eq!(card.state, CardState::Blocked);
     assert_eq!(card.version, 1);
 }
+
+struct CommittedObservingSink {
+    store: Arc<Store>,
+    seen: Mutex<Vec<(String, i64, patrol_store::CardState, i64)>>,
+}
+
+impl patrol_engine::events::EventSink for CommittedObservingSink {
+    fn emit(&self, event: patrol_engine::events::EngineCardEvent) {
+        // A separate reader connection must already observe the committed card version/state:
+        // emitting from inside the uncommitted WriteTxn would see the previous version.
+        let observed = {
+            let view = self.store.read_view().expect("read view during event emit");
+            let card = view
+                .card_by_id(&event.card_id)
+                .expect("card read during event emit")
+                .expect("card exists");
+            (event.card_id, event.version, card.state, card.version)
+        };
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(observed);
+    }
+}
+
+#[test]
+fn event_sink_is_called_only_after_durable_commit() {
+    use patrol_server::EngineCore;
+    use patrol_server::NoopHooks;
+    let dir = TestDir::new("event-sink-postcommit");
+    let state = dir.state();
+    seed_admin(&state);
+    let now = 1_700_000_000_000i64;
+    let dispatch_key = "card_postcommit:spec:a0:fake";
+    let store = seed_direct_store(
+        &state,
+        now,
+        "card_postcommit",
+        patrol_store::CardState::Running,
+        Some(patrol_store::Stage::Spec),
+        0,
+        "exec_postcommit",
+        ExecState::Running,
+        dispatch_key,
+        OutboxStatus::Claimed,
+    );
+    let sink = Arc::new(CommittedObservingSink {
+        store: Arc::clone(&store),
+        seen: Mutex::new(Vec::new()),
+    });
+    let uid = std::fs::symlink_metadata(&state).unwrap().uid();
+    let engine = EngineCore::new_with_instance(Arc::clone(&store), uid, Arc::new(NoopHooks), 5_000)
+        .unwrap()
+        .with_event_sink(sink.clone());
+    let result = patrol_engine::result_for(dispatch_key, patrol_engine::FakeOutcome::Failed);
+    engine
+        .witness()
+        .publish(
+            dispatch_key,
+            "exec_postcommit",
+            &result,
+            engine.hooks().as_ref(),
+        )
+        .unwrap();
+    let report = engine.recover_on_boot(now + 10).unwrap();
+    assert!(report.settled >= 1, "{report:?}");
+    let seen = sink
+        .seen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(
+        seen,
+        vec![(
+            "card_postcommit".to_string(),
+            1,
+            patrol_store::CardState::Blocked,
+            1
+        )],
+        "EventSink must observe the committed card state/version"
+    );
+    let view = store.read_view().unwrap();
+    let card = view.card_by_id("card_postcommit").unwrap().unwrap();
+    assert_eq!(card.state, patrol_store::CardState::Blocked);
+    assert_eq!(card.version, 1);
+}

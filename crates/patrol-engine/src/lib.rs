@@ -10,6 +10,10 @@ pub use patrol_contracts as contracts;
 pub mod blind;
 pub mod catalog;
 mod catalog_data;
+pub mod clock;
+pub mod decisions;
+pub mod events;
+pub mod runtime;
 
 /// Fake harness identifier stored in `executions.harness`.
 pub const FAKE_HARNESS: &str = "fake";
