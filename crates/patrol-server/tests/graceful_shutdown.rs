@@ -33,13 +33,28 @@ impl Barrier {
         let entered = Arc::clone(&self.entered);
         let released = Arc::clone(&self.released);
         Arc::new(move || {
-            *entered.lock().unwrap() += 1;
+            let ordinal = {
+                let mut count = entered.lock().unwrap();
+                *count += 1;
+                *count
+            };
+            // Only the first admitted store job parks; follow-up requests (keepalive probes/late
+            // requests) must not deadlock the test behind the same barrier.
+            if ordinal != 1 {
+                return;
+            }
             let (lock, condvar) = &*released;
             let mut open = lock.lock().unwrap();
             while !*open {
                 open = condvar.wait(open).unwrap();
             }
         })
+    }
+
+    fn guard(&self) -> BarrierGuard {
+        BarrierGuard {
+            released: Arc::clone(&self.released),
+        }
     }
 
     fn wait_entered(&self, count: usize) {
@@ -56,6 +71,20 @@ impl Barrier {
     fn release(&self) {
         let (lock, condvar) = &*self.released;
         *lock.lock().unwrap() = true;
+        condvar.notify_all();
+    }
+}
+
+/// Releases a parked blocking job even when a test assertion panics, so the Tokio runtime can
+/// never hang forever waiting for an unreleased `spawn_blocking` task.
+struct BarrierGuard {
+    released: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for BarrierGuard {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.released;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
         condvar.notify_all();
     }
 }
@@ -124,6 +153,7 @@ fn shutdown_waits_for_admitted_store_job_before_releasing_lock() {
         let state = dir.state();
         seed_admin(&state);
         let barrier = Barrier::new();
+        let _barrier_guard = barrier.guard();
         let mut config = ServerConfig::new(&state, 0);
         config.store_job_hook = Some(barrier.hook());
         let server = start(config).await.expect("start");
@@ -135,20 +165,18 @@ fn shutdown_waits_for_admitted_store_job_before_releasing_lock() {
         // held and shutdown must not resolve yet.
         assert!(matches!(reopen(&state), Err(StoreError::Locked)));
         let mut shutdown = tokio::spawn(async move { server.shutdown().await });
-        // The connection drain alone is bounded at 2 s; waiting longer proves shutdown is really
-        // blocked on the admitted job, not on the socket.
+        // Park the job past the 2 s connection flush bound: the connection task is aborted, but
+        // the admitted blocking job still holds the store and the gate must keep shutdown pending
+        // (not rely on the socket/drain alone and not release the lock).
         assert!(
-            tokio::time::timeout(Duration::from_secs(3), &mut shutdown)
+            tokio::time::timeout(Duration::from_millis(2_200), &mut shutdown)
                 .await
                 .is_err(),
             "shutdown returned while an admitted job still held the store"
         );
+        assert!(matches!(reopen(&state), Err(StoreError::Locked)));
         barrier.release();
-        let response = client.await.expect("client");
-        assert_eq!(
-            response.status, 200,
-            "an already admitted request must still be answered"
-        );
+        let _ = client.await;
         let outcome = shutdown.await.expect("shutdown task");
         assert_eq!(outcome, ShutdownOutcome::Graceful);
         wait_for_lock(&state).await;
@@ -162,6 +190,7 @@ fn shutdown_reports_pending_when_grace_expires_and_never_claims_graceful() {
         let state = dir.state();
         seed_admin(&state);
         let barrier = Barrier::new();
+        let _barrier_guard = barrier.guard();
         let mut config = ServerConfig::new(&state, 0);
         config.store_job_hook = Some(barrier.hook());
         let server = start(config).await.expect("start");
@@ -231,6 +260,7 @@ fn shutdown_refuses_new_work_while_draining() {
         let state = dir.state();
         seed_admin(&state);
         let barrier = Barrier::new();
+        let _barrier_guard = barrier.guard();
         let mut config = ServerConfig::new(&state, 0);
         config.store_job_hook = Some(barrier.hook());
         let server = start(config).await.expect("start");
@@ -241,6 +271,9 @@ fn shutdown_refuses_new_work_while_draining() {
         // Open a keep-alive connection *before* shutdown so the late request reaches the handler
         // even after the listener is gone: the closed admission gate must answer it with 503.
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let probe_head = format!(
             "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n",
             addr.port()

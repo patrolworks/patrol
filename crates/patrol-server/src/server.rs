@@ -136,7 +136,8 @@ impl ShutdownGate {
     /// Admit one unit of work, or `None` when admission is already closed. The increment happens
     /// before the check so a concurrent `close`/`wait_idle` either sees the work or refuses it.
     pub(crate) fn enter(self: &Arc<Self>) -> Option<ActiveGuard> {
-        self.active.fetch_add(1, Ordering::SeqCst);
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.idle.send_replace(active);
         if self.is_closed() {
             self.leave();
             return None;
@@ -149,15 +150,13 @@ impl ShutdownGate {
     fn leave(&self) {
         let previous = self.active.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(previous > 0, "shutdown gate counter underflow");
-        if previous == 1 {
-            let _ = self.idle.send(0);
-        }
+        self.idle.send_replace(previous.saturating_sub(1));
     }
 
     pub(crate) async fn wait_idle(&self) {
         let mut receiver = self.idle.subscribe();
         loop {
-            if *receiver.borrow() == 0 {
+            if self.active.load(Ordering::SeqCst) == 0 {
                 return;
             }
             if receiver.changed().await.is_err() {
