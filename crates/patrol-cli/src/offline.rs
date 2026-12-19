@@ -23,7 +23,7 @@ use patrol_store::{
 
 const TOKEN_TMP_PREFIX: &str = ".patrol-token-tmp-";
 const PAT_FILE_LEN: usize = 11 + 64 + 1;
-const RESERVED_STATE_NAMES: [&str; 9] = [
+const RESERVED_STATE_NAMES: [&str; 11] = [
     "patrol.db",
     "patrol.db-journal",
     "patrol.db-wal",
@@ -33,6 +33,8 @@ const RESERVED_STATE_NAMES: [&str; 9] = [
     "blind.key",
     "backups",
     "fake-effects",
+    "trace_export.key",
+    "trace_export.json",
 ];
 
 #[cfg(target_os = "macos")]
@@ -420,6 +422,35 @@ fn initialize_bootstrap_blind_key(store: &Store, euid: u32, now: i64) -> Result<
     }
 }
 
+/// R6.3.2: a new state gets its own `trace_export.key` (separate from `blind.key`/`admin.key`).
+/// An existing valid key is kept; an invalid one fails closed (use `trace-key rotate`).
+fn initialize_trace_key(store: &Store, euid: u32) -> Result<(), CliError> {
+    use patrol_server::trace::{TraceKey, TraceKeyError};
+    match TraceKey::load(store.state_dir(), euid) {
+        Ok(_) => Ok(()),
+        Err(TraceKeyError::Missing) => TraceKey::create_new(store.state_dir(), euid)
+            .map(|_| ())
+            .map_err(|_| CliError::Failed("trace export key initialization failed".to_string())),
+        Err(_) => Err(CliError::Failed(
+            "trace export key is invalid; run trace-key rotate".to_string(),
+        )),
+    }
+}
+
+/// `patrol trace-key rotate`: explicit offline rotation under `patrol.lock`. A fresh random key
+/// replaces any previous (valid, corrupt or absent) key; new `card_ref`/`run_id`/`id` values follow
+/// and nothing already exported is reclassified.
+pub fn trace_key_rotate(ctx: &mut CliContext<'_>, state_dir: &Path) -> Result<(), CliError> {
+    let uid = ctx.euid;
+    validate_existing_store(state_dir, uid)?;
+    let store = open_existing_store(state_dir, ctx.now, uid)?;
+    let key = patrol_server::trace::TraceKey::rotate(store.state_dir(), uid)
+        .map_err(|_| CliError::Failed("trace export key rotation failed".to_string()))?;
+    drop(store);
+    write_line(ctx.out, &format!("trace-key: rotated {}", key.key_id()))?;
+    flush_out(ctx.out)
+}
+
 pub fn bootstrap(
     ctx: &mut CliContext<'_>,
     state_dir: &Path,
@@ -448,6 +479,7 @@ pub fn bootstrap(
     let mut password_bytes = password.into_bytes();
     password_bytes.fill(0);
     initialize_bootstrap_blind_key(&store, ctx.euid, now)?;
+    initialize_trace_key(&store, ctx.euid)?;
     let audit_id = new_audit_id("aud")?;
     let audit = AuditRecord::new(audit_id, "bootstrap.first_admin", "user", "ok");
     let mut audit = audit;
@@ -1032,19 +1064,30 @@ fn parse_bundle_manifest(
     let top = manifest
         .as_object()
         .ok_or_else(|| CliError::Failed("manifest invalid".to_string()))?;
-    if !exact_keys(
-        top,
-        &[
-            "format",
-            "schema_version",
-            "database",
-            "key",
-            "evidence",
-            "refs",
-        ],
-    ) || top["format"].as_str() != Some("patrol-bundle-v2")
-        || top["schema_version"].as_i64() != Some(1)
-    {
+    // R6.3.2: v3 adds the closed `trace_key` entry (object or null); v2 is still accepted.
+    let v2_keys: &[&str] = &[
+        "format",
+        "schema_version",
+        "database",
+        "key",
+        "evidence",
+        "refs",
+    ];
+    let v3_keys: &[&str] = &[
+        "format",
+        "schema_version",
+        "database",
+        "key",
+        "trace_key",
+        "evidence",
+        "refs",
+    ];
+    let is_v3 = match top.get("format").and_then(Value::as_str) {
+        Some("patrol-bundle-v2") if exact_keys(top, v2_keys) => false,
+        Some("patrol-bundle-v3") if exact_keys(top, v3_keys) => true,
+        _ => return Err(CliError::Failed("manifest format invalid".to_string())),
+    };
+    if top["schema_version"].as_i64() != Some(1) {
         return Err(CliError::Failed("manifest format invalid".to_string()));
     }
     let database = top["database"]
@@ -1213,13 +1256,68 @@ fn parse_bundle_manifest(
     if present_set != seen_names {
         return Err(CliError::Failed("manifest refs mismatch".to_string()));
     }
+    let trace_key_file = if is_v3 {
+        parse_trace_key_entry(bundle_dir, expected_uid, &top["trace_key"], &key_path)?
+    } else {
+        None
+    };
+    // A key file the manifest does not declare (v2, or v3 with `trace_key: null`) is refused.
+    if trace_key_file.is_none()
+        && fs::symlink_metadata(bundle_dir.join(patrol_store::TRACE_KEY_FILENAME)).is_ok()
+    {
+        return Err(CliError::Failed(
+            "bundle trace key not declared".to_string(),
+        ));
+    }
     Ok(patrol_store::BundleRestoreInput {
         database_file: db_path,
         key_file: key_path,
         key_fingerprint: fingerprint,
         key_id: kid,
         evidence_files,
+        trace_key_file,
     })
+}
+
+/// Closed v3 `trace_key` entry: `null` or exactly `{file:"trace_export.key", sha256, size:32}`
+/// with a matching protected file whose bytes differ from `blind.key`.
+fn parse_trace_key_entry(
+    bundle_dir: &Path,
+    expected_uid: u32,
+    entry: &Value,
+    blind_key_path: &Path,
+) -> Result<Option<PathBuf>, CliError> {
+    if entry.is_null() {
+        return Ok(None);
+    }
+    let invalid = || CliError::Failed("manifest trace key invalid".to_string());
+    let obj = entry.as_object().ok_or_else(invalid)?;
+    if !exact_keys(obj, &["file", "sha256", "size"])
+        || obj["file"].as_str() != Some(patrol_store::TRACE_KEY_FILENAME)
+        || obj["size"].as_u64() != Some(32)
+        || obj["sha256"].as_str().is_none_or(|s| !is_hex64(s))
+    {
+        return Err(invalid());
+    }
+    let path = bundle_dir.join(patrol_store::TRACE_KEY_FILENAME);
+    validate_bundle_file(&path, expected_uid, 32)?;
+    let (bytes, digest) = sha256_file(&path)?;
+    let (blind_bytes, _) = sha256_file(blind_key_path)?;
+    let same_as_blind = bytes == blind_bytes;
+    let all_zero = bytes.len() != 32 || bytes.iter().all(|byte| *byte == 0);
+    let mut wipe = bytes;
+    wipe.fill(0);
+    let mut wipe_blind = blind_bytes;
+    wipe_blind.fill(0);
+    if Some(digest.as_str()) != obj["sha256"].as_str() {
+        return Err(CliError::Failed(
+            "bundle trace key digest mismatch".to_string(),
+        ));
+    }
+    if same_as_blind || all_zero {
+        return Err(invalid());
+    }
+    Ok(Some(path))
 }
 
 pub fn backup(
@@ -1240,11 +1338,45 @@ pub fn backup(
     }
     let fingerprint = key.fingerprint();
     let kid = key.key_id();
+    // R6.3.2: include `trace_export.key` when present; a present but invalid key fails the
+    // backup (fail-closed), an absent key yields `trace_key: null`.
+    let trace_key = match patrol_server::trace::TraceKey::load(state_dir, uid) {
+        Ok(key) => Some(key),
+        Err(patrol_server::trace::TraceKeyError::Missing) => None,
+        Err(_) => {
+            raw_key.fill(0);
+            return Err(CliError::Failed("trace export key is invalid".to_string()));
+        }
+    };
+    let mut trace_raw = match &trace_key {
+        Some(_) => {
+            let bytes = fs::read(state_dir.join(patrol_store::TRACE_KEY_FILENAME))
+                .map_err(|_| CliError::Failed("trace export key is unreadable".to_string()));
+            match bytes {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    raw_key.fill(0);
+                    return Err(error);
+                }
+            }
+        }
+        None => None,
+    };
     let store = open_existing_store(state_dir, ctx.now, uid)?;
     let result = store
-        .backup_bundle(destination, ctx.now, &raw_key, &fingerprint, &kid)
+        .backup_bundle(
+            destination,
+            ctx.now,
+            &raw_key,
+            &fingerprint,
+            &kid,
+            trace_raw.as_deref(),
+        )
         .map_err(map_store_error);
     raw_key.fill(0);
+    if let Some(bytes) = trace_raw.as_mut() {
+        bytes.fill(0);
+    }
     let report = result?;
     let line = serde_json::json!({
         "backup": "ok",
@@ -1282,11 +1414,14 @@ pub fn restore(ctx: &mut CliContext<'_>, bundle: &Path, state_dir: &Path) -> Res
                 .map_err(|_| CliError::Failed("bundle entry invalid".to_string()))
         })
         .collect::<Result<_, _>>()?;
-    let expected_entries: std::collections::BTreeSet<String> =
+    let mut expected_entries: std::collections::BTreeSet<String> =
         ["manifest.json", "patrol.db", "blind.key", "evidence"]
             .into_iter()
             .map(str::to_string)
             .collect();
+    if entries.contains(patrol_store::TRACE_KEY_FILENAME) {
+        expected_entries.insert(patrol_store::TRACE_KEY_FILENAME.to_string());
+    }
     if entries != expected_entries {
         return Err(CliError::Failed("bundle entry set invalid".to_string()));
     }

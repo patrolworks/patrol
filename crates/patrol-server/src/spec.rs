@@ -2540,7 +2540,11 @@ fn card_update_spec(
             payload: card.payload.clone(),
         },
     )?;
-    if let Some(decision) = patrol_engine::decisions::spec::classify_card_update_event(action) {
+    // R6.3.2 A1: classify by the phase of the card's latest spec round in this transaction.
+    let blind_round_open = txn.spec_round_phase(&updated.id)?.blind_round_open;
+    if let Some(decision) =
+        patrol_engine::decisions::spec::classify_card_update_event(action, blind_round_open)
+    {
         let (visibility, kind) = crate::ports::map_spec_event(decision);
         txn.append_public_card_event(&updated.id, visibility, kind)?;
     }

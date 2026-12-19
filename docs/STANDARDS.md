@@ -106,6 +106,12 @@ and are linked from its [AGENTS.md](../AGENTS.md); see [README.md](../README.md)
   changes/global config/third-party plugins/proxies without PM `ok`.
 - **Hygiene:** gitleaks (dir + git history) and machine-path scan clean; synthetic canaries generated at runtime;
   no credentials/keys in CI; paid calls only with explicit PM gate/preflight/teto.
+- **Forbidden-name exception (R6.3.2, lead/PM decision):** `scripts/ci/check-machine-paths.sh` removes only the
+  exact, case-sensitive wire tokens of the receiver `patrol.v1` profile contract before scanning for extension
+  names: the attribute keys `profile`, `visibility`, `card_ref`, `stage`, `run_id`, `project`, `repository`, `issue`,
+  `pr`, `step`, `token.type` under the receiver prefix, and the capabilities schema `capabilities/1`. Any other use
+  of an extension name (bare name, other suffix or case, same line with a bare name) remains forbidden in this public
+  repo; `scripts/ci/check-machine-paths-selftest.sh` proves both sides.
 
 ## 6. Workflow and PR evidence
 

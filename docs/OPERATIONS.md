@@ -19,7 +19,8 @@ patrol backup --state-dir /path/to/state --destination /safe/place/patrol-bundle
 
 - Cria um diretório `0700` com `patrol.db` (consistente via SQLite Backup API, incluindo WAL),
   `blind.key` (32B, validado), `evidence/<sha256(dispatch_key)>` para os finais de efeito
-  pertinentes e `manifest.json` fechado (`patrol-bundle-v2`, schema v1).
+  pertinentes, `trace_export.key` quando presente e `manifest.json` fechado (`patrol-bundle-v3`,
+  schema v1; restore ainda aceita `patrol-bundle-v2`, ver R6.3.2).
 - Publicação create-only atômica; staging 0700/0600 é removido em erro. O relatório imprime apenas
   contagens agregadas (`schema_version`, `files`, `evidence`, `database_bytes`), nunca key, paths
   internos ou o manifesto.
@@ -132,3 +133,34 @@ contrato é sobre *quando* o handle do daemon deixa de existir.
   `RuntimePort` (`unstable until R3.1 runtime/1`) with explicit deadlines, typed tickets/receipts,
   stop and reconcile. Real harness/runtime adapters/network are R3.1 only; R2.7.2 migration is not
   required for R3.1.
+
+## Trace export (R6.3.2)
+
+Normative rules: [`docs/R6.3.2.md`](R6.3.2.md). Operator procedure:
+
+1. Key: `bootstrap`/`init` create `<state>/trace_export.key` (32 bytes, `0600`). Rotate or recreate it
+   explicitly (the daemon never does) and restart the daemon:
+
+   ```bash
+   patrol trace-key rotate --state-dir <DIR>   # prints only "trace-key: rotated t1:<16 hex>"
+   patrol doctor --state-dir <DIR>             # trace_export_key: ok|absent|invalid ...
+   ```
+
+   Rotation changes every pseudonym (`card_ref`, `run_id`, event ids); the receiver sees new cards/runs.
+2. Receiver token: store the receiver bearer token in a `0600` file you own (one line, no spaces).
+3. Config: write `<state>/trace_export.json` (`0600`) and restart the daemon; an invalid file refuses start:
+
+   ```json
+   {"enabled": true, "endpoint": "http://127.0.0.1:4318", "token_file": "/absolute/path/receiver.token",
+    "allowed_pairs": [{"repo": "my-repo", "project": "my-project", "repository": "my-repository"}],
+    "required": false}
+   ```
+
+   The receiver must allow each `project:repository` pair and the three `patrol.*` metric names.
+   `required: true` makes `start`/`retry` answer `503 trace_unavailable` while the receiver is not ready
+   (capabilities + fresh preflight) or the key is absent/invalid; reads/stop/approve continue.
+4. Observe: `GET /api/trace/stats` (any authenticated user) shows state, reason, queue and counters.
+   Losses (queue full, oversize, shutdown, crash/restart, degraded) are declared in counters, never retried
+   from history.
+5. Backup/restore: bundles carry the key (`patrol-bundle-v3`); restoring a `v2` bundle leaves export disabled
+   until `trace-key rotate`. Remove `trace_export.json` to unconfigure export.

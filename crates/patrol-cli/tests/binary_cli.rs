@@ -195,7 +195,7 @@ fn doctor_binary_outputs_local_trusted_text_and_permission_errors() {
     assert_eq!(
         stdout,
         format!(
-            "{}\npermissions: ok\n",
+            "{}\ntrace_export_key: absent (export disabled until trace-key rotate)\npermissions: ok\n",
             doctor::LOCAL_TRUSTED_LINES.join("\n")
         )
     );

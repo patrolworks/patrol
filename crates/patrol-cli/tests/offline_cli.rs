@@ -1151,7 +1151,7 @@ fn doctor_prints_exact_local_trusted_text_and_validates_all_permissions() {
     assert_eq!(
         out,
         format!(
-            "{}\npermissions: ok\n",
+            "{}\ntrace_export_key: absent (export disabled until trace-key rotate)\npermissions: ok\n",
             doctor::LOCAL_TRUSTED_LINES.join("\n")
         )
     );

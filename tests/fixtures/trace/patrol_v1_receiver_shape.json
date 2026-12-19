@@ -1,0 +1,19 @@
+{
+  "source": {
+    "repository": "trace receiver (patrol.v1 contract)",
+    "commit": "380bad3",
+    "document": "docs/PATROL-EVENTS.md",
+    "note": "Pinned copy of the receiver's closed patrol.v1 shape (subset emitted by Patrol). Update only together with a reviewed receiver contract change."
+  },
+  "profile": "patrol.v1",
+  "top_level_log": ["schema", "project", "repository", "kind", "event_time", "id", "attributes"],
+  "top_level_metric": ["schema", "project", "repository", "kind", "event_time", "id", "metric_name", "instrument", "unit", "value", "attributes"],
+  "attributes_required": ["tracepatrol.profile", "tracepatrol.visibility", "tracepatrol.card_ref", "tracepatrol.stage", "tracepatrol.run_id"],
+  "attributes_optional": ["tracepatrol.project", "tracepatrol.repository", "tracepatrol.issue", "tracepatrol.pr", "tracepatrol.step", "tracepatrol.token.type"],
+  "stage_enum": ["spec", "spec-review", "plan", "plan-review", "build", "build-review", "dispatch", "outbox", "runtime", "other"],
+  "metrics": {
+    "patrol.card.duration_ms": "ms",
+    "patrol.review.rework_count": "1",
+    "patrol.execution.count": "1"
+  }
+}

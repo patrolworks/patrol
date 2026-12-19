@@ -14,6 +14,7 @@ pub mod clock;
 pub mod decisions;
 pub mod events;
 pub mod runtime;
+pub mod trace_ids;
 
 /// Fake harness identifier stored in `executions.harness`.
 pub const FAKE_HARNESS: &str = "fake";

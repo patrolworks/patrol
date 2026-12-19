@@ -8,6 +8,7 @@ mod error;
 mod inspect;
 mod migrations;
 mod model;
+mod public_capture;
 mod rand;
 mod read;
 mod security;
@@ -27,11 +28,12 @@ use rusqlite::Connection;
 
 pub use backup::{
     restore_backup, restore_bundle, restore_bundle_with_hook, BundleBackupReport,
-    BundleRestoreInput, BundleRestorePhase, RestoreReport,
+    BundleRestoreInput, BundleRestorePhase, RestoreReport, TRACE_KEY_FILENAME,
 };
 pub use error::StoreError;
 pub use inspect::{inspect_state, StateInspection, BLIND_KEY_MARKER_ACTIONS};
 pub use model::*;
+pub use public_capture::{PublicCardMetrics, PublicEventCapture, SpecRoundPhase, SPEC_WORKFLOW};
 pub use security::RESTORE_PENDING_FILENAME;
 pub use write::{sha256_hex, WriteTxn};
 
@@ -80,6 +82,7 @@ pub struct Store {
     max_readers: usize,
     active_readers: AtomicUsize,
     writer: Option<WriterHandle>,
+    public_tap: std::sync::Arc<public_capture::PublicTap>,
     _lock: InstanceLock,
 }
 
@@ -177,8 +180,30 @@ impl Store {
             max_readers: config.max_readers,
             active_readers: AtomicUsize::new(0),
             writer: Some(writer),
+            public_tap: std::sync::Arc::new(public_capture::PublicTap::default()),
             _lock: lock,
         })
+    }
+
+    /// Install the R6.3.2 post-commit public event tap (bounded channel). Only rows with
+    /// `visibility='public'` are materialized, in the same transaction, and handed off with a
+    /// non-blocking `try_send` after `COMMIT`; a full or closed channel drops the batch and counts
+    /// it in [`Store::public_tap_dropped`]. Without a tap nothing is materialized.
+    pub fn install_public_event_tap(
+        &self,
+        sender: std::sync::mpsc::SyncSender<Vec<PublicEventCapture>>,
+    ) {
+        self.public_tap.install(sender);
+    }
+
+    /// Remove the post-commit tap (no further captures are materialized).
+    pub fn remove_public_event_tap(&self) {
+        self.public_tap.remove();
+    }
+
+    /// Public events dropped at the post-commit hand-off (channel full or closed).
+    pub fn public_tap_dropped(&self) -> u64 {
+        self.public_tap.dropped()
     }
 
     pub fn state_dir(&self) -> &Path {

@@ -265,6 +265,8 @@ pub enum ServerError {
     BlindKey,
     Auth,
     Engine(EngineError),
+    /// `trace_export.json` (or its token file) is present but invalid: fail-closed.
+    TraceConfig(crate::trace::TraceConfigError),
 }
 
 impl fmt::Display for ServerError {
@@ -279,6 +281,7 @@ impl fmt::Display for ServerError {
             ServerError::AdminKey => write!(f, "admin key initialization failed"),
             ServerError::BlindKey => write!(f, "blind key initialization failed; fail-closed"),
             ServerError::Auth => write!(f, "authentication service initialization failed"),
+            ServerError::TraceConfig(error) => write!(f, "{error}; fail-closed"),
             ServerError::Engine(error) => match error {
                 EngineError::Witness(WitnessError::InvalidTemporary) => write!(
                     f,
@@ -338,6 +341,8 @@ pub(crate) struct AppState {
     /// Deterministic test hook (see `ServerConfig::store_job_hook`).
     pub store_job_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub sse_stream_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// R6.3.2 trace exporter runtime (unconfigured when `trace_export.json` is absent).
+    pub trace: Arc<crate::trace::TraceRuntime>,
 }
 
 #[derive(Default)]
@@ -412,6 +417,7 @@ pub struct RunningServer {
     worker: Option<ThreadJoinHandle<()>>,
     worker_control: Option<Arc<WorkerControl>>,
     gate: Option<Arc<ShutdownGate>>,
+    trace: Option<Arc<crate::trace::TraceRuntime>>,
     shutdown_grace: Duration,
     shutdown_done: bool,
 }
@@ -463,6 +469,14 @@ impl RunningServer {
         if let Some(control) = self.worker_control.take() {
             control.stop();
         }
+        // R6.3.2: stop the trace exporter (bounded drain, then drop the rest) in parallel with
+        // the drain below; it holds no store handle, so it never delays the lock release.
+        let trace = self.trace.take();
+        let trace_deadline = std::time::Instant::now() + grace;
+        let trace_join = tokio::task::spawn_blocking(move || match trace {
+            Some(trace) => trace.shutdown(trace_deadline),
+            None => true,
+        });
         // The worker holds an `Arc<Store>` through the engine; join it without blocking the
         // runtime and without an unbounded wait.
         let worker = self.worker.take();
@@ -491,6 +505,14 @@ impl RunningServer {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => outcome = ShutdownOutcome::Failed,
             Ok(Err(_)) | Err(_) => {
+                if outcome == ShutdownOutcome::Graceful {
+                    outcome = ShutdownOutcome::Pending;
+                }
+            }
+        }
+        match tokio::time::timeout_at(deadline, trace_join).await {
+            Ok(Ok(true)) => {}
+            _ => {
                 if outcome == ShutdownOutcome::Graceful {
                     outcome = ShutdownOutcome::Pending;
                 }
@@ -527,6 +549,9 @@ impl Drop for RunningServer {
         }
         if let Some(join) = self.join.take() {
             join.abort();
+        }
+        if let Some(trace) = self.trace.take() {
+            let _ = trace.shutdown(std::time::Instant::now() + Duration::from_millis(200));
         }
         if let Some(worker) = self.worker.take() {
             let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -614,6 +639,11 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
     }
     let port = local_addr.port();
     let blind_key = Arc::new(initialize_blind_key(&store, config.euid, now)?);
+    // R6.3.2: load trace config/key before any worker or HTTP acceptance; invalid config is
+    // fail-closed, a missing key only disables export (never regenerated here).
+    let trace = Arc::new(
+        crate::trace::TraceRuntime::start(&store, config.euid).map_err(ServerError::TraceConfig)?,
+    );
     let admin_key =
         AdminKey::generate_in_state_dir(store.state_dir()).map_err(|_| ServerError::AdminKey)?;
     let auth = AuthService::new(admin_key).map_err(|_| ServerError::Auth)?;
@@ -660,6 +690,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         max_readers: config.max_readers,
         store_job_hook: config.store_job_hook.clone(),
         sse_stream_hook: config.sse_stream_hook.clone(),
+        trace: Arc::clone(&trace),
     });
     let connection_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -679,6 +710,7 @@ pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
         worker: Some(worker),
         worker_control: Some(worker_control),
         gate: Some(gate),
+        trace: Some(trace),
         shutdown_grace: config.shutdown_grace,
         shutdown_done: false,
     })

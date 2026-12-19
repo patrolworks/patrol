@@ -384,12 +384,19 @@ fn backup_pre_effect_then_source_publish_then_restore_quarantines_and_blocks_ret
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
+    // R6.3.2: the v3 bundle carries the source trace_export.key (created by init).
     assert_eq!(
         target_entries,
-        ["blind.key", "fake-effects", "patrol.db", "patrol.lock"]
-            .into_iter()
-            .map(str::to_string)
-            .collect()
+        [
+            "blind.key",
+            "fake-effects",
+            "patrol.db",
+            "patrol.lock",
+            "trace_export.key"
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
     );
     let target_store = Store::open(StoreConfig::new(&target1), now + 100).unwrap();
     {
@@ -719,6 +726,7 @@ fn crash_before_publish_refuses_empty_boot_and_db_only_restore_is_fail_closed() 
         key_fingerprint: key.fingerprint(),
         key_id: key.key_id(),
         evidence_files: Vec::new(),
+        trace_key_file: None,
     };
     // Crash after key install / marker but before DB publish: empty boot must be refused.
     let target_crash = dir.path.join("target-crash");
@@ -873,6 +881,7 @@ fn done_strict_bundle_rejects_missing_or_corrupt_evidence_and_backup_guards() {
         key_fingerprint: key.fingerprint(),
         key_id: key.key_id(),
         evidence_files: Vec::new(),
+        trace_key_file: None,
     };
     let target_missing = dir.path.join("target-missing");
     let missing = patrol_store::restore_bundle(&base_input(), &target_missing, now + 100);

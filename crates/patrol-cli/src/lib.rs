@@ -40,6 +40,8 @@ Offline commands (local-trusted; require daemon stopped and refuse root):
       Revoke all active PATs for a user offline.
   doctor --state-dir <DIR> [--token-file <PATH>]
       Print local-trusted runtime limits and validate state/file permissions.
+  trace-key rotate --state-dir <DIR>
+      Explicitly create/replace trace_export.key (new opaque trace ids; never automatic).
 
 Online commands (HTTP loopback only; never accept --state-dir):
   login --url <URL> --username <NAME> --token-file <PATH>
@@ -226,6 +228,17 @@ pub fn run(args: Vec<String>, ctx: &mut CliContext<'_>) -> Result<(), CliError> 
             let username = required_flag(&flags, "--username")?;
             let id = flag(&flags, "--id");
             offline::bootstrap(ctx, state_dir, username, id)
+        }
+        Some("trace-key") => {
+            ensure_offline_not_root(ctx)?;
+            match args.next().as_deref() {
+                Some("rotate") => {
+                    let flags = parse_flags(args.collect(), &["--state-dir"])?;
+                    let state_dir = Path::new(required_flag(&flags, "--state-dir")?);
+                    offline::trace_key_rotate(ctx, state_dir)
+                }
+                _ => Err(CliError::Usage("trace-key requires rotate".to_string())),
+            }
         }
         Some("recover") => {
             ensure_offline_not_root(ctx)?;
