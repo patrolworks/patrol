@@ -339,7 +339,10 @@ fn card_add_replay_canonical_mismatch_dto_authz_and_audit() {
             card_id.as_str()
         );
 
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         // Audit/request/card persistence assertions on the released store.
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
@@ -561,7 +564,10 @@ fn show_board_dtos_access_limits_and_no_payload() {
         assert_eq!(none.status, 200);
         assert_eq!(none.json()["cards"].as_array().unwrap().len(), 0);
 
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -623,7 +629,10 @@ fn payload_rejects_unrepresentable_numbers_and_preserves_supported_values() {
         );
         assert_eq!(sentinel.status, 200, "{}", sentinel.body_text());
         let sentinel_id = sentinel.json()["card"]["id"].as_str().unwrap().to_string();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
@@ -728,7 +737,10 @@ fn same_request_id_differing_repo_key_kind_parent_payload_or_workflow_is_request
         assert_eq!(board_repo.json()["cards"][0]["kind"], "card");
         let board_other = get_bearer(addr, &admin_pat, "/api/board?repo=other-repo");
         assert_eq!(board_other.json()["cards"].as_array().unwrap().len(), 0);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let cards = view.cards_by_repo("repo").unwrap();
@@ -801,7 +813,10 @@ fn extreme_exponent_and_tie_decimal_card_payloads() {
             assert_eq!(response.status, 200, "{payload}: {}", response.body_text());
             assert_eq!(response.json()["card"]["state"], "backlog");
         }
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
         let cards = view.cards_by_repo("repo").unwrap();

@@ -66,6 +66,9 @@ fn smoke_health_login_add_show_board() {
         );
         assert_eq!(board.status, 200, "{}", board.body_text());
         assert_eq!(board.json()["cards"][0]["id"], id);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }

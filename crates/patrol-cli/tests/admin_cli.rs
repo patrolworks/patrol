@@ -730,7 +730,10 @@ fn admin_cli_full_lifecycle_black_box_with_daemon_lock_and_secret_hygiene() {
         );
         let _ = Instant::now();
 
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         // Audit persisted DB/audit/requests after shutdown: no admin key/PAT, password or
         // issued PAT secrets (or raw DB file bytes) were stored by admin CLI flows.
         let store = Store::open(StoreConfig::new(&state), NOW).unwrap();

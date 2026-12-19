@@ -103,7 +103,10 @@ fn startup_order_root_refusal_lock_bind_shutdown_and_rotation() {
 
         // Graceful shutdown releases patrol.lock and stops accepting.
         let port = addr.port();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         assert!(Store::open(StoreConfig::new(&state), 1_700_000_000_000).is_ok());
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
 
@@ -128,7 +131,10 @@ fn startup_order_root_refusal_lock_bind_shutdown_and_rotation() {
             request(server2.local_addr(), "GET", "/api/health", &[], None).status,
             200
         );
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         assert!(Store::open(StoreConfig::new(&state), 1_700_000_000_000).is_ok());
         let _ = port;
     });
@@ -155,7 +161,10 @@ fn ipv6_loopback_bind_and_host_validation() {
                 let wrong =
                     request_with_host(addr, "GET", "/api/health", Some("127.0.0.1:1"), &[], None);
                 assert_eq!(wrong.status, 403);
-                server.shutdown().await;
+                assert_eq!(
+                    server.shutdown().await,
+                    patrol_server::ShutdownOutcome::Graceful
+                );
             }
             Err(error) => {
                 // Environments without IPv6 loopback skip the bind assertion but never fake success.
@@ -397,7 +406,10 @@ fn body_limit_headers_timeouts_and_real_slow_connection() {
         assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -427,7 +439,10 @@ fn connection_deadline_closes_stalled_client() {
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -489,7 +504,10 @@ fn graceful_shutdown_closes_idle_keepalive_and_releases_lock() {
             "{:?}",
             String::from_utf8_lossy(&response)
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         assert!(Store::open(StoreConfig::new(&state), 1_700_000_000_000).is_ok());
         let mut byte = [0u8; 1];
         let result = stream.read(&mut byte);

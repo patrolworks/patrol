@@ -97,6 +97,20 @@ patrol restore --bundle /safe/place/patrol-bundle-YYYYMMDD --state-dir /path/to/
   Playwright/Chromium ou assets embutidos — R2.2.2.x); sem backfill histórico; sem prune; sem
   R6.3/rede/harness real.
 
+## Shutdown do daemon (R2.6)
+
+`patrol-server` fecha a admissão, drena conexões e trabalhos bloqueantes e só então libera o
+`Store`/`patrol.lock`. O resultado é explícito (ver `docs/R2.6.md`):
+
+- `Graceful` — todo trabalho admitido terminou dentro do grace e o lock está livre quando o
+  `shutdown()` resolve; o binário sai com código 0.
+- `Pending`/`Failed` — ainda há job bloqueante, stream SSE ou passo do worker vivo; o lock pode
+  continuar preso e o binário sai com código **3** e um aviso no stderr. Não reabra o state dir
+  nem trate o shutdown como concluído; aguarde o job terminar (ou reinicie com política de crash).
+
+`SIGTERM`/`SIGINT` seguem a mesma ordem. Nunca há `unlock` forçado nem polling do lockfile: o
+contrato é sobre *quando* o handle do daemon deixa de existir.
+
 ## Engine boundaries and architecture policy (R2.7.1)
 
 - **Build/test:** `cargo test --workspace --locked` runs `patrol-engine` pure decision/port tests and

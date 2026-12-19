@@ -402,7 +402,10 @@ fn login_add_show_board_with_daemon_lock_and_init_alias() {
         assert!(health.is_ok());
 
         let _ = uid;
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         // Lock released; card/audit persisted once.
         let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
         let view = store.read_view().unwrap();
@@ -571,7 +574,10 @@ fn login_publication_failure_revokes_issued_token_and_never_prints_secret() {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
 
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
         let view = store.read_view().unwrap();
         let tokens = view.tokens_for_user("admin").unwrap();
@@ -694,7 +700,10 @@ fn login_wrong_password_throttle_and_root_refusal_do_not_leak_secrets() {
             saw_throttle,
             "expected 429 throttle after repeated failures"
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1098,7 +1107,10 @@ fn add_transport_failure_retries_once_with_same_request_id_and_replays() {
             "retry must replay the exact same canonical request"
         );
 
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
         let view = store.read_view().unwrap();
         assert_eq!(view.cards_by_repo("retry-repo").unwrap().len(), 1);
@@ -1277,7 +1289,10 @@ fn online_outputs_escape_bidi_c1_line_separator_and_zero_width() {
                 );
             }
         }
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1423,7 +1438,10 @@ fn online_cli_payload_rejects_unrepresentable_and_preserves_supported() {
         let tie_json: serde_json::Value =
             serde_json::from_str(String::from_utf8(tie.stdout).unwrap().trim()).unwrap();
         let tie_id = tie_json["card"]["id"].as_str().unwrap().to_string();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
         let view = store.read_view().unwrap();
         assert_eq!(view.cards_by_repo("bad-payload").unwrap().len(), 0);
@@ -1599,7 +1617,10 @@ fn add_error_shows_generated_request_id_and_retry_replays_same_card() {
         let retry_json: serde_json::Value =
             serde_json::from_str(String::from_utf8(retry.stdout).unwrap().trim()).unwrap();
         let card_id = retry_json["card"]["id"].as_str().unwrap().to_string();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), NOW).unwrap();
         let view = store.read_view().unwrap();
@@ -2003,6 +2024,9 @@ fn online_cli_start_stop_retry_approve_and_conflict_display() {
             serde_json::from_str(String::from_utf8(stop.stdout).unwrap().trim()).unwrap();
         assert_eq!(stop_json["card"]["state"], "stopped");
         assert_eq!(stop_json["card"]["version"], stop_version + 1);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }

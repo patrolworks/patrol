@@ -103,7 +103,10 @@ async fn server_start_creates_blind_key_once_and_preserves_it_on_restart() {
     let dir = TestDir::new("lifecycle");
     let state = dir.state();
     let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-    server.shutdown().await;
+    assert_eq!(
+        server.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
     let first = read_key(&state);
     assert_eq!(first.len(), 32);
     assert!(first.iter().any(|byte| *byte != 0));
@@ -129,7 +132,10 @@ async fn server_start_creates_blind_key_once_and_preserves_it_on_restart() {
 
     // Restart must load and preserve the same key (no regeneration/rotation).
     let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-    server.shutdown().await;
+    assert_eq!(
+        server.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
     assert_eq!(read_key(&state), first);
     let meta2 = fs::symlink_metadata(state.join("blind.key")).unwrap();
     assert_eq!(meta2.ino(), meta.ino());
@@ -145,7 +151,10 @@ async fn server_start_fails_closed_on_corrupt_or_loose_blind_key_without_overwri
         let dir = TestDir::new(label);
         let state = dir.state();
         let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let path = state.join("blind.key");
         fs::write(&path, &corrupt).unwrap();
         let mode = if check == "mode" { 0o644 } else { 0o600 };
@@ -153,7 +162,10 @@ async fn server_start_fails_closed_on_corrupt_or_loose_blind_key_without_overwri
         let before = fs::read(&path).unwrap();
         let error = match start(ServerConfig::new(&state, 0)).await {
             Ok(server) => {
-                server.shutdown().await;
+                assert_eq!(
+                    server.shutdown().await,
+                    patrol_server::ShutdownOutcome::Graceful
+                );
                 panic!("{label}: expected fail-closed startup");
             }
             Err(error) => error,
@@ -174,7 +186,10 @@ async fn server_start_fails_closed_on_symlink_or_hardlinked_blind_key() {
     let dir = TestDir::new("links");
     let state = dir.state();
     let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-    server.shutdown().await;
+    assert_eq!(
+        server.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
     let path = state.join("blind.key");
     let original = fs::read(&path).unwrap();
 
@@ -186,7 +201,10 @@ async fn server_start_fails_closed_on_symlink_or_hardlinked_blind_key() {
     std::os::unix::fs::symlink(&target, &path).unwrap();
     let error = match start(ServerConfig::new(&state, 0)).await {
         Ok(server) => {
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
             panic!("symlink expected fail-closed");
         }
         Err(error) => error,
@@ -201,7 +219,10 @@ async fn server_start_fails_closed_on_symlink_or_hardlinked_blind_key() {
     fs::rename(&hard, &path).unwrap();
     let error = match start(ServerConfig::new(&state, 0)).await {
         Ok(server) => {
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
             panic!("hardlink expected fail-closed");
         }
         Err(error) => error,
@@ -218,11 +239,17 @@ async fn server_refuses_missing_key_once_marker_or_execution_state_exists() {
     let dir = TestDir::new("missing-marker");
     let state = dir.state();
     let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-    server.shutdown().await;
+    assert_eq!(
+        server.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
     fs::remove_file(state.join("blind.key")).unwrap();
     let error = match start(ServerConfig::new(&state, 0)).await {
         Ok(server) => {
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
             panic!("missing key on initialized state must fail closed");
         }
         Err(error) => error,
@@ -243,7 +270,10 @@ async fn server_refuses_missing_key_once_marker_or_execution_state_exists() {
     seed_card(&state, true);
     let error = match start(ServerConfig::new(&state, 0)).await {
         Ok(server) => {
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
             panic!("execution state without key must fail closed");
         }
         Err(error) => error,
@@ -265,7 +295,10 @@ async fn server_migrates_once_legacy_state_without_executions_and_audits_marker(
     seed_card(&state, false);
     assert!(!state.join("blind.key").exists());
     let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-    server.shutdown().await;
+    assert_eq!(
+        server.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
     let first = read_key(&state);
     assert_eq!(first.len(), 32);
     let meta = fs::symlink_metadata(state.join("blind.key")).unwrap();
@@ -278,7 +311,10 @@ async fn server_migrates_once_legacy_state_without_executions_and_audits_marker(
     );
     // Restart loads the same key (no regeneration/rotation).
     let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-    server.shutdown().await;
+    assert_eq!(
+        server.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
     assert_eq!(read_key(&state), first);
 }
 
@@ -304,7 +340,10 @@ async fn n8_valid_key_without_marker_gets_marker_once_before_executions() {
     drop(store);
     let before = read_key(&state);
     let server = start(ServerConfig::new(&state, 0)).await.unwrap();
-    server.shutdown().await;
+    assert_eq!(
+        server.shutdown().await,
+        patrol_server::ShutdownOutcome::Graceful
+    );
     let after = read_key(&state);
     assert_eq!(before, after);
     let actions = audit_actions(&state);
@@ -320,7 +359,10 @@ async fn n8_valid_key_without_marker_gets_marker_once_before_executions() {
     fs::remove_file(state.join("blind.key")).unwrap();
     let error = match start(ServerConfig::new(&state, 0)).await {
         Ok(server) => {
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
             panic!("expected fail-closed after delete");
         }
         Err(error) => error,

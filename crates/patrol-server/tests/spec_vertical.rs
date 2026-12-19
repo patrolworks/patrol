@@ -325,7 +325,10 @@ fn manual_mode_full_vertical_smoke() {
         ] {
             assert!(!all_text.contains(canary), "{canary} leaked: {all_text}");
         }
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -448,7 +451,7 @@ fn fake_auto_winner_b_cas_replay_permissions_and_canaries() {
         let audit = get(addr, &admin, &format!("/api/cards/{card_id}/audit?limit=100"));
         let entries = audit.json()["entries"].as_array().unwrap().clone();
         assert_eq!(entries.iter().filter(|e| e["action"] == "blind.reveal").count(), 1);
-        server.shutdown().await;
+        assert_eq!(server.shutdown().await, patrol_server::ShutdownOutcome::Graceful);
         let store = patrol_store::Store::open(patrol_store::StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
         let execs = view.executions_by_card(&card_id).unwrap();
@@ -521,7 +524,10 @@ fn no_winner_rework_reveals_three_rounds_then_blocks() {
         assert_eq!(reveals, 3);
         let problems = get(addr, &admin, &format!("/api/cards/{card_id}/problems"));
         assert!(problems.json()["total"].as_u64().unwrap() >= 1);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -626,7 +632,7 @@ fn quota_admin_roles_cas_and_hold_release_close() {
         assert_eq!(close.status, 200, "{}", close.body_text());
         let stats = get(addr, &admin, &format!("/api/cards/{card_id}/stats")).json();
         assert_eq!(stats["blind"], true);
-        server.shutdown().await;
+        assert_eq!(server.shutdown().await, patrol_server::ShutdownOutcome::Graceful);
         let store = patrol_store::Store::open(patrol_store::StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
         let holds = view.quota_holds_for_card(&card_id).unwrap();
@@ -702,7 +708,7 @@ fn real_sse_stream_emits_blind_changed_true_without_version() {
         assert!(!data.contains("spec-v1"));
         drop(reader);
         drop(stream);
-        server.shutdown().await;
+        assert_eq!(server.shutdown().await, patrol_server::ShutdownOutcome::Graceful);
     });
 }
 
@@ -769,6 +775,9 @@ fn stop_in_blind_inserts_stopped_decision_and_reveals_via_engine_decision() {
             "stop reveal must be audited: {}",
             audit.body_text()
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }

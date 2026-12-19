@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use patrol_server::{start, BindAddr, ServerConfig};
+use patrol_server::{start, BindAddr, RunningServer, ServerConfig};
 
 const USAGE: &str = "\
 Usage: patrol-server --state-dir <DIR> --port <PORT> [--bind 127.0.0.1|::1]
@@ -120,12 +120,31 @@ async fn main() -> ExitCode {
     if writeln!(io::stdout(), "patrol-server listening on {url}").is_err()
         || io::stdout().flush().is_err()
     {
-        server.shutdown().await;
+        let _ = server.shutdown().await;
         return ExitCode::from(1);
     }
     wait_for_signal().await;
-    server.shutdown().await;
-    ExitCode::SUCCESS
+    let (code, warning) = shutdown_and_report(server).await;
+    if let Some(warning) = warning {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
+    ExitCode::from(code)
+}
+
+/// Map the explicit shutdown outcome to the process exit code and optional stderr warning.
+/// Never claims success while admitted work may still hold the store lock.
+async fn shutdown_and_report(server: RunningServer) -> (u8, Option<String>) {
+    let outcome = server.shutdown().await;
+    if outcome.is_graceful() {
+        (0, None)
+    } else {
+        (
+            3,
+            Some(format!(
+                "warning: shutdown {outcome:?}: admitted work did not finish; the store lock may still be held"
+            )),
+        )
+    }
 }
 
 async fn wait_for_signal() {
@@ -140,5 +159,150 @@ async fn wait_for_signal() {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct ReleaseHook(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for ReleaseHook {
+        fn drop(&mut self) {
+            let (lock, condvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+    }
+
+    async fn bounded_shutdown(server: RunningServer) -> (u8, Option<String>) {
+        tokio::time::timeout(Duration::from_secs(5), shutdown_and_report(server))
+            .await
+            .expect("shutdown_and_report must resolve within the bounded test timeout")
+    }
+
+    #[test]
+    fn graceful_shutdown_maps_to_exit_0_and_pending_to_exit_3_with_warning() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let stamp = format!(
+            "patrol-main-shutdown-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let state = std::env::temp_dir().join(stamp);
+        let mut builder = std::fs::DirBuilder::new();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&state).unwrap();
+        // Graceful path: no admitted work -> exit 0, no warning.
+        {
+            let server = runtime.block_on(async {
+                patrol_server::start(ServerConfig::new(&state, 0))
+                    .await
+                    .unwrap()
+            });
+            let (code, warning) = runtime.block_on(bounded_shutdown(server));
+            assert_eq!(code, 0);
+            assert!(warning.is_none());
+        }
+        // Pending path: park one admitted blocking job beyond a tiny grace; exit code 3/warning.
+        {
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_hook = Arc::clone(&entered);
+            let release_hook = Arc::clone(&release);
+            let mut config = ServerConfig::new(&state, 0);
+            config.shutdown_grace = Duration::from_millis(120);
+            config.store_job_hook = Some(Arc::new(move || {
+                let (lock, condvar) = &*entered_hook;
+                *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                condvar.notify_all();
+                let (lock, condvar) = &*release_hook;
+                let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = condvar
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }));
+            let server = runtime.block_on(async { patrol_server::start(config).await.unwrap() });
+            let addr = server.local_addr();
+            let (client_tx, client_rx) = mpsc::channel();
+            let client = std::thread::spawn(move || {
+                let result = (|| -> std::io::Result<()> {
+                    let mut stream =
+                        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+                    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                    stream.write_all(
+                        format!(
+                            "GET /api/health HTTP/1.1
+Host: 127.0.0.1:{}
+Connection: close
+
+",
+                            addr.port()
+                        )
+                        .as_bytes(),
+                    )?;
+                    // Keep the socket open until the server answers or aborts the parked
+                    // connection. Closing immediately after writing can make hyper observe EOF
+                    // before it dispatches the request, so the hook would never be entered.
+                    let mut sink = [0u8; 64];
+                    let _ = stream.read(&mut sink);
+                    Ok(())
+                })();
+                let _ = client_tx.send(result.map_err(|error| error.to_string()));
+            });
+            let (lock, condvar) = &*entered;
+            let mut reached = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let hook_deadline = Instant::now() + Duration::from_secs(5);
+            while !*reached {
+                let remaining = hook_deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "blocking job hook was not entered within 5 s"
+                );
+                let (guard, _) = condvar
+                    .wait_timeout(reached, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                reached = guard;
+            }
+            drop(reached);
+            let release_guard = ReleaseHook(Arc::clone(&release));
+            let (code, warning) = runtime.block_on(bounded_shutdown(server));
+            // Release the parked job before assertions so a failed assertion can never leave
+            // the runtime waiting forever on a forgotten blocking task.
+            drop(release_guard);
+            match client_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => {
+                    let _ = client.join();
+                }
+                Ok(Err(error)) => panic!("parked health client failed: {error}"),
+                Err(error) => panic!("parked health client did not finish: {error}"),
+            }
+            assert_eq!(code, 3, "Pending must not exit 0");
+            let warning = warning.expect("Pending must warn");
+            assert!(warning.contains("Pending"), "{warning}");
+            assert!(
+                warning.contains("store lock may still be held"),
+                "{warning}"
+            );
+        }
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

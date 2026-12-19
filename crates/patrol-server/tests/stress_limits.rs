@@ -151,7 +151,10 @@ fn concurrent_board_reads_and_identical_adds_never_503() {
         let card_id = card_id.expect("card id");
         // After the burst, a normal read still succeeds.
         assert_eq!(get_board(addr, &pat).status, 200);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
@@ -268,7 +271,10 @@ fn web_login_under_24_readers_zero_401_and_no_orphan_sessions() {
             );
         }
         assert!(reader_results.iter().any(|(status, _)| *status == 200));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
@@ -366,7 +372,10 @@ fn admission_queue_timeout_returns_503_retry_after_without_orphan_session() {
             None,
         );
         assert_eq!(session.status, 200, "{}", session.body_text());
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
         let view = store.read_view().unwrap();
@@ -448,7 +457,10 @@ fn connection_limit_rejects_excess_and_recovers_after_permits_release() {
             }
         };
         assert_eq!(recovered.body_text(), r#"{"status":"ok"}"#);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -580,7 +592,10 @@ fn admission_timeout_under_defaults_returns_503_retry_after_before_connection_de
             recovered,
             "server did not recover after queue timeout/writer unlock"
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -627,7 +642,10 @@ fn busy_store_503_includes_retry_after() {
             std::thread::yield_now();
         }
         assert!(recovered);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -680,6 +698,9 @@ fn health_is_not_queued_behind_saturated_admission_permits() {
         assert!(board_statuses
             .iter()
             .all(|status| *status == 200 || *status == 503));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }

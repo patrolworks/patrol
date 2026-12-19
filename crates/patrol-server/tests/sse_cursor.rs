@@ -686,7 +686,10 @@ fn cursor_replay_scope_precedence_blind_head_and_sentinel() {
         );
         assert_eq!(bad_events.status, 400);
         assert_eq!(bad_events.header("content-type"), Some("application/json"));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         // Sentinel head=0 token is authenticated, valid with no events and after the first event.
         let dir2 = TestDir::new("cursor-sentinel");
@@ -742,7 +745,10 @@ fn cursor_replay_scope_precedence_blind_head_and_sentinel() {
             .expect("sentinel replays first event");
         assert_eq!(replay_first.data["card_id"], card_z.as_str());
         assert_eq!(replay_first.data["version"], 0);
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -783,7 +789,10 @@ fn restore_rotates_epoch_and_old_cursor_is_410_without_off_by_one() {
             None,
         );
         let _new_before = board.json()["cursor"].as_str().unwrap().to_string();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         wait_server_store_lock_free(&state);
 
         let backup_path = dir.path.join("state-r1.db");
@@ -865,7 +874,10 @@ fn restore_rotates_epoch_and_old_cursor_is_410_without_off_by_one() {
             r#"{"request_id":"epoch-add-2","repo":"repo-e","key":"E2","title":"T"}"#,
         );
         assert_eq!(add2.status, 200, "{}", add2.body_text());
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         wait_server_store_lock_free(&target);
         let store = Store::open(StoreConfig::new(&target), 1).unwrap();
         let view = store.read_view().unwrap();
@@ -1314,7 +1326,10 @@ fn blind_spec_events_public_projection_coalesced_internal_version_gap_and_reveal
         assert_eq!(done_keys, ["card_id", "version"]);
         assert_eq!(done_frame.data["card_id"], card_id.as_str());
         assert_eq!(done_frame.data["version"], done_version);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1530,7 +1545,10 @@ fn two_sessions_burst_500_replay_live_race_resume_and_persisted() {
         assert!(at_head.next_event(Duration::from_millis(250)).is_none());
         drop(at_head);
         drop(resumed);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         wait_server_store_lock_free(&state);
 
         // Durable journal holds every public event (501), none lost; no repo-b event delivered.
@@ -1622,7 +1640,10 @@ fn slow_client_large_frames_resumes_from_last_processed_cursor() {
         }
         assert!(resumed.next_event(Duration::from_millis(250)).is_none());
         drop(resumed);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1705,7 +1726,10 @@ fn sse_sustained_ten_events_per_second_60s_stream_real_persisted() {
             "max add request {:?}",
             max_request
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         wait_server_store_lock_free(&state);
         // Persisted public journal count equals delivered/resumed count (600), none lost.
         let store = Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap();
@@ -1772,7 +1796,10 @@ fn restart_preserves_epoch_cursor_and_recovery_replays_do_not_duplicate_events()
             None,
         );
         let old_cursor = head.json()["cursor"].as_str().unwrap().to_string();
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         wait_server_store_lock_free(&state);
 
         // Restart (admin.key rotates, blind.key/epoch persist): no new/duplicate recovery events
@@ -1821,7 +1848,10 @@ fn restart_preserves_epoch_cursor_and_recovery_replays_do_not_duplicate_events()
         assert_eq!(live.data["version"], 0);
         assert!(db_card_event_rows(&state, &new_card).len() == 1);
         drop(stream);
-        server2.shutdown().await;
+        assert_eq!(
+            server2.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1919,6 +1949,9 @@ fn blind_event_rhythm_count_canary_independent_of_slot_permutation() {
                 1
             );
         }
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }

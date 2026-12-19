@@ -104,7 +104,10 @@ fn health_host_matrix_cors_and_unknown_routes() {
         // Health needs no auth even when credentials are absent/garbage (Host only).
         let health = request_with_host(addr, "GET", "/api/health", Some(&host), &[], None);
         assert_eq!(health.status, 200);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -339,7 +342,10 @@ fn web_login_cookie_csrf_origin_matrix_rotation_and_logout() {
             .status,
             401
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -530,7 +536,10 @@ fn cli_login_and_bearer_audience_rules_and_pat_expiry() {
             None,
         );
         assert_eq!(after.status, 401);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         // PAT TTL is 90 days in the store (created_at/expires_at delta).
         let store =
@@ -881,7 +890,10 @@ fn web_mutations_csrf_cross_session_host_password_change_and_tokens() {
             None,
         );
         assert_eq!(revoked3.status, 401);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -930,7 +942,10 @@ fn login_throttle_returns_429_with_retry_after_and_generic_body() {
             Some(r#"{"username":"admin","password":"admin-password-123"}"#),
         );
         assert_eq!(correct.status, 429);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1174,7 +1189,10 @@ fn inherited_origin_content_type_dto_cookie_csrf_and_security_header_rules() {
             duplicate_headers.body_text()
         );
 
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 
@@ -1231,6 +1249,9 @@ fn extreme_exponent_login_numbers_are_validation_400_without_panic() {
         assert_eq!(health.status, 200, "{}", health.body_text());
         let (_, _, login) = web_login(addr, "admin", "admin-password-123");
         assert_eq!(login.status, 200, "{}", login.body_text());
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }

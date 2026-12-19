@@ -327,7 +327,10 @@ fn http_non_admin_routes_never_elevate_admin_header_or_cookie_alone() {
         );
         assert_eq!(health.status, 200);
         assert_eq!(health.body_text(), r#"{"status":"ok"}"#);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
     });
 }
 

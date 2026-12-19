@@ -278,7 +278,10 @@ fn strict_fake_auto_vertical_origin_window_ledger_and_no_duplicates() {
         ] {
             assert!(!all_blind_canaries.contains(canary), "{canary} leaked");
         }
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
@@ -572,7 +575,10 @@ fn strict_uncertain_post_window_absent_denies_retry_with_blind_ref() {
             Some(&resolve_body),
         );
         assert_eq!(replay_denied.status, 409);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
@@ -710,7 +716,10 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
         );
         assert_eq!(start_resp.status, 200, "{}", start_resp.body_text());
         wait_uncertain_via_admin(addr, &card_id, &admin, &admin_key);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let prepared = prepare_valid_ledger_for_uncertain(&state, &card_id);
 
         // Restart without the abort hook; the O=uncertain row remains untouched by boot recovery.
@@ -818,7 +827,10 @@ fn strict_uncertain_admin_done_validates_ledger_and_never_republishes() {
             "admin Done did not advance the active round to reveal"
         );
         assert_eq!(revealed.unwrap()["decision"]["winner"]["slot"], "B");
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let after_meta = fs::symlink_metadata(&final_path).unwrap();
         assert_eq!(after_meta.ino(), before_meta.ino());
@@ -927,7 +939,10 @@ fn strict_admin_retry_positive_pre_window_absence_same_key_higher_fence() {
             || gate_aborted.load(Ordering::SeqCst),
             "abort at effect gate",
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         // Mark the claimed pre-window strict row uncertain in the writer (never-opened positive).
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
@@ -1040,7 +1055,10 @@ fn strict_admin_retry_positive_pre_window_absence_same_key_higher_fence() {
             revealed.is_some(),
             "card did not complete after positive retry"
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
@@ -1118,7 +1136,10 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
             &json!({"request_id": "stop-pre", "expected_version_token": current}),
         );
         assert_eq!(stop.status, 200, "{}", stop.body_text());
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
         assert_eq!(
@@ -1195,7 +1216,10 @@ fn strict_stop_pre_window_cancels_without_effect_and_post_window_preserves_uncer
             &json!({"request_id": "stop-post", "expected_version_token": current}),
         );
         assert_eq!(stop.status, 200, "{}", stop.body_text());
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
         let card = view.card_by_id(&card_id).unwrap().unwrap();
@@ -1300,7 +1324,10 @@ fn strict_admin_done_active_round_failed_and_blocked_outcomes_materialize_receip
             );
             assert_eq!(start_resp.status, 200, "{}", start_resp.body_text());
             wait_uncertain_via_admin(addr, &card_id, &admin, &admin_key);
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
             let prepared = prepare_valid_ledger_for_uncertain(&state, &card_id);
 
             // Keep sibling workers paused after claim so card remains Running while we inspect
@@ -1338,7 +1365,10 @@ fn strict_admin_done_active_round_failed_and_blocked_outcomes_materialize_receip
             if response_state == "blocked" {
                 assert_eq!(good_body["decision"]["decision"], "no_winner", "{outcome}");
             }
-            server.shutdown().await;
+            assert_eq!(
+                server.shutdown().await,
+                patrol_server::ShutdownOutcome::Graceful
+            );
 
             let store = Store::open(StoreConfig::new(&state), 1).unwrap();
             let view = store.read_view().unwrap();
@@ -1417,7 +1447,10 @@ fn strict_admin_done_blocked_multiple_uncertain_with_ref_denies_without_effect()
         );
         wait_uncertain_via_admin(addr, &card_id, &admin, &admin_key);
         std::thread::sleep(Duration::from_millis(300));
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let uid = dir.uid();
         let key = patrol_server::blind_key::BlindKey::load_from_state_dir(&state, uid).unwrap();
@@ -1514,7 +1547,10 @@ fn strict_admin_done_blocked_multiple_uncertain_with_ref_denies_without_effect()
         }
         let after_show = get(addr, &admin, &format!("/api/cards/{card_id}")).json();
         assert_eq!(after_show["version_token"], current_token);
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Store::open(StoreConfig::new(&state), 1).unwrap();
         let view = store.read_view().unwrap();
@@ -1594,7 +1630,10 @@ fn pending_strict_unreadable_ledger_marks_uncertain_with_effect_state_invalid() 
             || gate_aborted.load(Ordering::SeqCst),
             "gate abort before window",
         );
-        server.shutdown().await;
+        assert_eq!(
+            server.shutdown().await,
+            patrol_server::ShutdownOutcome::Graceful
+        );
 
         let store = Arc::new(Store::open(StoreConfig::new(&state), 1_700_000_000_000).unwrap());
         let target_key = {
